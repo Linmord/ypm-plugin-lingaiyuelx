@@ -147,8 +147,10 @@ export async function liked({ offset = 0 }) {
 
 export async function savedAlbums({ offset = 0 }) {
   const data = await cgi('music.musicasset.AlbumFavRead', 'CgiGetAlbumFavInfo', { euin: encryptedUin(), offset: offsetOf(offset), size: PAGE });
+  const albums = model.list(data.v_list).map((x) => ({ ...model.album(x), saved: true }));
   // 收藏专辑必须直接返回数组，兼容 YesPlayMusic 3.0 的音乐库读取路径。
-  return model.list(data.v_list).map((x) => ({ ...model.album(x), saved: true }));
+  albums.more = albums.length === PAGE;
+  return albums;
 }
 
 export async function home() {

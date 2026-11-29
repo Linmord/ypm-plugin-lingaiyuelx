@@ -328,8 +328,10 @@ export async function library({ kind = "tracks", offset = 0 } = {}) {
   if (kind === "albums") {
     if (typeof api.savedAlbums !== "function") return { albums: [], more: false };
     const list = await api.savedAlbums({ offset });
-    const albums = (Array.isArray(list) ? list : []).map((x) => tagAlbum(name, x));
-    return { albums, more: albums.length > 0 };
+    // 兼容两种 provider 返回：老路径直接给数组（收藏专辑修复），新路径给 {albums, more}。
+    const albums = (Array.isArray(list) ? list : (list?.albums || [])).map((x) => tagAlbum(name, x));
+    const more = Array.isArray(list) ? Boolean(list.more) : Boolean(list?.more);
+    return { albums, more };
   }
 
   if (kind === "artists") {
@@ -375,7 +377,9 @@ export async function savedAlbums({ offset = 0 }) {
   for (const name of currentSources()) {
     try {
       const list = await registry[name].savedAlbums({ offset });
-      if (Array.isArray(list) && list.length) return list.map((x) => tagAlbum(name, x));
+      // 顶层 savedAlbums 对外必须是数组（宿主音乐库读取路径要求）。
+      const albums = Array.isArray(list) ? list : (list?.albums || []);
+      if (albums.length) return albums.map((x) => tagAlbum(name, x));
     } catch (_) { /* 换下一个音源 */ }
   }
   return [];

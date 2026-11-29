@@ -303,8 +303,12 @@ export async function like({ id: value, on }) {
 export async function savedAlbums({ offset = 0 }) {
   requireAccount();
   const j = await api("/api/album/sublist", { limit: PAGE, offset: offsetOf(offset), total: true });
+  const albums = (j.data || []).map((x) => ({ ...model.album(x), saved: true }));
   // 音乐库的原始数据读取路径要求数组；返回空数组时结束分页。
-  return (j.data || []).map((x) => ({ ...model.album(x), saved: true }));
+  // 分页信号挂在数组属性上：宿主按数组读，内部按 .more 翻页。
+  const total = Number(j.total || 0);
+  albums.more = albums.length > 0 && (total > 0 ? offsetOf(offset) + albums.length < total : albums.length === PAGE);
+  return albums;
 }
 
 export async function saveAlbum({ id: value, on }) {
