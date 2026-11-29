@@ -1,7 +1,7 @@
 {
   "id": "multisource",
   "name": "小林的音源扩展",
-  "version": "0.3.4",
+  "version": "0.3.5-rc.1",
   "author": "Linmord",
   "repository": "https://github.com/Linmord/ypm-plugin-lingaiyuelx",
   "minAppVersion": "3.0.0",

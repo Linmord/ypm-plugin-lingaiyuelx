@@ -531,10 +531,26 @@ export function removeAccount({ provider, id }) {
 export function trackMenu({ track }) {
   const { provider } = decode(track?.id);
   const api = registry[provider || PRIMARY];
-  return api?.trackMenu ? api.trackMenu({ track }) : [];
+  const result = api?.trackMenu ? api.trackMenu({ track }) : [];
+  // 菜单打开时不能联网，这里只加条目；直链在 menuAction 里现取。
+  const items = Array.isArray(result) ? result : (result?.items || []);
+  if (track?.id && !items.some((x) => x?.id === 'copy-direct-url')) {
+    const next = [...items, { id: 'copy-direct-url', title: t('复制歌曲直链') }];
+    return Array.isArray(result) ? next : { ...result, items: next };
+  }
+  return result;
 }
 
-export function menuAction(args) {
+export async function menuAction(args) {
+  if (args?.id === 'copy-direct-url') {
+    try {
+      const { url } = await stream({ id: args?.track?.id });
+      if (!url) return { toast: t('没有可用的直链') };
+      return { copy: url };
+    } catch (e) {
+      return { toast: e?.message || t('复制直链失败') };
+    }
+  }
   const { provider, api } = target(args?.track?.id);
   return api.menuAction ? api.menuAction(args) : {};
 }
