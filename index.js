@@ -491,15 +491,9 @@ export async function stream({ id: value, quality = 'high' }) {
 
 /** 回落需要歌名和时长，而 stream 只拿到 id，所以查一次详情 */
 async function describe(provider, id) {
-  const api = registry[provider];
-  if (provider === 'netease') {
-    const found = await api.detail?.(id);
-    return found || null;
-  }
-  const found = await api.detail?.(id);
+  const found = await registry[provider]?.detail?.(id);
   return found || null;
 }
-
 
 /** 账号管理：给控制台用，宿主 UI 不调用 */
 
