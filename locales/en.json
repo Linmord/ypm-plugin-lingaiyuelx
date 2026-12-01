@@ -117,5 +117,6 @@
   "最近播放": "Recently played",
   "接着上次的收听": "Pick up where you left off",
   "心动模式需要先收藏或播放一些歌曲": "Heartbeat mode needs some liked or played songs first",
-  "心动模式暂时没有可推荐的歌曲": "Heartbeat mode has no recommendations right now"
+  "心动模式暂时没有可推荐的歌曲": "Heartbeat mode has no recommendations right now",
+  "该音源不支持评论": "This source does not support comments"
 }

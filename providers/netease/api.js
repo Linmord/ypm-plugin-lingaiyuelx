@@ -5,6 +5,8 @@ import * as model from "./models.js";
 import { t } from "./i18n.js";
 
 const PAGE = 50;
+// 评论一页 20 条，和宿主评论页滚动加载的节奏一致。
+const COMMENT_PAGE = 20;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const offsetOf = (value) => Math.max(0, Math.floor(Number(value) || 0));
 const currentId = () => store.get("account")?.id || "";
@@ -480,6 +482,23 @@ export async function stream({ id: value, quality = "high" }) {
 export async function lyrics({ id: value }) {
   const j = await api("/api/song/lyric", { id: id(value), tv: -1, lv: -1, rv: -1, kv: -1, _nmclfl: 1 });
   return { lrc: j.lrc?.lyric || "", translation: j.tlyric?.lyric || "" };
+}
+
+/**
+ * 歌曲评论：热门评论取接口返回的 hotComments（精选，不分页），最新评论按 offset 翻页。
+ * 宿主只读展示，不发送也不点赞（按上游范围）。
+ */
+export async function comments({ id: value, sort = "new", offset = 0 }) {
+  const songId = id(value);
+  const start = offsetOf(offset);
+  const hot = sort === "hot";
+  const j = await api(`/api/v1/resource/comments/R_SO_4_${songId}`, { rid: songId, limit: COMMENT_PAGE, offset: start });
+  const list = hot ? j.hotComments : j.comments;
+  return {
+    comments: (Array.isArray(list) ? list : []).map(model.comment),
+    total: Number(j.total) || 0,
+    more: hot ? false : Boolean(j.more),
+  };
 }
 
 /** 回落取址需要歌名、歌手和时长；失败返回 null，由调用方决定是否放弃 */

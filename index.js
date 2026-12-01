@@ -418,6 +418,16 @@ export async function lyrics({ id }) {
 }
 
 /**
+ * 歌曲评论。宿主的评论页调 comments({id, sort, offset})：
+ * sort 为 hot（热门，接口自带的精选，不分页）或 new（最新，按 offset 翻页）。
+ */
+export async function comments({ id: value, sort = 'new', offset = 0 } = {}) {
+  const { api, id } = target(value);
+  if (typeof api.comments !== 'function') throw Object.assign(new Error(t('该音源不支持评论')), { code: 'unsupported' });
+  return api.comments({ id, sort, offset });
+}
+
+/**
  * 播放：先走官方链路，官方判为 unavailable 时才回落第三方。
  * 回落失败仍然抛原始错误，让用户看到「需要会员」而不是「未知错误」。
  */

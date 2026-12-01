@@ -60,3 +60,28 @@ export function cloudTrack(x = {}) {
   // 公共曲库下架不代表用户自己的云盘文件不可播，授权由取播放地址的接口确认。
   return { ...mapped, unavailable: !songId };
 }
+
+/**
+ * 评论：宿主的评论页按 MyGo Music 的 Comment 结构取数据。
+ * beReplied 只会带回复链里的第一条（原评论），和宿主展示的「回复了…」一致。
+ */
+export function comment(x = {}) {
+  const user = x.user || {};
+  const replied = Array.isArray(x.beReplied) ? x.beReplied[0] : null;
+  const result = {
+    id: sid(x.commentId),
+    text: x.content || "",
+    user: { id: sid(user.userId), name: user.nickname || "", imageUrl: image(user.avatarUrl) },
+    time: x.time || 0,
+    likes: x.likedCount || 0,
+    liked: Boolean(x.liked),
+  };
+  if (replied) {
+    result.replyTo = {
+      id: sid(replied.beRepliedCommentId),
+      user: { name: replied.user?.nickname || "" },
+      text: replied.content || "",
+    };
+  }
+  return result;
+}
