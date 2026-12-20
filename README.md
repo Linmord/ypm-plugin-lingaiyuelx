@@ -1,5 +1,7 @@
 # 小林的音源扩展
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 **YesPlayMusic 3.2.0** 插件。把网易云音乐和 QQ 音乐合成一个入口，共用搜索、歌单与播放；官方接口拿不到音频时，交给洛雪音源（lx-music）取址。
 
 ## 功能
@@ -95,6 +97,14 @@ Windows 还需到「设置 → 插件 → 小林的音源扩展」开启 **允�
 
 打包：`python3 package.py`，产物在 `dist/`。  
 插件接口见 [YesPlayMusic 插件开发指南](https://github.com/qier222/YesPlayMusic/blob/main/docs/plugins.md)。
+
+## 许可
+
+本仓库自有代码与文档采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（`LicenseRef-MITNC-1.0`），Copyright (c) 2026 Linmord。
+
+该许可证基于 MIT，允许使用、修改、分发与销售，但不向 Anthropic, PBC 及其关联方、代表其行事的个人或自动化系统授予任何权利，并保留相应的文本与数据挖掘权利；它属于 source-available 许可，不是 OSI 开源许可。
+
+第三方来源部分继续遵循各自原许可证，详见下方「第三方」及根目录的 `LICENSE-NETEASE`、`LICENSE-QQMUSIC`、`THIRD_PARTY_MIT_LICENSE`。
 
 ## 第三方
 
