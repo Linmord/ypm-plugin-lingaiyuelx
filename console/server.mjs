@@ -10,44 +10,93 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fileURLToPath } from 'node:url';
 import { installHost } from './host-shim.mjs';
-import { manualCommand, planLogWindow } from './logcmd.mjs';
+import { manualCommand, planTerminalWindow } from './logcmd.mjs';
+import { createSourceManager } from './sources.mjs';
 import { withRemoved } from '../shared/accounts.js';
+import { normalizeQualityMode } from '../shared/audio-probe.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 const PORT = Number(process.env.PORT || 47800);
 
-// 各平台的宿主数据目录（见插件文档「插件目录」表）：
-//   Windows  %APPDATA%\YesPlayMusic
-//   macOS    ~/Library/Application Support/YesPlayMusic
-//   Linux    $XDG_DATA_HOME/YesPlayMusic（默认 ~/.local/share/YesPlayMusic）
-function hostRoot() {
+function argValue(flag) {
+  const at = process.argv.indexOf(flag);
+  return at > 0 && process.argv[at + 1] ? process.argv[at + 1] : '';
+}
+
+function cleanDir(value) {
+  return value ? path.resolve(String(value)) : '';
+}
+
+function parentRoot(dir, folder) {
+  if (!dir) return '';
+  const parent = path.dirname(dir);
+  return path.basename(parent).toLowerCase() === folder.toLowerCase() ? path.dirname(parent) : '';
+}
+
+// 3.2 的 Go 版使用 YesPlayMusic-go；3.0 / 3.1 的 Flutter 版使用 YesPlayMusic。
+// 正常由宿主拉起时，优先使用 host.dir / host.dataDir，不再靠目录名猜。
+function appRootCandidates() {
   const home = process.env.HOME || process.env.USERPROFILE || '';
   switch (process.platform) {
-    case 'win32':
-      return path.join(process.env.APPDATA || home, 'YesPlayMusic');
-    case 'darwin':
-      return path.join(home, 'Library', 'Application Support', 'YesPlayMusic');
-    default:
-      return path.join(process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'YesPlayMusic');
+    case 'win32': {
+      const base = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+      return ['YesPlayMusic-go', 'YesPlayMusic-go-dev', 'YesPlayMusic'].map((name) => path.join(base, name));
+    }
+    case 'darwin': {
+      const base = path.join(home, 'Library', 'Application Support');
+      return ['YesPlayMusic-go', 'YesPlayMusic-go-dev', 'YesPlayMusic'].map((name) => path.join(base, name));
+    }
+    default: {
+      const config = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
+      const data = process.env.XDG_DATA_HOME || path.join(home, '.local', 'share');
+      return [
+        path.join(config, 'YesPlayMusic-go'),
+        path.join(config, 'YesPlayMusic-go-dev'),
+        path.join(data, 'YesPlayMusic'),
+      ];
+    }
   }
 }
 
-const ROOT = hostRoot();
-// 由插件 spawn 时 HERE 就是插件目录里的 console/，上一级即插件根
-const PLUGIN_DIR = process.env.PLUGIN_DIR
-  || path.join(ROOT, 'plugins', 'multisource');
-const DATA_DIR = process.env.DATA_DIR
-  || path.join(ROOT, 'plugin-data', 'multisource');
+// 由插件 spawn 时 HERE 就是插件目录里的 console/，上一级永远是正确的插件根。
+const PLUGIN_DIR = cleanDir(argValue('--plugin-dir') || process.env.PLUGIN_DIR) || path.resolve(HERE, '..');
+const PLUGIN_ID = (() => {
+  try {
+    return JSON.parse(readFileSync(path.join(PLUGIN_DIR, 'plugin.json'), 'utf8')).id || 'multisource';
+  } catch {
+    return 'multisource';
+  }
+})();
+
+function findInstalledRoot(id) {
+  const roots = appRootCandidates();
+  for (const root of roots) {
+    if (existsSync(path.join(root, 'plugins', id, 'plugin.json'))) return root;
+  }
+  for (const root of roots) {
+    if (existsSync(path.join(root, 'plugin-data', id))) return root;
+  }
+  return roots[0];
+}
+
+const explicitDataDir = cleanDir(argValue('--data-dir') || process.env.DATA_DIR);
+const rootFromPlugin = parentRoot(PLUGIN_DIR, 'plugins');
+const rootFromData = parentRoot(explicitDataDir, 'plugin-data');
+const ROOT = cleanDir(process.env.YPM_APP_ROOT) || rootFromPlugin || rootFromData || findInstalledRoot(PLUGIN_ID);
+const DATA_DIR = explicitDataDir || path.join(ROOT, 'plugin-data', PLUGIN_ID);
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+const DIAG_LOG_FILE = path.join(DATA_DIR, 'files', 'logs', 'diagnostics.log');
+const HOST_LOG_FILE = path.join(ROOT, 'logs', 'app.log');
+const LOGTAIL_SCRIPT = path.join(HERE, 'logtail.mjs');
 
 // 由插件启动时传入 --parent <pid>：父进程没了就自己退出，
 // 避免宿主异常结束留下孤儿进程占着端口。
 // 默认看护父进程：宿主 spawn 出来的子进程，ppid 就是宿主进程。
 // 宿主被强杀时不会替我们收进程，所以自己盯着。
 const PARENT_PID = (() => {
-  const i = process.argv.indexOf('--parent');
-  if (i > 0 && process.argv[i + 1]) return Number(process.argv[i + 1]);
+  const arg = Number(argValue('--parent'));
+  if (arg > 0) return arg;
   // 手动从 bat 启动时 ppid 是 cmd，父进程一关也该退出，行为一致
   return process.ppid || 0;
 })();
@@ -64,6 +113,8 @@ if (PARENT_PID && PARENT_PID > 0) {
 
 const PROVIDERS = ['netease', 'qq'];
 const LABEL = { netease: '网易云音乐', qq: 'QQ 音乐' };
+const EVALUATION_TRACK_LIMIT = 600;
+const evaluationTracks = new Map();
 
 const PROBE_FILE = path.join(process.env.TEMP || '/tmp', 'ypm-probe.log');
 const log = (msg) => {
@@ -71,6 +122,10 @@ const log = (msg) => {
   console.log(line);
   try { appendFileSync(PROBE_FILE, line + '\n', 'utf8'); } catch { /* 落盘失败不影响主流程 */ }
 };
+// 第三方洛雪脚本偶尔会抛出没人接管的异步拒绝；控制台不能因此退出
+process.on('unhandledRejection', (reason) => {
+  log('捕获未处理的异步错误（已忽略）: ' + (reason && reason.message ? reason.message : String(reason)));
+});
 // 插件里的 console.log 走的是本进程 stdout，重定向到文件时可能被缓冲；
 // 这里同步镜像一份到独立文件，扫码探针才不会丢。
 for (const level of ['log', 'warn', 'error']) {
@@ -85,13 +140,28 @@ for (const level of ['log', 'warn', 'error']) {
 
 function readSettings() {
   if (!existsSync(SETTINGS_FILE)) return {};
-  try { return JSON.parse(readFileSync(SETTINGS_FILE, 'utf8')); } catch { return {}; }
+  try { return JSON.parse(readFileSync(SETTINGS_FILE, 'utf8').replace(/^\uFEFF/, '')); } catch { return {}; }
 }
 function writeSettings(next) {
   // 数据目录可能还不存在（首次运行、或用户指了一个新路径），先建再写
   mkdirSync(DATA_DIR, { recursive: true });
   writeFileSync(SETTINGS_FILE, JSON.stringify(next, null, 2), 'utf8');
 }
+function migrateLegacySettings() {
+  const current = readSettings();
+  const next = { ...current };
+  let changed = false;
+  for (const key of ['quality', 'qq:quality', 'netease:quality']) {
+    if (!Object.prototype.hasOwnProperty.call(next, key)) continue;
+    const normalized = normalizeQualityMode(next[key]);
+    if (normalized && normalized !== next[key]) {
+      next[key] = normalized;
+      changed = true;
+    }
+  }
+  if (changed) writeSettings(next);
+}
+migrateLegacySettings();
 
 // 登录二维码状态：宿主用 signInPrompt 推给 UI，这里转成轮询接口
 const prompts = { netease: null, qq: null };
@@ -100,7 +170,7 @@ const loginState = {
   qq: { status: 'idle', message: '' },
 };
 
-installHost({
+const hostBridge = installHost({
   dataDir: DATA_DIR,
   pluginDir: PLUGIN_DIR,
   getSettings: readSettings,
@@ -134,6 +204,28 @@ installHost({
 
 let activeLogin = null;
 
+const pluginApi = () => import(pathToFileURL(path.join(PLUGIN_DIR, 'index.js')).href);
+const sourceManager = createSourceManager({
+  getApi: pluginApi,
+  files: hostBridge.files,
+  log,
+  getSettings: readSettings,
+});
+
+function bumpLoginEpoch(name) {
+  const key = 'p:' + name + ':sessionEpoch';
+  const current = Number(hostBridge.storage.get(key)) || 0;
+  hostBridge.storage.set(key, current + 1);
+}
+
+function markSignedIn(name) {
+  const current = hostBridge.storage.get('p:core:hiddenProviders');
+  const hidden = Array.isArray(current) ? current : [];
+  hostBridge.storage.set('p:core:hiddenProviders', hidden.filter((item) => item !== name));
+  hostBridge.storage.set('p:core:lastSignInProvider', name);
+  hostBridge.storage.set('p:core:shownProvider', name);
+}
+
 const modules = new Map();
 async function provider(name) {
   if (modules.has(name)) return modules.get(name);
@@ -142,6 +234,104 @@ async function provider(name) {
   const mod = await import(pathToFileURL(file).href);
   modules.set(name, mod);
   return mod;
+}
+
+let qqModelPromise = null;
+function loadQqModels() {
+  if (!qqModelPromise) {
+    qqModelPromise = import(pathToFileURL(path.join(PLUGIN_DIR, 'providers', 'qq', 'models.js')).href)
+      .catch(() => null);
+  }
+  return qqModelPromise;
+}
+
+function projectEvaluationTrack(track) {
+  return {
+    key: track.key,
+    provider: track.provider || '',
+    id: track.id || '',
+    platform: track.platform || '',
+    title: track.title || '',
+    artist: track.artist || '',
+    album: track.album || '',
+    durationSec: Number(track.durationSec) || 0,
+    sample: Boolean(track.sample),
+  };
+}
+
+function rememberEvaluationTrack(track) {
+  if (!track || !track.key) return;
+  evaluationTracks.delete(track.key);
+  evaluationTracks.set(track.key, track);
+  while (evaluationTracks.size > EVALUATION_TRACK_LIMIT) {
+    evaluationTracks.delete(evaluationTracks.keys().next().value);
+  }
+}
+
+function buildEvaluationMusicInfo(track, platform) {
+  const rawId = String(track.id || '');
+  const duration = Math.max(0, Number(track.durationSec) || 0);
+  const mediaMid = platform === 'tx' ? String(track.mediaMid || rawId) : rawId;
+  const info = {
+    id: rawId, musicId: rawId, songmid: rawId, rid: rawId,
+    songId: rawId, songMid: rawId, mid: rawId,
+    name: track.title || '', title: track.title || '',
+    artist: track.artist || '', singer: track.artist || '',
+    album: track.album || '', albumName: track.album || '',
+    duration, interval: duration, source: platform,
+    hash: rawId, FileHash: rawId, HQFileHash: '', SQFileHash: '',
+  };
+  if (platform === 'tx') {
+    info.strMediaMid = mediaMid;
+    info.mediaMid = mediaMid;
+  }
+  return info;
+}
+
+function initSampleTracks() {
+  for (const sample of sourceManager.getSampleTracks()) {
+    rememberEvaluationTrack({ ...sample, musicInfo: sample.musicInfo });
+  }
+}
+
+async function searchEvaluationTracks(providerName, rawQuery) {
+  const query = String(rawQuery || '').trim();
+  if (!['qq', 'netease'].includes(providerName)) throw new Error('不支持的搜索平台');
+  if (!query) return [];
+  const mod = await provider(providerName);
+  const result = await mod.search({ query, kind: 'tracks', offset: 0 });
+  const items = Array.isArray(result && result.tracks) ? result.tracks : [];
+  const platform = providerName === 'qq' ? 'tx' : 'wy';
+  const models = providerName === 'qq' ? await loadQqModels() : null;
+  const tracks = [];
+  for (const item of items.slice(0, 30)) {
+    const id = String(item && item.id || '').trim();
+    if (!id) continue;
+    const artist = Array.isArray(item.artists)
+      ? item.artists.map((entry) => entry && entry.name).filter(Boolean).join(' / ')
+      : '';
+    let mediaMid = '';
+    if (models && models.songCache) {
+      const raw = models.songCache.get(id);
+      mediaMid = String(raw && raw.file && raw.file.media_mid || raw && raw.strMediaMid || '').trim();
+    }
+    const track = {
+      key: providerName + ':' + id,
+      provider: providerName,
+      id,
+      platform,
+      title: String(item.name || '未知歌曲').trim(),
+      artist: artist || '未知歌手',
+      album: String(item.album && item.album.name || ''),
+      durationSec: Math.round((Number(item.duration) || 0) / 1000),
+      mediaMid,
+      sample: false,
+    };
+    track.musicInfo = buildEvaluationMusicInfo(track, platform);
+    rememberEvaluationTrack(track);
+    tracks.push(projectEvaluationTrack(track));
+  }
+  return tracks;
 }
 
 const mask = (v) => {
@@ -176,14 +366,23 @@ async function status() {
   }
   const settings = readSettings();
   // 标出当前使用中的音源，UI 用它高亮
-  const active = String(settings.activeProvider || 'netease');
+  const saved = String(settings.activeProvider || '').trim();
+  const recent = hostBridge.storage.get('p:core:lastSignInProvider');
+  const active = PROVIDERS.includes(saved) ? saved : (PROVIDERS.includes(recent) ? recent : 'netease');
   for (const p of out) p.active = p.name === active;
   // 插件版本：直接读 plugin.json，页脚显示用
   let version = '';
   try {
     version = JSON.parse(readFileSync(path.join(PLUGIN_DIR, 'plugin.json'), 'utf8')).version || '';
   } catch { /* 读不到就不显示 */ }
-  return { providers: out, settings, activeProvider: active, version };
+  return {
+    providers: out,
+    settings,
+    activeProvider: active,
+    version,
+    pluginDir: PLUGIN_DIR,
+    dataDir: DATA_DIR,
+  };
 }
 
 function json(res, code, body) {
@@ -228,15 +427,11 @@ const server = http.createServer(async (req, res) => {
       // 同一时间只允许一个音源在登录。
       // 否则旧登录的 signInPrompt 会把提示写到新登录的卡片上
       // （host.signInPrompt 不带 provider，只能靠 activeLogin 归属）。
-      const storeFile = path.join(DATA_DIR, 'storage.json');
       for (const other of PROVIDERS) {
         if (other === name) continue;
         if (loginState[other] && loginState[other].status === 'pending') {
           try {
-            const store = existsSync(storeFile) ? JSON.parse(readFileSync(storeFile, 'utf8')) : {};
-            const key = 'p:' + other + ':sessionEpoch';
-            store[key] = (Number(store[key]) || 0) + 1;
-            writeFileSync(storeFile, JSON.stringify(store), 'utf8');
+            bumpLoginEpoch(other);
           } catch (e) { /* 忽略 */ }
           loginState[other] = { status: 'idle', message: '已取消' };
           prompts[other] = null;
@@ -248,6 +443,7 @@ const server = http.createServer(async (req, res) => {
       loginState[name] = { status: 'pending', message: '正在获取二维码…' };
       // 登录是长任务（扫码最长 10 分钟），不阻塞 HTTP 响应
       mod.signIn().then((account) => {
+        if (account) markSignedIn(name);
         loginState[name] = { status: account ? 'done' : 'idle', message: account ? '登录成功' : '已取消' };
         prompts[name] = null;
         log(name + ' 登录成功: ' + (account ? account.name : '(取消)'));
@@ -278,6 +474,7 @@ const server = http.createServer(async (req, res) => {
           musickey: body.musickey,
           loginType: body.loginType,
         });
+        markSignedIn('qq');
         log('qq 手动 cookie 登录成功: ' + (account && account.name ? account.name : '(未知)'));
         return json(res, 200, { ok: true, account });
       } catch (e) {
@@ -287,11 +484,43 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    if (url.pathname === '/api/debug/logs' && req.method === 'POST') {
-      // 宿主没给插件设置按钮的控件，但用户就在电脑前：替他弹一个终端跟踪日志最省事。
-      // Windows 用 PowerShell，macOS 用自带 Terminal，Linux 依次试常见终端。
-      const logFile = path.join(ROOT, 'logs', 'app.log');
-      const plan = planLogWindow(process.platform, logFile);
+    if (url.pathname === '/api/debug/diagnostics' && req.method === 'GET') {
+      let text = '';
+      let readError = '';
+      try {
+        text = readFileSync(DIAG_LOG_FILE, 'utf8');
+      } catch (e) {
+        if (!e || e.code !== 'ENOENT') readError = e && e.message ? e.message : String(e);
+      }
+      if (text.length > 300000) text = text.slice(-300000);
+      return json(res, 200, {
+        ok: true,
+        exists: existsSync(DIAG_LOG_FILE),
+        text,
+        bytes: Buffer.byteLength(text, 'utf8'),
+        lines: text ? text.split(/\r?\n/).length : 0,
+        error: readError,
+      });
+    }
+
+    if (url.pathname === '/api/debug/diagnostics/clear' && req.method === 'POST') {
+      try {
+        mkdirSync(path.dirname(DIAG_LOG_FILE), { recursive: true });
+        writeFileSync(DIAG_LOG_FILE, '', 'utf8');
+        return json(res, 200, { ok: true });
+      } catch (e) {
+        return json(res, 500, { ok: false, error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    if ((url.pathname === '/api/debug/logs' || url.pathname === '/api/debug/terminal') && req.method === 'POST') {
+      // 在三平台原生终端里运行 logtail.mjs，同时跟踪插件诊断日志与过滤后的宿主 app.log。
+      const argv = [process.execPath, LOGTAIL_SCRIPT, '--diag', DIAG_LOG_FILE, '--host', HOST_LOG_FILE];
+      const plan = planTerminalWindow(process.platform, {
+        argv,
+        title: '小林的音源扩展 · 终端日志',
+        cwd: HERE,
+      });
       const attempts = [plan, ...(plan.fallbacks || [])];
       const failures = [];
 
@@ -300,7 +529,12 @@ const server = http.createServer(async (req, res) => {
           let settled = false;
           let child;
           try {
-            child = spawn(attempt.cmd, attempt.args, { detached: true, stdio: 'ignore', windowsHide: false });
+            child = spawn(attempt.cmd, attempt.args, {
+              detached: true,
+              stdio: 'ignore',
+              windowsHide: false,
+              cwd: attempt.cwd || HERE,
+            });
           } catch (e) {
             return resolve({ ok: false, error: e && e.message ? e.message : String(e) });
           }
@@ -315,25 +549,31 @@ const server = http.createServer(async (req, res) => {
             child.unref();
             resolve({ ok: true });
           });
-          // 兜底：个别平台不给 spawn 事件，120ms 内没报错就当起来了
-          setTimeout(() => {
+          // 兜底：个别平台不给 spawn 事件，等待 1 秒仍无报错就当已启动
+          const timer = setTimeout(() => {
             if (settled) return;
             settled = true;
             child.unref();
             resolve({ ok: true });
-          }, 120);
+          }, 1000);
+          if (typeof timer.unref === 'function') timer.unref();
         });
 
         if (started.ok) {
-          log('已打开日志窗口（' + attempt.via + '）');
-          return json(res, 200, { ok: true, via: attempt.via, exists: existsSync(logFile), path: logFile });
+          const files = [
+            { label: '插件诊断', path: DIAG_LOG_FILE, exists: existsSync(DIAG_LOG_FILE) },
+            { label: '宿主日志', path: HOST_LOG_FILE, exists: existsSync(HOST_LOG_FILE) },
+          ];
+          log('已在终端打开日志窗口（' + attempt.via + '）：插件诊断 + 宿主日志');
+          return json(res, 200, { ok: true, via: attempt.via, files });
         }
         failures.push(attempt.via + ': ' + started.error);
       }
 
+      const command = manualCommand(process.platform, { argv });
       return json(res, 500, {
-        error: '没有找到可用的终端，请手动在终端里执行下面的命令',
-        command: manualCommand(process.platform, logFile),
+        error: '没有找到可用终端，可手动运行：' + command,
+        command,
         tried: attempts.map((a) => a.via),
         failures,
       });
@@ -342,24 +582,79 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/capabilities') {
       // 只对 qq provider 探一次：确认插件运行环境能不能执行导入的脚本
       const mod = await provider('qq');
-      const api = await import(pathToFileURL(path.join(PLUGIN_DIR, 'index.js')).href);
+      const api = await pluginApi();
       const probe = typeof api.probeCapabilities === 'function' ? api.probeCapabilities() : { error: '插件没有 probeCapabilities' };
       return json(res, 200, { probe, provider: Boolean(mod) });
     }
 
     if (url.pathname === '/api/sources/luoxue') {
-      const api = await import(pathToFileURL(path.join(PLUGIN_DIR, 'index.js')).href);
-      const list = typeof api.listSources === 'function' ? api.listSources() : [];
-      return json(res, 200, { scripts: list });
+      return json(res, 200, await sourceManager.getState());
+    }
+
+    if (url.pathname === '/api/sources/subscription') {
+      return json(res, 200, await sourceManager.getState());
+    }
+
+    if (url.pathname === '/api/sources/subscription/sync' && req.method === 'POST') {
+      const result = sourceManager.startSync('manual');
+      if (result.started) log('开始手动同步订阅音源并检查可用性');
+      return json(res, 200, { ok: true, ...result });
+    }
+
+    if (url.pathname === '/api/sources/subscription/restore' && req.method === 'POST') {
+      const result = sourceManager.restoreSuppressed();
+      if (result.started) log('已恢复被移除的订阅音源，开始重新同步');
+      return json(res, 200, { ok: true, ...result });
+    }
+
+    if (url.pathname === '/api/sources/subscription/custom' && req.method === 'POST') {
+      const body = await readBody(req);
+      try {
+        if (body.action === 'remove') {
+          const result = await sourceManager.removeCustomRepo(body.id);
+          log('已移除自定义订阅仓库：' + (result.repo && (result.repo.label || result.repo.repo) || body.id));
+          return json(res, 200, { ok: true, ...result });
+        }
+        const result = sourceManager.addCustomRepo({
+          repo: body.repo,
+          branch: body.branch,
+          file: body.file,
+          label: body.label,
+        });
+        log('已添加自定义订阅仓库：' + result.repo.repo);
+        return json(res, 200, { ok: true, ...result });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    if (url.pathname === '/api/sources/check' && req.method === 'POST') {
+      const body = await readBody(req);
+      const names = Array.isArray(body.names) ? body.names.map(String).filter(Boolean) : null;
+      const result = sourceManager.startCheck('manual', names && names.length ? names : null);
+      if (result.started) log('开始手动检查音源可用性');
+      return json(res, 200, { ok: true, ...result });
+    }
+
+    if (url.pathname === '/api/sources/enable' && req.method === 'POST') {
+      const { name } = await readBody(req);
+      try {
+        sourceManager.enableSource(name);
+        log('重新启用音源「' + String(name || '').trim() + '」，正在复检');
+        return json(res, 200, { ok: true, state: await sourceManager.getState() });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
     }
 
     if (url.pathname === '/api/sources/import' && req.method === 'POST') {
       const { name, source } = await readBody(req);
-      const api = await import(pathToFileURL(path.join(PLUGIN_DIR, 'index.js')).href);
+      const api = await pluginApi();
       if (typeof api.importSource !== 'function') return json(res, 400, { error: '当前插件版本不支持导入音源' });
       try {
         // 异步初始化的脚本要等它 send(inited)，所以这里 await
         const info = await api.importSource({ name, source });
+        sourceManager.onManualImport(info.name);
         log('导入洛雪音源「' + info.name + '」支持: ' + info.sources.join(','));
         return json(res, 200, { ok: true, info, scripts: api.listSources() });
       } catch (e) {
@@ -371,10 +666,11 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/api/sources/importUrl' && req.method === 'POST') {
       const { name, url: sourceUrl } = await readBody(req);
-      const api = await import(pathToFileURL(path.join(PLUGIN_DIR, 'index.js')).href);
+      const api = await pluginApi();
       if (typeof api.importSourceFromUrl !== 'function') return json(res, 400, { error: '当前插件版本不支持网络导入' });
       try {
         const info = await api.importSourceFromUrl({ name, url: sourceUrl });
+        sourceManager.onManualImport(info.name);
         log('从网络导入「' + info.name + '」: ' + (info.from || sourceUrl));
         return json(res, 200, { ok: true, info, scripts: api.listSources() });
       } catch (e) {
@@ -386,23 +682,11 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/api/sources/reorder' && req.method === 'POST') {
       const { names } = await readBody(req);
-      const api = await import(pathToFileURL(path.join(PLUGIN_DIR, 'index.js')).href);
+      const api = await pluginApi();
       if (typeof api.reorderSources !== 'function') return json(res, 400, { error: '当前插件版本不支持排序' });
       try {
         const scripts = api.reorderSources({ names });
-        log('音源顺序已更新: ' + (names || []).join(' > '));
-        return json(res, 200, { ok: true, scripts });
-      } catch (e) {
-        return json(res, 400, { error: e && e.message ? e.message : String(e) });
-      }
-    }
-
-    if (url.pathname === '/api/sources/reorder' && req.method === 'POST') {
-      const { names } = await readBody(req);
-      const api = await import(pathToFileURL(path.join(PLUGIN_DIR, 'index.js')).href);
-      if (typeof api.reorderSources !== 'function') return json(res, 400, { error: '当前插件版本不支持排序' });
-      try {
-        const scripts = api.reorderSources({ names });
+        await sourceManager.rebuildRoutes();
         log('音源顺序已更新: ' + (names || []).join(' > '));
         return json(res, 200, { ok: true, scripts });
       } catch (e) {
@@ -412,13 +696,78 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/api/sources/remove' && req.method === 'POST') {
       const { name } = await readBody(req);
-      const api = await import(pathToFileURL(path.join(PLUGIN_DIR, 'index.js')).href);
+      const api = await pluginApi();
       try {
+        const before = (typeof api.listSources === 'function' ? api.listSources() : [])
+          .find((item) => item.name === name);
         api.removeSource({ name });
+        sourceManager.onSourceRemoved(name, Boolean(before && before.subscription));
         return json(res, 200, { ok: true, scripts: api.listSources() });
       } catch (e) {
         return json(res, 400, { error: e && e.message ? e.message : String(e) });
       }
+    }
+
+    if (url.pathname === '/api/evaluate/samples' && req.method === 'GET') {
+      const samples = sourceManager.getSampleTracks().map((sample) => projectEvaluationTrack(sample));
+      return json(res, 200, { samples });
+    }
+
+    if (url.pathname === '/api/evaluate/search' && req.method === 'GET') {
+      const providerName = url.searchParams.get('provider') || 'qq';
+      const query = url.searchParams.get('q') || '';
+      if (!['qq', 'netease'].includes(providerName)) {
+        return json(res, 400, { error: '不支持的搜索平台' });
+      }
+      if (!query.trim()) return json(res, 200, { provider: providerName, tracks: [] });
+      try {
+        const tracks = await searchEvaluationTracks(providerName, query);
+        return json(res, 200, { provider: providerName, tracks });
+      } catch (e) {
+        return json(res, 400, { error: '搜索失败：' + (e && e.message ? e.message : String(e)) });
+      }
+    }
+
+    if (url.pathname === '/api/evaluate/start' && req.method === 'POST') {
+      const body = await readBody(req);
+      const trackKey = String(body.trackKey || '').trim();
+      const track = evaluationTracks.get(trackKey);
+      if (!track) return json(res, 404, { error: '歌曲信息已过期，请重新搜索并选择' });
+      try {
+        const result = await sourceManager.startEvaluation({
+          track,
+          platform: body.platform,
+          qualities: body.qualities,
+          sources: body.sources,
+        });
+        if (!result.started) {
+          return json(res, 409, { error: '已有评测任务正在运行，请等待完成或先停止', ...result });
+        }
+        log('开始音源评测：' + track.title + ' · ' + String(body.platform || ''));
+        return json(res, 200, { ok: true, ...result });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    if (url.pathname === '/api/evaluate/status' && req.method === 'GET') {
+      const id = url.searchParams.get('id') || '';
+      const job = sourceManager.getEvaluation(id);
+      if (!job) return json(res, 404, { error: '评测任务不存在' });
+      return json(res, 200, job);
+    }
+
+    if (url.pathname === '/api/evaluate/latest' && req.method === 'GET') {
+      const job = sourceManager.getLastEvaluation();
+      return json(res, 200, { job: job || null });
+    }
+
+    if (url.pathname === '/api/evaluate/cancel' && req.method === 'POST') {
+      const body = await readBody(req);
+      const result = sourceManager.cancelEvaluation(body.id);
+      if (!result.ok) return json(res, 404, { error: result.error || '评测任务不存在' });
+      if (result.stopping) log('已请求停止音源评测：' + String(body.id || ''));
+      return json(res, 200, result);
     }
 
     if (url.pathname === '/api/accounts') {
@@ -433,6 +782,7 @@ const server = http.createServer(async (req, res) => {
       const accounts = mod.switchAccount(id);
       // 同时记下这个账号属于哪个音源，插件用它决定首页/账号显示
       writeSettings({ ...readSettings(), activeProvider: 'qq' });
+      markSignedIn('qq');
       log('切换账号: ' + id + '（音源 qq）');
       return json(res, 200, { ok: true, accounts });
     }
@@ -483,13 +833,8 @@ const server = http.createServer(async (req, res) => {
       if (PROVIDERS.includes(name)) {
         // 真正取消：增加 sessionEpoch，插件的 signIn 循环靠它中断。
         // 只清 prompts 不够——插件后台还在推二维码，刷新后会复活。
-        const storeFile = path.join(DATA_DIR, 'storage.json');
         try {
-          const store = existsSync(storeFile) ? JSON.parse(readFileSync(storeFile, 'utf8')) : {};
-          const key = 'p:' + name + ':sessionEpoch';
-          store[key] = (Number(store[key]) || 0) + 1;
-          mkdirSync(DATA_DIR, { recursive: true });
-          writeFileSync(storeFile, JSON.stringify(store), 'utf8');
+          bumpLoginEpoch(name);
         } catch (e) {
           log('取消登录时更新 sessionEpoch 失败: ' + e.message);
         }
@@ -509,6 +854,7 @@ const server = http.createServer(async (req, res) => {
 
 // 启动就把数据目录建好，避免第一次写设置时才报错
 mkdirSync(DATA_DIR, { recursive: true });
+initSampleTracks();
 
 server.on('error', (e) => {
   if (e && e.code === 'EADDRINUSE') {
@@ -523,4 +869,5 @@ server.listen(PORT, '127.0.0.1', () => {
   log('管理控制台已启动: http://127.0.0.1:' + PORT);
   log('插件目录: ' + PLUGIN_DIR);
   log('数据目录: ' + DATA_DIR);
+  sourceManager.startScheduler();
 });
