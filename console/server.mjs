@@ -450,6 +450,14 @@ const server = http.createServer(async (req, res) => {
       return res.end(html);
     }
 
+    if (url.pathname === '/api/provider' && req.method === 'GET') {
+      const saved = String(readSettings().activeProvider || '').trim();
+      const override = String(hostBridge.storage.get('p:core:providerOverride') || '').trim();
+      const recent = String(hostBridge.storage.get('p:core:lastSignInProvider') || '').trim();
+      const provider = PROVIDERS.includes(override) ? override : PROVIDERS.includes(saved) ? saved : PROVIDERS.includes(recent) ? recent : 'netease';
+      return json(res, 200, { provider });
+    }
+
     if (url.pathname === '/api/status') return json(res, 200, await status());
 
     if (url.pathname === '/api/qq/image' && (req.method === 'GET' || req.method === 'HEAD')) {

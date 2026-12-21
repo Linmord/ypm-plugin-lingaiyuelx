@@ -173,6 +173,41 @@ function maybeInvalidateOnProviderChange() {
   } catch (_) {}
 }
 
+/**
+ * 控制台是另一个进程，写 settings.json / storage.json 后播放器运行时不会立刻看到
+ * （宿主内存里缓存着设置与存储）。这里每 2 秒轻量轮询控制台当前平台，
+ * 发现变化就写入本进程的覆盖值并失效全部缓存，控制台切换无需重载插件即可在
+ * 下次进入首页/发现页时生效。头像仍由宿主在启动/设置保存时刷新，不受轮询影响。
+ */
+let polledProvider = '';
+function scheduleProviderPoll() {
+  if (typeof host === 'undefined' || host.__console) return;
+  if (typeof setTimeout !== 'function') return;
+  const tick = async () => {
+    try {
+      const resp = await fetch(CONSOLE_URL + '/api/provider', { signal: AbortSignal.timeout(1500) });
+      if (resp.ok) {
+        const data = await resp.json().catch(() => null);
+        const name = String(data?.provider || '').trim();
+        if (PROVIDERS.includes(name)) {
+          if (!polledProvider) polledProvider = effectiveProvider() || name;
+          if (name !== polledProvider) {
+            polledProvider = name;
+            store.set('providerOverride', name);
+            try {
+              if (host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate();
+            } catch (_) {}
+            console.warn(`[multisource] 检测到控制台切换平台 → ${name}，已失效全部缓存`);
+          }
+        }
+      }
+    } catch (_) {}
+    setTimeout(tick, 2000);
+  };
+  setTimeout(tick, 2000);
+}
+scheduleProviderPoll();
+
 function target(value) {
   const { provider, id } = decode(value);
   // 裸 id 优先归当前账号所属音源，而不是写死网易云：
