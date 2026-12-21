@@ -10,10 +10,12 @@ import { fail } from '../providers/qq/client.js';
 import { t } from '../shared/i18n.js';
 import { scoped } from './storage.js';
 import { findId } from './searchid.js';
+import { cappedTimeoutMs, pushAmbientDeadline, popAmbientDeadline } from './deadline.js';
+import { unmaskText, unwrapMaskedUrl } from './unmask.js';
 import {
   detectTrialUrl, parseAudioDuration, evaluatePlaybackClip,
   evaluateAudioQuality, qualityRank, qualityLabel, QUALITY_ORDER,
-  normalizeCoreQuality, normalizeQualityMode,
+  normalizeCoreQuality, normalizeQualityMode, CORE_QUALITIES,
 } from './audio-probe.js';
 
 /** 同时运行的音源上限，避免用户导入太多把内存吃满 */
@@ -26,6 +28,9 @@ const INITED_WAIT = 2000;
 const PREFLIGHT_TIMEOUT = 2500;
 /** 单次回落取址 + 试播的总预算（毫秒）；QQ 可用源较少，封顶 10 秒避免连续等待慢源 */
 const RESOLVE_BUDGET = 10000;
+/** 播放器运行时无全局截止时的回落预算（毫秒）：与控制台共用 10 秒；防禁用靠懒加载逐项让出
+ *  事件循环（同步片上限 5 秒），不是靠墙钟总时长。控制台评测/检查不走此限 */
+const PLAYER_RESOLVE_BUDGET = 10000;
 const PROBE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36';
 /** 宿主 toast 的文本上限 */
 const NOTICE_LIMIT = 120;
@@ -44,9 +49,44 @@ const PLATFORM_LABEL = {
 /** 已加载的音源：key 是用户起的名字。脚本原文存 host.files，跨进程每次按磁盘同步 */
 const loaded = new Map();
 const pendingHits = new Map();
+const hitMemory = new Map();
+const HIT_MEMORY_TTL = 2 * 60 * 60 * 1000;
+const HIT_TOAST_DEDUPE_MS = 90 * 1000;
 const store = scoped('luoxue');
 const STORE_FILE = 'luoxue/scripts.json';
 const HEALTH_FILE = 'luoxue/health.json';
+const AUTO_STATE_FILE = 'luoxue/auto-maintenance.json';
+const AUTO_SYNC_TTL_MS = 6 * 60 * 60 * 1000;
+const AUTO_CHECK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const AUTO_SLICE_MS = 6000;
+const AUTO_GAP_MS = 150;
+const AUTO_SAMPLES = {
+  wy: {
+    title: '我对缘分小心翼翼',
+    info: {
+      id: '3353437817', musicId: '3353437817', songmid: '3353437817', rid: '3353437817',
+      songId: '3353437817', songMid: '3353437817', mid: '3353437817',
+      name: '我对缘分小心翼翼', title: '我对缘分小心翼翼', artist: '林俊杰', singer: '林俊杰',
+      album: '我对缘分小心翼翼', albumName: '我对缘分小心翼翼', duration: 282, interval: 282, source: 'wy',
+      hash: '3353437817', FileHash: '3353437817', HQFileHash: '', SQFileHash: '', copyrightId: '3353437817',
+    },
+  },
+  tx: {
+    title: '我对缘分小心翼翼',
+    info: {
+      id: '001xu6nK47SZjH', musicId: '001xu6nK47SZjH', songmid: '001xu6nK47SZjH', rid: '001xu6nK47SZjH',
+      songId: '001xu6nK47SZjH', songMid: '001xu6nK47SZjH', mid: '001xu6nK47SZjH',
+      strMediaMid: '001xu6nK47SZjH', mediaMid: '001xu6nK47SZjH',
+      name: '我对缘分小心翼翼', title: '我对缘分小心翼翼', artist: '林俊杰', singer: '林俊杰',
+      album: '我对缘分小心翼翼（影视剧《逐玉》主题曲）', albumName: '我对缘分小心翼翼（影视剧《逐玉》主题曲）',
+      duration: 282, interval: 282, source: 'tx',
+      hash: '001xu6nK47SZjH', FileHash: '001xu6nK47SZjH', HQFileHash: '', SQFileHash: '', copyrightId: '001xu6nK47SZjH',
+    },
+  },
+};
+let autoRunning = false;
+let resolveActiveUntil = 0;
+const autoLoadFailed = new Set();
 let currentOrder = [];
 let lastStateText = null;
 let lastDisabledSignature = '';
@@ -55,6 +95,9 @@ let disabledInfoNames = new Set();
 let savedHashes = new Map();
 let preservedScripts = new Map();
 let restoreTasks = [];
+/** 播放器自动模式懒加载队列：只登记未执行，取址时按截止时间逐个加载，剩余留到下次调用 */
+let lazyItems = [];
+let lazyPending = [];
 
 function filesApi() {
   return typeof host !== 'undefined' && host.files &&
@@ -72,10 +115,11 @@ function isConsoleRuntime() {
 
 function cleanSourceMode(value) {
   const key = String(value ?? '').trim().toLowerCase();
-  return key === 'auto' || key === '自动' ? 'auto' : 'manual';
+  // 未设置时默认全自动；只有明确选了手动才走指定音源
+  return key === 'manual' || key === '手动' ? 'manual' : 'auto';
 }
 
-/** 音源来源：manual（指定，默认）只加载控制台选中的音源；auto 加载全部并走可用音源排序。 */
+/** 音源来源：auto（默认）加载全部并走可用音源排序；manual（指定）只加载控制台选中的音源。 */
 function readSourceSelection() {
   let mode = '';
   let name = '';
@@ -117,6 +161,7 @@ function pickSelectedScript(saved, requestedName) {
 
 function detectEmbeddedSourceNames(text) {
   const names = [];
+  if (!String(text || '').includes('子源')) return names;
   const re = /(?:^|\n)\s*\/\/\s*[=\-]{3,}\s*子源\s*[:：]\s*([^\r\n]+?)\s*\(/g;
   let match;
   while ((match = re.exec(String(text || '')))) {
@@ -165,7 +210,8 @@ function buildWrapperPlans(scripts, disabledKeys) {
     const key = String(item.name);
     const text = item.source;
     const meta = parseScriptInfo(text, key);
-    const wrapper = splitWrapperSource(text);
+    // 无子源标记的脚本直接跳过正则扫描：同步阶段只做原生 includes 预检，避免全量线性扫描占满执行片
+    const wrapper = text.includes('子源') ? splitWrapperSource(text) : null;
     entries.push({
       key,
       text,
@@ -235,14 +281,14 @@ function createScriptConsole(muted, sink = null) {
           if (arg && typeof arg === 'object' && 'message' in arg) return String(arg.message);
           try { return JSON.stringify(arg); } catch (_) { return String(arg); }
         }).join(' ');
-        sink.push(String(text || '').slice(0, 600));
+        sink.push(unmaskText(String(text || '')).slice(0, 600));
         if (sink.length > 200) sink.splice(0, sink.length - 200);
       } catch (_) { /* 日志捕获失败不影响脚本 */ }
     }
     if (muted) return;
     const fn = typeof base[kind] === 'function' ? base[kind] : (typeof base.log === 'function' ? base.log : null);
     if (!fn) return;
-    try { fn.apply(base, args); } catch (_) { /* 忽略脚本日志异常 */ }
+    try { fn.apply(base, args.map((arg) => (typeof arg === 'string' ? unmaskText(arg) : arg))); } catch (_) { /* 忽略脚本日志异常 */ }
   };
   return {
     log: make('log'), info: make('info'), warn: make('warn'), error: make('error'), debug: make('debug'),
@@ -363,16 +409,51 @@ function readSavedState() {
   return { text, scripts, order };
 }
 
+/** 执行单个脚本的加载（立即模式与懒加载共用）；失败时按原样回退保留原文 */
+function processScriptItem(item, plan, { manualRuntime, consoleMode }, pending, preserved) {
+  let key = '';
+  try {
+    key = scriptNameOf(item);
+    if (plan && plan.fullyManaged && !manualRuntime) {
+      dropLoaded(key);
+      if (consoleMode) registerManagedPlaceholder(item, plan, savedHashes.get(key));
+      return;
+    }
+    const executionSource = plan ? plan.executionSource : item.source;
+    const waiting = loadInto(key, executionSource, item.importedAt, {
+      origin: item.origin,
+      subscription: item.subscription,
+      disabledKeys: manualRuntime ? new Set() : disabledKeys,
+      disabledInfoNames: manualRuntime ? new Set() : disabledInfoNames,
+      skipDisabled: !consoleMode && !manualRuntime,
+      wrapperPlan: plan,
+      originalSource: item.source,
+    });
+    if (waiting === null) {
+      dropLoaded(key);
+      if (!consoleMode) preserved.set(key, item);
+      return;
+    }
+    if (waiting && typeof waiting.then === 'function') {
+      pending.push(waiting.catch((e) => {
+        dropLoaded(key);
+        if (!consoleMode) preserved.set(key, item);
+        console.warn('[luoxue] 恢复「' + item.name + '」失败: ' + (e && e.message ? e.message : e));
+      }));
+    }
+  } catch (e) {
+    if (key) dropLoaded(key);
+    if (key && !consoleMode) preserved.set(key, item);
+    console.warn('[luoxue] 恢复「' + item.name + '」失败: ' + (e && e.message ? e.message : e));
+  }
+}
+
 /** 把磁盘版本与当前内存对齐；返回异步初始化音源的 Promise 列表 */
 function syncFromDisk(force = false) {
   const saved = readSavedState();
   if (saved.text !== lastStateText) {
+    // 指纹改为按需计算（hashOf）：不同步全量逐字哈希，文本变化只清缓存
     savedHashes = new Map();
-    for (const item of saved.scripts) {
-      if (item && item.name && typeof item.source === 'string') {
-        savedHashes.set(String(item.name), fingerprint(item.source));
-      }
-    }
   }
   const health = readHealth();
   const nextDisabledKeys = new Set();
@@ -382,12 +463,15 @@ function syncFromDisk(force = false) {
     if (!item || !item.name || typeof item.source !== 'string') continue;
     const key = String(item.name);
     const record = health?.sources?.[key];
-    const hash = savedHashes.get(key) || fingerprint(item.source);
-    if (record && record.enabled === false && (!record.hash || record.hash === hash)) {
-      nextDisabledKeys.add(key);
-      signatureParts.push(key + '@' + hash);
-      const infoName = parseScriptInfo(item.source, key).name || key;
-      nextDisabledInfo.add(normalizeScriptName(infoName));
+    // 只有被禁用的记录才需要比对指纹；其余脚本不进入逐字哈希
+    if (record && record.enabled === false) {
+      const hash = hashOf(key, item.source);
+      if (!record.hash || record.hash === hash) {
+        nextDisabledKeys.add(key);
+        signatureParts.push(key + '@' + hash);
+        const infoName = parseScriptInfo(item.source, key).name || key;
+        nextDisabledInfo.add(normalizeScriptName(infoName));
+      }
     }
   }
   const disabledSignature = signatureParts.sort().join('\u0001');
@@ -404,7 +488,16 @@ function syncFromDisk(force = false) {
   currentOrder = saved.order.slice();
   const validScripts = saved.scripts.filter((item) => item && scriptNameOf(item) && typeof item.source === 'string');
   const selectedItem = manualRuntime ? pickSelectedScript(saved, selection.name) : null;
-  const scriptItems = manualRuntime ? (selectedItem ? [selectedItem] : []) : validScripts;
+  let scriptItems = manualRuntime ? (selectedItem ? [selectedItem] : []) : validScripts;
+  // 播放器自动模式只加载路由表收录的音源：首次播放若同步执行全部脚本容易撞宿主 5 秒上限；
+  // 没有可用路由表（从未检查）时仍全量加载，配合取址侧的无路由顺序回落。
+  if (!consoleMode && !manualRuntime) {
+    const routeNames = routeTableScriptNames(health);
+    if (routeNames && routeNames.size) {
+      const routed = validScripts.filter((item) => routeNames.has(scriptNameOf(item)));
+      if (routed.length) scriptItems = routed;
+    }
+  }
   if (manualRuntime && !selectedItem && validScripts.length) {
     console.warn('[luoxue] 接入方式「指定」没有可加载的音源');
   }
@@ -421,43 +514,23 @@ function syncFromDisk(force = false) {
   }
   const wrapperPlans = buildWrapperPlans(scriptItems, manualRuntime ? new Set() : disabledKeys);
   const pending = [];
-  for (const item of scriptItems) {
-    let key = '';
-    try {
-      key = scriptNameOf(item);
-      const plan = wrapperPlans.get(key) || null;
-      if (plan && plan.fullyManaged && !manualRuntime) {
-        dropLoaded(key);
-        if (consoleMode) registerManagedPlaceholder(item, plan, savedHashes.get(key));
-        continue;
-      }
-      const executionSource = plan ? plan.executionSource : item.source;
-      const waiting = loadInto(key, executionSource, item.importedAt, {
-        origin: item.origin,
-        subscription: item.subscription,
-        disabledKeys: manualRuntime ? new Set() : disabledKeys,
-        disabledInfoNames: manualRuntime ? new Set() : disabledInfoNames,
-        skipDisabled: !consoleMode && !manualRuntime,
-        wrapperPlan: plan,
-        originalSource: item.source,
-      });
-      if (waiting === null) {
-        dropLoaded(key);
-        if (!consoleMode) nextPreserved.set(key, item);
-        continue;
-      }
-      if (waiting && typeof waiting.then === 'function') {
-        pending.push(waiting.catch((e) => {
-          dropLoaded(key);
-          if (!consoleMode) nextPreserved.set(key, item);
-          console.warn('[luoxue] 恢复「' + item.name + '」失败: ' + (e && e.message ? e.message : e));
-        }));
-      }
-    } catch (e) {
-      if (key) dropLoaded(key);
-      if (key && !consoleMode) nextPreserved.set(key, item);
-      console.warn('[luoxue] 恢复「' + item.name + '」失败: ' + (e && e.message ? e.message : e));
+  if (!consoleMode && !manualRuntime) {
+    // 播放器自动模式懒加载：这里只登记队列不执行脚本，取址时由 readyScripts 按截止时间逐个加载，
+    // 本次没加载完的留到下次调用继续，避免首次播放同步执行全部脚本撞宿主上限
+    lazyItems = [];
+    lazyPending = [];
+    for (const item of scriptItems) {
+      const key = scriptNameOf(item);
+      dropLoaded(key);
+      lazyItems.push({ item, plan: wrapperPlans.get(key) || null });
     }
+    preservedScripts = nextPreserved;
+    restoreTasks = [];
+    return restoreTasks;
+  }
+  lazyItems = [];
+  for (const item of scriptItems) {
+    processScriptItem(item, wrapperPlans.get(scriptNameOf(item)) || null, { manualRuntime, consoleMode }, pending, nextPreserved);
   }
   preservedScripts = nextPreserved;
   restoreTasks = pending;
@@ -675,18 +748,18 @@ function createHost(name, sandbox, sourceText) {
         : TIMEOUT;
       const init = {
         method: opts.method || 'GET',
-        headers: opts.headers || {},
-        signal: AbortSignal.timeout(requestTimeout),
+        headers: Object.fromEntries(Object.entries(opts.headers || {}).map(([key, value]) => [key, typeof value === 'string' ? unmaskText(value) : value])),
+        signal: AbortSignal.timeout(cappedTimeoutMs(requestTimeout)),
       };
       if (opts.body !== undefined) {
-        init.body = typeof opts.body === 'string' ? opts.body : JSON.stringify(opts.body);
+        init.body = typeof opts.body === 'string' ? unmaskText(opts.body) : JSON.stringify(opts.body);
       }
       const done = (err, resp, body) => {
         if (typeof callback !== 'function') return;
         try { callback(err, resp, body); }
         catch (e) { console.warn('[luoxue] 脚本 request 回调异常: ' + (e && e.message ? e.message : String(e))); }
       };
-      fetch(url, init)
+      fetch(unwrapMaskedUrl(url), init)
         .then(async (res) => {
           const text = await res.text();
           const headers = {};
@@ -831,6 +904,16 @@ function fingerprint(text) {
     hash = Math.imul(hash, 16777619) >>> 0;
   }
   return hash.toString(16).padStart(8, '0');
+}
+
+/** 按需指纹：先查缓存，缺失才逐字计算；文本变化时由 syncFromDisk 清缓存 */
+function hashOf(name, text) {
+  const key = String(name || '');
+  const cached = savedHashes.get(key);
+  if (cached) return cached;
+  const hash = fingerprint(text);
+  savedHashes.set(key, hash);
+  return hash;
 }
 
 const REGEX_PREFIX_WORDS = [
@@ -1183,6 +1266,7 @@ export async function importScript(name, source, meta = {}) {
   if (!currentOrder.includes(info.name)) currentOrder.push(info.name);
   persist();
   console.warn('[luoxue] 已导入音源「' + info.name + '」，支持: ' + info.sources.join(', '));
+  kickAutoMaintenance();
   return info;
 }
 
@@ -1244,10 +1328,26 @@ function orderScripts() {
   return sortedLoaded();
 }
 
-async function readyScripts() {
+async function readyScripts(deadline) {
   const pending = syncFromDisk();
-  if (pending.length) {
-    await Promise.allSettled(pending);
+  // 播放器自动模式：按截止时间逐个加载懒队列，到点停下，本次用已加载的子集尝试，剩余下次继续
+  while (lazyItems.length) {
+    if (Number.isFinite(deadline) && Date.now() > deadline - 1000) break;
+    const next = lazyItems.shift();
+    processScriptItem(next.item, next.plan, { manualRuntime: false, consoleMode: false }, lazyPending, preservedScripts);
+    // 每个脚本执行完让出事件循环：宿主禁用插件看的是连续同步执行片（5 秒），逐项让出避免触发
+    if (lazyItems.length) await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  const waits = [...pending, ...lazyPending.splice(0)];
+  if (waits.length) {
+    if (Number.isFinite(deadline)) {
+      await Promise.race([
+        Promise.allSettled(waits),
+        new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - 500 - Date.now()))),
+      ]);
+    } else {
+      await Promise.allSettled(waits);
+    }
     if (restoreTasks === pending) restoreTasks = [];
   }
   return sortedLoaded();
@@ -1294,6 +1394,7 @@ function effectiveSourceType(type, url) {
 
 function cleanErrorText(value) {
   let text = value && value.message ? value.message : String(value ?? '');
+  text = unmaskText(text);
   text = text.replace(/https?:\/\/[^\s"'<>]+/g, (url) => {
     try { return new URL(url).host; } catch (_) { return '[链接]'; }
   });
@@ -1390,6 +1491,7 @@ async function readAudioPrefix(res, limit = 32768) {
 }
 
 async function probePlaybackUrl(url, timeoutMs = PREFLIGHT_TIMEOUT, context = {}) {
+  url = unwrapMaskedUrl(url);
   const expectedSec = Number(context && (context.durationSec || context.duration || context.interval)) || 0;
   const startTrial = detectTrialUrl(url);
   if (startTrial) {
@@ -1399,7 +1501,7 @@ async function probePlaybackUrl(url, timeoutMs = PREFLIGHT_TIMEOUT, context = {}
     };
   }
   const controller = new AbortController();
-  const wait = Math.max(1000, Math.min(PREFLIGHT_TIMEOUT, timeoutMs || PREFLIGHT_TIMEOUT));
+  const wait = cappedTimeoutMs(Math.max(1000, Math.min(PREFLIGHT_TIMEOUT, timeoutMs || PREFLIGHT_TIMEOUT)));
   const timer = setTimeout(() => { try { controller.abort(); } catch (_) { /* 已结束 */ } }, wait);
   try {
     const res = await fetch(url, {
@@ -1559,7 +1661,21 @@ async function noticeIsLive(notice) {
   const wanted = notice && notice.trackId != null ? String(notice.trackId) : '';
   if (!wanted) return true;
   const current = await currentTrackId();
-  return !current || current === wanted;
+  return !current || sameTrackId(current, wanted);
+}
+
+function pendingIdRaw(value) {
+  const text = String(value ?? '');
+  const match = text.match(/^(netease|qq):([\s\S]+)$/);
+  return match ? match[2] : text;
+}
+
+function sameTrackId(a, b) {
+  if (a == null || b == null) return false;
+  const sa = String(a);
+  const sb = String(b);
+  if (!sa || !sb) return false;
+  return sa === sb || pendingIdRaw(sa) === pendingIdRaw(sb);
 }
 
 function prunePendingHits(now = Date.now()) {
@@ -1583,17 +1699,68 @@ function rememberPendingHit(trackId, text) {
   prunePendingHits(now);
 }
 
+function pruneHitMemory(now = Date.now()) {
+  for (const [key, item] of hitMemory) {
+    if (!item || now - item.at > HIT_MEMORY_TTL) hitMemory.delete(key);
+  }
+  while (hitMemory.size > 64) {
+    const oldest = hitMemory.keys().next().value;
+    if (oldest === undefined) break;
+    hitMemory.delete(oldest);
+  }
+}
+
+function findHitMemoryKey(trackId) {
+  const key = String(trackId || '');
+  if (!key) return null;
+  if (hitMemory.has(key)) return key;
+  for (const candidate of hitMemory.keys()) {
+    if (sameTrackId(candidate, key)) return candidate;
+  }
+  return null;
+}
+
+function rememberHitMemory(trackId, text, shown) {
+  const key = String(trackId || '');
+  if (!key || !text) return;
+  const now = Date.now();
+  pruneHitMemory(now);
+  hitMemory.delete(key);
+  hitMemory.set(key, { text: clipToastText(text, NOTICE_LIMIT), at: now, shownAt: shown ? now : 0 });
+  pruneHitMemory(now);
+}
+
 /** 预取歌曲真正开始播放时，补发它的命中提示。 */
 export function consumePendingHit(trackId) {
   try {
     const key = String(trackId || '');
     if (!key) return false;
-    const item = pendingHits.get(key);
-    if (!item) return false;
-    pendingHits.delete(key);
-    if (!item.text || Date.now() - item.at > PENDING_HIT_TTL) return false;
     if (!fallbackNoticeEnabled()) return false;
-    notifyFallback(item.text);
+    const now = Date.now();
+    let foundKey = pendingHits.has(key) ? key : null;
+    if (!foundKey) {
+      for (const candidate of pendingHits.keys()) {
+        if (sameTrackId(candidate, key)) { foundKey = candidate; break; }
+      }
+    }
+    if (foundKey) {
+      const item = pendingHits.get(foundKey);
+      pendingHits.delete(foundKey);
+      if (item.text && now - item.at <= PENDING_HIT_TTL) {
+        console.warn('[luoxue] 命中提示已补发: ' + item.text + ' (trackId=' + key + ', storedKey=' + foundKey + ')');
+        notifyFallback(item.text);
+        rememberHitMemory(foundKey, item.text, true);
+        return true;
+      }
+    }
+    const memKey = findHitMemoryKey(key);
+    if (!memKey) return false;
+    const mem = hitMemory.get(memKey);
+    if (!mem || !mem.text || now - mem.at > HIT_MEMORY_TTL) return false;
+    if (mem.shownAt && now - mem.shownAt < HIT_TOAST_DEDUPE_MS) return false;
+    console.warn('[luoxue] 命中提示已补发(开播): ' + mem.text + ' (trackId=' + key + ', storedKey=' + memKey + ')');
+    mem.shownAt = now;
+    notifyFallback(mem.text);
     return true;
   } catch (_) {
     return false;
@@ -1611,10 +1778,16 @@ async function notifySourceHit(name, source, notice, qualityInfo = null) {
     });
     text = clipToastText(text, NOTICE_LIMIT);
     if (!text) return;
-    if (await noticeIsLive(notice)) {
+    const wanted = notice && notice.trackId != null ? String(notice.trackId) : '';
+    const current = wanted ? await currentTrackId() : null;
+    const live = !wanted || !current || sameTrackId(current, wanted);
+    console.warn('[luoxue] 命中提示' + (live ? '已显示' : '已暂存') + ': ' + text + ' (trackId=' + wanted + ', current=' + (current || '') + ')');
+    if (live) {
       notifyFallback(text);
+      rememberHitMemory(wanted, text, true);
     } else if (notice && notice.trackId != null) {
       rememberPendingHit(notice.trackId, text);
+      rememberHitMemory(wanted, text, false);
     }
   } catch (_) { /* 前台提示失败不影响播放 */ }
 }
@@ -1648,6 +1821,175 @@ function readHealth() {
 
 function capabilityKey(quality) {
   return normalizeCoreQuality(quality) || String(quality || '').toLowerCase();
+}
+
+function buildRouteTableLocal(records) {
+  const saved = readSavedState();
+  const items = new Map();
+  for (const item of saved.scripts) {
+    const name = scriptNameOf(item);
+    if (name && !items.has(name)) items.set(name, item);
+  }
+  const order = [];
+  for (const name of saved.order || []) {
+    if (items.has(name) && !order.includes(name)) order.push(name);
+  }
+  for (const name of items.keys()) if (!order.includes(name)) order.push(name);
+  const table = {};
+  for (const platform of ['wy', 'tx']) {
+    table[platform] = {};
+    for (const quality of CORE_QUALITIES) {
+      const rows = [];
+      order.forEach((name, idx) => {
+        const record = records[name];
+        if (!record || record.status === 'removed' || record.enabled === false) return;
+        const item = items.get(name);
+        const hash = hashOf(name, item.source);
+        if (record.hash && record.hash !== hash) return;
+        const cell = record.routes && record.routes[platform] && record.routes[platform].qualities
+          ? record.routes[platform].qualities[quality]
+          : null;
+        if (!cell) return;
+        const ok = cell.ok === true || String(cell.state || '') === 'ok';
+        if (!ok && String(cell.state || '') !== 'near') return;
+        const actualRank = Math.max(0, qualityRank(cell.actualType || quality));
+        const elapsedMs = Math.max(0, Number(cell.elapsedMs) || 0);
+        const speed = Math.max(0, Math.min(10, 10 - elapsedMs / 1000));
+        const priority = Math.round(((ok ? 80 + Math.min(12, actualRank * 2) + speed : 60 + Math.min(6, actualRank) + speed)) * 10) / 10;
+        const loadedEntry = loaded.get(name);
+        rows.push({
+          name,
+          hash,
+          state: ok ? 'ok' : 'near',
+          priority,
+          actualType: cell.actualType || '',
+          actualLabel: cell.actualLabel || '',
+          elapsedMs,
+          checkedAt: Number(cell.checkedAt) || 0,
+          testSong: String(cell.testSong || ((cell.attempts && cell.attempts[0] && cell.attempts[0].sample) || '')),
+          testMode: cell.testMode || '',
+          multiBackend: Boolean(loadedEntry && loadedEntry.multiBackend || item.multiBackend),
+          order: idx,
+        });
+      });
+      rows.sort((a, b) =>
+        (Number(a.multiBackend) - Number(b.multiBackend)) ||
+        (b.priority - a.priority) ||
+        ((b.state === 'ok' ? 1 : 0) - (a.state === 'ok' ? 1 : 0)) ||
+        (qualityRank(b.actualType) - qualityRank(a.actualType)) ||
+        (a.elapsedMs - b.elapsedMs) ||
+        (a.order - b.order));
+      table[platform][quality] = rows.map((row, index) => {
+        const { order: _order, ...rest } = row;
+        return { rank: index + 1, ...rest };
+      });
+    }
+  }
+  return table;
+}
+
+function applyHealthCell(entry, platform, quality, cell) {
+  const files = filesApi();
+  if (!files || !entry || !entry.name) return;
+  try {
+    const health = readHealth() || {};
+    const records = health.sources && typeof health.sources === 'object' && !Array.isArray(health.sources) ? health.sources : {};
+    const prev = records[entry.name];
+    const base = prev && prev.hash === entry.hash ? prev : {};
+    const routes = JSON.parse(JSON.stringify(base.routes || {}));
+    if (!routes[platform] || typeof routes[platform] !== 'object') routes[platform] = {};
+    if (!routes[platform].qualities || typeof routes[platform].qualities !== 'object') routes[platform].qualities = {};
+    routes[platform].qualities[quality] = cell;
+    const relevant = (entry.sources || []).filter((name) => name === 'wy' || name === 'tx');
+    const cells = [];
+    let complete = relevant.length > 0;
+    for (const p of relevant) {
+      for (const q of CORE_QUALITIES) {
+        const existed = routes[p] && routes[p].qualities ? routes[p].qualities[q] : null;
+        if (existed) cells.push(existed);
+        else complete = false;
+      }
+    }
+    const okCells = cells.filter((item) => item.ok === true);
+    const routableCells = cells.filter((item) => item.ok === true || item.state === 'ok' || item.state === 'near');
+    const cooldownCells = cells.filter((item) => !item.ok && (item.state === 'cooldown' || item.cooldown === true));
+    let status;
+    let enabled;
+    if (base.manualDisabled === true) {
+      status = 'disabled';
+      enabled = false;
+    } else if (routableCells.length) {
+      status = okCells.length === cells.length ? 'healthy' : 'degraded';
+      enabled = true;
+    } else if (cooldownCells.length) {
+      status = 'cooldown';
+      enabled = true;
+    } else if (complete && cells.length) {
+      status = 'unhealthy';
+      enabled = false;
+    } else {
+      status = 'checking';
+      enabled = true;
+    }
+    records[entry.name] = {
+      ...base,
+      hash: entry.hash,
+      checkedAt: Date.now(),
+      targetQuality: base.targetQuality || quality,
+      routes,
+      status,
+      enabled,
+      error: enabled ? '' : String(cell.reason || cell.error || '所有平台档位均不可用').slice(0, 300),
+      okCount: okCells.length,
+      usableCount: routableCells.length,
+      cellCount: cells.length,
+      cooldownCount: cooldownCells.length,
+    };
+    const next = {
+      ...health,
+      version: 3,
+      updatedAt: Date.now(),
+      checking: false,
+      sources: records,
+    };
+    next.routeTable = buildRouteTableLocal(records);
+    files.write(HEALTH_FILE, JSON.stringify(next));
+  } catch (e) {
+    console.warn('[luoxue][auto] 写入健康记录失败: ' + cleanErrorText(e));
+  }
+}
+
+function recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, elapsedMs, musicInfo) {
+  if (isConsoleRuntime() || !probe || !probe.ok) return;
+  const tier = satisfies
+    ? normalizeCoreQuality(targetQuality)
+    : normalizeCoreQuality(actualType);
+  if (!tier) return;
+  try {
+    applyHealthCell(script, source, tier, {
+      ok: true,
+      usable: true,
+      state: 'ok',
+      status: 'playback_ok',
+      requestedQuality: tier,
+      pickedQuality: pickedType || '',
+      actualType: actualType || '',
+      actualLabel: probe.actualLabel || '',
+      quality: actualType || '',
+      reason: '',
+      error: '',
+      confirmed: qualityRank(actualType) >= 0,
+      elapsedMs,
+      checkedAt: Date.now(),
+      httpStatus: probe.httpStatus || 0,
+      contentType: probe.contentType || '',
+      host: probe.host || '',
+      ...(probe.audioSeconds > 0 ? { audioSeconds: probe.audioSeconds } : {}),
+      testSong: String((musicInfo && (musicInfo.name || musicInfo.title)) || ''),
+      testMode: 'playback',
+      attempts: [],
+    });
+  } catch (_) { /* 播放学习失败不影响播放 */ }
 }
 
 /** 读取控制台实测的平台×音质能力；无矩阵的旧健康表按“未知、可尝试”处理，绝不因旧运行期失败锁跳过。 */
@@ -1688,6 +2030,24 @@ function routeTableRows(health, source, requestedQuality) {
   const key = capabilityKey(requestedQuality);
   const rows = byQuality[key] ?? byQuality[requestedQuality];
   return Array.isArray(rows) ? rows : [];
+}
+
+/** 路由表收录过的全部音源名；无路由表返回 null，空表返回空 Set，两者都表示没有可用路由 */
+function routeTableScriptNames(health) {
+  const table = health && health.routeTable;
+  if (!table || typeof table !== 'object') return null;
+  const names = new Set();
+  for (const byQuality of Object.values(table)) {
+    if (!byQuality || typeof byQuality !== 'object') continue;
+    for (const rows of Object.values(byQuality)) {
+      if (!Array.isArray(rows)) continue;
+      for (const row of rows) {
+        const name = String((row && row.name) || '').trim();
+        if (name) names.add(name);
+      }
+    }
+  }
+  return names;
 }
 
 /**
@@ -1817,7 +2177,26 @@ function buildAutoFallbackGroups(scripts, health, source) {
 }
 
 export function listScripts() {
-  return orderScripts().map((x, i) => {
+  const loadedList = orderScripts();
+  const loadedNames = new Set(loadedList.map((x) => x.name));
+  const combined = [...loadedList];
+  // 播放器自动模式未加载的脚本也占位列出（能力未知），保证计数与顺序感知正确
+  for (const { item } of lazyItems) {
+    const name = scriptNameOf(item);
+    if (loadedNames.has(name)) continue;
+    combined.push({
+      name, infoName: name, embeddedNames: [], activeChildren: [], managedChildren: [], disabledChildren: [],
+      managed: false, fullyManaged: false, blockedBy: [], sources: [], qualities: {}, hash: '',
+      importedAt: item.importedAt || 0, origin: item.origin || '', subscription: item.subscription || '',
+      multiBackend: false, backendCount: 0, backendGroups: 0, consoleLogs: [],
+    });
+  }
+  const rankOf = (x) => {
+    const at = currentOrder.indexOf(x.name);
+    return at >= 0 ? at : currentOrder.length + (x.importedAt || 0);
+  };
+  combined.sort((a, b) => rankOf(a) - rankOf(b));
+  return combined.map((x, i) => {
     const display = x.managed ? collectManagedSources(x) : null;
     return {
       name: x.name,
@@ -1887,7 +2266,10 @@ export async function getLoadedSources() {
             source,
             info: { type, musicInfo },
           }))
-          .then((url) => ({ url, type: effectiveSourceType(type, url) }));
+          .then((rawUrl) => {
+            const url = unwrapMaskedUrl(rawUrl);
+            return { url, type: effectiveSourceType(type, url) };
+          });
       },
     };
   });
@@ -1897,8 +2279,11 @@ export function removeScript(name) {
   syncFromDisk();
   const key = String(name || '').trim();
   const hadLoaded = dropLoaded(key);
+  const lazyBefore = lazyItems.length;
+  lazyItems = lazyItems.filter((entry) => scriptNameOf(entry.item) !== key);
+  const hadLazy = lazyItems.length !== lazyBefore;
   const hadPreserved = preservedScripts.delete(key);
-  if (!hadLoaded && !hadPreserved) fail('unavailable', t('找不到这个音源'));
+  if (!hadLoaded && !hadLazy && !hadPreserved) fail('unavailable', t('找不到这个音源'));
   currentOrder = currentOrder.filter((item) => item !== key);
   persist();
 }
@@ -1906,6 +2291,8 @@ export function removeScript(name) {
 export function clearScripts() {
   syncFromDisk();
   for (const key of [...loaded.keys()]) dropLoaded(key);
+  lazyItems = [];
+  lazyPending = [];
   preservedScripts = new Map();
   currentOrder = [];
   persist();
@@ -1917,9 +2304,11 @@ export function clearScripts() {
  * 自动模式：自动档按三档全通组（无损）→ 两档全通组（320k）→ 128k 组逐级尝试；
  * 固定档只走对应档位的可用音源，不降级。运行期失败只写日志并继续，不改 health.json。
  */
-async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best', musicInfo, notice = null, officialError = '' }) {
-  let deadline = Date.now() + RESOLVE_BUDGET;
-  const resolveStartedAt = Date.now();
+async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best', musicInfo, notice = null, officialError = '', startedAt = 0, deadline: globalDeadline }) {
+  const playerRuntime = !isConsoleRuntime();
+  const resolveStartedAt = startedAt || Date.now();
+  let deadline = Number.isFinite(globalDeadline) ? globalDeadline : resolveStartedAt + (playerRuntime ? PLAYER_RESOLVE_BUDGET : RESOLVE_BUDGET);
+  resolveActiveUntil = deadline;
   const expectedSec = Number(musicInfo && (musicInfo.duration || musicInfo.interval)) || 0;
   const health = readHealth();
   const requested = normalizeCoreQuality(quality) || 'flac';
@@ -1970,6 +2359,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
       console.warn('[luoxue] 「' + script.name + '」(' + source + ' ' + reqLabel + ') 取址失败（耗时 ' + elapsedMs() + '）: ' + message);
       return { status: 'failed' };
     }
+    if (typeof url === 'string') url = unwrapMaskedUrl(url);
     if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
       lastErrorText = '未返回播放地址';
       console.warn('[luoxue] 「' + script.name + '」(' + source + ' ' + reqLabel + ') 未返回地址（耗时 ' + elapsedMs() + '）');
@@ -2000,6 +2390,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     const hit = { url, from: script.name, source, type: actualType };
     const actualLabel = probe.actualLabel || qualityLabel(actualType);
     if (satisfies || options.acceptBelow) {
+      recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, Date.now() - startedAt, musicInfo);
       console.warn('[luoxue] 「' + script.name + '」命中 ' + source + ': ' +
         (musicInfo.name || '') + ' (id=' + (musicInfo.id || '') + ')' +
         '（耗时 ' + elapsedMs() + '，实测 ' + actualLabel +
@@ -2009,6 +2400,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     }
     const note = probe.qualityReason || actualLabel;
     lastErrorText = note || reqLabel;
+    recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, Date.now() - startedAt, musicInfo);
     console.warn('[luoxue] 「' + script.name + '」(' + source + ') 可播但未达 ' + reqLabel + '：' + note +
       '（耗时 ' + elapsedMs() + '），继续下一个音源');
     return { status: 'below' };
@@ -2042,7 +2434,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     if (autoMode && !attempts.length) {
       for (const tier of tierOrder) attempts.push({ tier, type: tier });
     }
-    if (autoMode) {
+    if (autoMode && !playerRuntime) {
       deadline = Math.max(deadline, Date.now() + attempts.length * TIMEOUT);
     }
     const planLabel = autoMode
@@ -2085,23 +2477,44 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     for (const item of baseSkipped) {
       console.warn('[luoxue] 路由表跳过「' + item.name + '」(' + source + ' 128k): ' + item.reason);
     }
-    for (let i = 0; i < groups.length; i++) {
-      const group = groups[i];
-      if (!group.entries.length) {
-        console.warn('[luoxue] 自动回落：' + group.label + '为空，继续下一组');
-        continue;
-      }
-      console.warn('[luoxue] 自动回落：' + group.label + '（' + source + ' · ' + qualityLabel(group.tier) +
-        '，按' + qualityLabel(group.tier) + '评分次序）：可尝试 ' + group.entries.length + ' 个（' +
-        group.entries.map((entry) => entry.script.name).join(' → ') + '）');
-      for (const entry of group.entries) {
+    const routedCount = groups.reduce((sum, group) => sum + group.entries.length, 0);
+    if (routedCount) {
+      for (let i = 0; i < groups.length; i++) {
+        const group = groups[i];
+        if (!group.entries.length) {
+          console.warn('[luoxue] 自动回落：' + group.label + '为空，继续下一组');
+          continue;
+        }
+        console.warn('[luoxue] 自动回落：' + group.label + '（' + source + ' · ' + qualityLabel(group.tier) +
+          '，按' + qualityLabel(group.tier) + '评分次序）：可尝试 ' + group.entries.length + ' 个（' +
+          group.entries.map((entry) => entry.script.name).join(' → ') + '）');
+        for (const entry of group.entries) {
+          if (deadline - Date.now() < 1000) break;
+          if (tried.has(entry.script.name + '\u0000' + entry.type)) continue;
+          const result = await attemptOne(entry, group.tier, group.label + '·' + qualityLabel(group.tier));
+          if (result.status === 'hit') return finishResolve(result.hit, group.label + '·' + qualityLabel(group.tier));
+        }
         if (deadline - Date.now() < 1000) break;
-        if (tried.has(entry.script.name + '\u0000' + entry.type)) continue;
-        const result = await attemptOne(entry, group.tier, group.label + '·' + qualityLabel(group.tier));
-        if (result.status === 'hit') return finishResolve(result.hit, group.label + '·' + qualityLabel(group.tier));
+        console.warn('[luoxue] 自动回落：' + group.label + '未命中' + (i + 1 < groups.length ? '，继续下一组' : ''));
       }
-      if (deadline - Date.now() < 1000) break;
-      console.warn('[luoxue] 自动回落：' + group.label + '未命中' + (i + 1 < groups.length ? '，继续下一组' : ''));
+    } else {
+      // 没有任何 ok 路由（从未在控制台检查、或路由表未收录该平台）时不要空手返回：
+      // 按用户顺序逐个尝试已加载音源，自动档接受实际可达档位。健康表传 null 表示不按路由过滤。
+      const fallbackPlan = collectSequentialCandidates(scripts, null, source, requested);
+      if (fallbackPlan.runnable.length) {
+        console.warn('[luoxue] 自动模式无可用路由（' + (health ? '路由表未收录该平台' : '尚未检查音源') +
+          '），回落按用户顺序尝试 ' + fallbackPlan.runnable.length + ' 个音源（' +
+          fallbackPlan.runnable.map((entry) => entry.script.name).join(' → ') + '）');
+        for (const entry of fallbackPlan.runnable) {
+          if (deadline - Date.now() < 1000) break;
+          if (tried.has(entry.script.name + '\u0000' + entry.type)) continue;
+          const result = await attemptOne(entry, requested, '无路由顺序尝试', { acceptBelow: true });
+          if (result.status === 'hit') return finishResolve(result.hit, '无路由顺序尝试 · ' + qualityLabel(result.hit.type));
+        }
+        if (!lastErrorText) lastErrorText = '自动模式无可用路由，已按顺序尝试全部音源仍未命中';
+      } else {
+        lastErrorText = '自动模式不可用：没有支持该平台的音源';
+      }
     }
     console.warn('[luoxue] 自动回落全部失败：尝试 ' + attempted + ' 个，三档全通组 ' + groups[0].entries.length +
       ' 个，两档全通组 ' + groups[1].entries.length + ' 个，128k 路由组 ' + groups[2].entries.length +
@@ -2125,6 +2538,21 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
       return finishResolve(result.hit, '固定 ' + qualityLabel(requested) + ' 不降级');
     }
   }
+  if (!plan.runnable.length) {
+    // 固定档同样不能因路由表为空直接空手：顺序尝试全部音源，但仍按实际档位校验，不降级语义不变
+    const fallbackPlan = collectSequentialCandidates(scripts, null, source, requested);
+    if (fallbackPlan.runnable.length) {
+      console.warn('[luoxue] 固定档位路由表为空，回落按用户顺序尝试 ' + fallbackPlan.runnable.length +
+        ' 个音源（仍校验实际档位）：' + fallbackPlan.runnable.map((entry) => entry.script.name).join(' → '));
+      for (const entry of fallbackPlan.runnable) {
+        if (deadline - Date.now() < 1000) break;
+        if (tried.has(entry.script.name + '\u0000' + entry.type)) continue;
+        const result = await attemptOne(entry, requested, '无路由顺序尝试');
+        if (result.status === 'hit') return finishResolve(result.hit, '无路由顺序尝试 · ' + qualityLabel(requested));
+      }
+      if (!lastErrorText) lastErrorText = '固定档位无可用路由，已按顺序尝试全部音源仍未达标';
+    }
+  }
   console.warn('[luoxue] 路由表取址全部失败：尝试 ' + attempted + ' 个，路由表跳过 ' + skipped + ' 个，耗时 ' +
     (Date.now() - resolveStartedAt) + 'ms（固定档位 ' + qualityLabel(requested) + '，不降级）');
   await notifyResolutionFailure(notice, lastErrorText || officialError);
@@ -2137,13 +2565,567 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
  * 比如 QQ 里要会员，但第三方音源支持 wy/tx 平台，可以直接拿官方 ID 去要地址。
  * @returns {Promise<{url: string, from: string, source: string} | null>}
  */
-export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mode = 'auto_best', notice = null, officialError = '' }) {
-  const scripts = await readyScripts();
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function readAutoState() {
+  const files = filesApi();
+  if (!files) return null;
+  try {
+    const raw = files.readText(AUTO_STATE_FILE);
+    if (raw && raw.trim()) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        return {
+          version: 1,
+          baselineAt: Number(parsed.baselineAt) || 0,
+          syncAttemptAt: parsed.syncAttemptAt && typeof parsed.syncAttemptAt === 'object' ? parsed.syncAttemptAt : {},
+          bootstrap: parsed.bootstrap && typeof parsed.bootstrap === 'object' ? parsed.bootstrap : null,
+          bootstrapRetryAt: Number(parsed.bootstrapRetryAt) || 0,
+        };
+      }
+    }
+  } catch (_) { /* 状态损坏时按缺失处理 */ }
+  let baselineAt = 0;
+  try {
+    const sub = JSON.parse(files.readText('luoxue/subscription.json') || 'null');
+    baselineAt = Number(sub && sub.lastSyncAt) || 0;
+  } catch (_) { /* 无订阅记录则首次全量拉取 */ }
+  return { version: 1, baselineAt, syncAttemptAt: {}, bootstrap: null, bootstrapRetryAt: 0 };
+}
+
+function writeAutoState(state) {
+  try {
+    const files = filesApi();
+    if (files) files.write(AUTO_STATE_FILE, JSON.stringify(state));
+  } catch (_) { /* 状态写入失败不影响维护本身 */ }
+}
+
+function nextRefreshItem(state) {
+  const saved = readSavedState();
+  const now = Date.now();
+  for (const item of saved.scripts) {
+    if (!item || !item.name || typeof item.source !== 'string' || !item.origin) continue;
+    const at = Number(state.syncAttemptAt[item.name]) || Number(state.baselineAt) || 0;
+    if (now - at > AUTO_SYNC_TTL_MS) return item;
+  }
+  return null;
+}
+
+async function refreshScriptOrigin(item) {
+  const response = await fetch(unwrapMaskedUrl(item.origin), {
+    headers: { 'User-Agent': PROBE_UA },
+    signal: AbortSignal.timeout(cappedTimeoutMs(15000)),
+  });
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  const text = await response.text();
+  if (!text || !text.trim() || text.length > 4 * 1024 * 1024) throw new Error('脚本内容异常');
+  if (!/globalThis\.lx|EVENT_NAMES/.test(text)) throw new Error('返回内容不像洛雪脚本');
+  if (fingerprint(text) === fingerprint(item.source)) return false;
+  const saved = readSavedState();
+  const target = saved.scripts.find((entry) => scriptNameOf(entry) === scriptNameOf(item));
+  if (!target) return false;
+  target.source = text;
+  filesApi().write(STORE_FILE, JSON.stringify({ version: 1, scripts: saved.scripts, order: saved.order }));
+  autoLoadFailed.clear();
+  syncFromDisk(true);
+  console.warn('[luoxue][auto] 已拉取「' + item.name + '」最新版');
+  return true;
+}
+
+async function ensureScriptEntry(name) {
+  syncFromDisk();
+  let entry = loaded.get(name);
+  if (entry && !entry.managed && entry.handler) return entry;
+  if (entry) return null;
+  const saved = readSavedState();
+  const item = saved.scripts.find((candidate) => scriptNameOf(candidate) === name);
+  if (!item) return null;
+  let plan = null;
+  const lazyAt = lazyItems.findIndex((queued) => scriptNameOf(queued.item) === name);
+  if (lazyAt >= 0) {
+    plan = lazyItems[lazyAt].plan;
+    lazyItems.splice(lazyAt, 1);
+  } else {
+    plan = buildWrapperPlans(saved.scripts, disabledKeys).get(name) || null;
+  }
+  const pending = [];
+  processScriptItem(item, plan, { manualRuntime: false, consoleMode: false }, pending, preservedScripts);
+  if (pending.length) await Promise.allSettled(pending);
+  entry = loaded.get(name);
+  return entry && !entry.managed && entry.handler ? entry : null;
+}
+
+function pickAutoCheckJob(entries) {
+  const health = readHealth();
+  const now = Date.now();
+  for (const entry of entries) {
+    if (!entry || entry.managed || !entry.handler) continue;
+    if (entry.blockedBy && entry.blockedBy.length) continue;
+    const record = health && health.sources ? health.sources[entry.name] : null;
+    if (record && record.manualDisabled === true) continue;
+    const hashMatch = !record || !record.hash || record.hash === entry.hash;
+    for (const platform of (entry.sources || []).filter((name) => name === 'wy' || name === 'tx')) {
+      for (const quality of CORE_QUALITIES) {
+        const cell = hashMatch && record && record.routes && record.routes[platform] && record.routes[platform].qualities
+          ? record.routes[platform].qualities[quality]
+          : null;
+        if (!cell || now - (Number(cell.checkedAt) || 0) > AUTO_CHECK_TTL_MS) {
+          return { entry, platform, quality };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function runAutoCheckJob({ entry, platform, quality }) {
+  const startedAt = Date.now();
+  const sample = AUTO_SAMPLES[platform];
+  const pickedType = pickQuality(entry.qualities && entry.qualities[platform], quality);
+  const failCell = (state, reason, extra = {}) => ({
+    ok: false,
+    usable: false,
+    confirmed: false,
+    state,
+    status: state,
+    requestedQuality: quality,
+    pickedQuality: pickedType,
+    actualType: '',
+    actualLabel: '',
+    quality: '',
+    reason,
+    error: reason,
+    ...extra,
+  });
+  let cell;
+  try {
+    const rawUrl = await withTimeout(
+      Promise.resolve().then(() => entry.handler({
+        action: 'musicUrl',
+        source: platform,
+        info: { type: pickedType, musicInfo: sample.info },
+      })),
+      TIMEOUT,
+    );
+    const url = unwrapMaskedUrl(rawUrl);
+    if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
+      cell = failCell('unverified', '未返回播放地址');
+    } else {
+      const probe = await probePlaybackUrl(url, PREFLIGHT_TIMEOUT, {
+        durationSec: sample.info.duration,
+        quality,
+        claimedType: pickedType,
+      });
+      if (probe.ok) {
+        const actualType = probe.actualType || effectiveSourceType(pickedType, url) || pickedType;
+        const actualRank = qualityRank(actualType);
+        const targetRank = qualityRank(quality);
+        const satisfies = probe.qualitySatisfied !== false &&
+          (targetRank < 0 || (actualRank >= 0 && actualRank >= targetRank));
+        const common = {
+          requestedQuality: quality,
+          pickedQuality: pickedType,
+          actualType,
+          actualLabel: probe.actualLabel || '',
+          quality: actualType,
+          confirmed: actualRank >= 0,
+          httpStatus: probe.httpStatus || 0,
+          contentType: probe.contentType || '',
+          host: probe.host || '',
+          ...(probe.totalBytes > 0 ? { totalBytes: probe.totalBytes } : {}),
+          ...(probe.audioSeconds > 0 ? { audioSeconds: probe.audioSeconds } : {}),
+        };
+        cell = satisfies
+          ? { ok: true, usable: true, state: 'ok', status: 'ok', reason: '', error: '', ...common }
+          : {
+            ok: false,
+            usable: false,
+            state: 'incapable',
+            status: 'quality_mismatch',
+            reason: probe.qualityReason || ('实际为 ' + (probe.actualLabel || actualType) + '，低于请求的 ' + qualityLabel(quality)),
+            error: probe.qualityReason || '',
+            ...common,
+          };
+      } else {
+        cell = failCell(probe.trial ? 'incapable' : 'unverified', probe.error || '播放地址不可用', {
+          httpStatus: probe.httpStatus || 0,
+          contentType: probe.contentType || '',
+          host: probe.host || '',
+        });
+      }
+    }
+  } catch (e) {
+    const message = cleanErrorText(e);
+    cell = failCell(/超时|timeout/i.test(message) ? 'timeout' : 'unverified', message);
+  }
+  cell.elapsedMs = Date.now() - startedAt;
+  cell.checkedAt = Date.now();
+  cell.testSong = sample.title;
+  cell.testMode = 'auto-player';
+  cell.attempts = [{
+    sample: sample.title,
+    state: cell.state,
+    actualType: cell.actualType || '',
+    actualLabel: cell.actualLabel || '',
+    error: cell.ok ? '' : (cell.reason || ''),
+    elapsedMs: cell.elapsedMs,
+  }];
+  applyHealthCell(entry, platform, quality, cell);
+  console.warn('[luoxue][auto] 检查「' + entry.name + '」(' + platform + ' ' + qualityLabel(quality) + '): ' + cell.state + (cell.reason ? '，' + cell.reason : ''));
+}
+
+const BOOTSTRAP_REPOS = [
+  { id: 'liuyunss/LX-source', slug: 'liuyunss/LX-source', branch: 'master', detection: 'readme-status', priority: 0 },
+  { id: 'pdone/lx-music-source', slug: 'pdone/lx-music-source', branch: 'main', healthBranch: 'health-status', detection: 'health-state', priority: 1 },
+  { id: 'dialen2/lx-music-source', slug: 'dialen2/lx-music-source', branch: 'main', detection: 'direct-script', file: 'lx-source.js', label: 'Dialen音源', priority: 2 },
+  { id: 'Miao-moe/Lumen-Music-Source', slug: 'Miao-moe/Lumen-Music-Source', branch: 'main', detection: 'direct-script', file: 'lumen.js', label: '拾光音源', priority: 3 },
+];
+const BOOTSTRAP_RETRY_MS = 10 * 60 * 1000;
+
+function cleanMarkdownLabel(value) {
+  return String(value || '').replace(/[*_`~]/g, '').replace(/[（(].*$/, '').trim();
+}
+
+function expandSourceUrls(url) {
+  const urls = [url];
+  const add = (value) => { if (value && !urls.includes(value)) urls.push(value); };
+  let parsed;
+  try { parsed = new URL(url); } catch (_) { return urls; }
+  const jsdelivr = parsed.pathname.match(/^\/gh\/([^/]+)\/([^/@]+)@([^/]+)\/(.+\.js)$/i);
+  if (jsdelivr) {
+    const [, owner, repo, branch, file] = jsdelivr;
+    add(`https://testingcf.jsdelivr.net/gh/${owner}/${repo}@${branch}/${file}`);
+    const raw = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${file}`;
+    add(raw);
+    add('https://gh-proxy.com/' + raw);
+    return urls;
+  }
+  const rawMatch = url.match(/^https?:\/\/raw\.githubusercontent\.com\/(.+)$/i);
+  if (rawMatch) {
+    add('https://ghproxy.net/raw.githubusercontent.com/' + rawMatch[1]);
+    add('https://gh-proxy.com/https://raw.githubusercontent.com/' + rawMatch[1]);
+  }
+  return urls;
+}
+
+function directScriptUrls(spec, fileName) {
+  const raw = `https://raw.githubusercontent.com/${spec.slug}/${spec.branch}/${fileName}`;
+  return [
+    `https://fastly.jsdelivr.net/gh/${spec.slug}@${spec.branch}/${fileName}`,
+    `https://gcore.jsdelivr.net/gh/${spec.slug}@${spec.branch}/${fileName}`,
+    raw,
+    `https://testingcf.jsdelivr.net/gh/${spec.slug}@${spec.branch}/${fileName}`,
+    'https://gh-proxy.com/' + raw,
+    'https://gh-proxy.org/raw.githubusercontent.com/' + spec.slug + '/' + spec.branch + '/' + fileName,
+    'https://ghproxy.net/raw.githubusercontent.com/' + spec.slug + '/' + spec.branch + '/' + fileName,
+  ];
+}
+
+function parseRepoReadme(markdown) {
+  const lines = String(markdown || '').split(/\r?\n/);
+  const byDir = new Map();
+  let activeLabel = '';
+  let skipSection = false;
+  let inFence = false;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (/^```/.test(line)) { inFence = !inFence; continue; }
+    if (!inFence) {
+      const heading = line.match(/^#{2,6}\s+(.+?)\s*#*$/);
+      if (heading) {
+        const title = cleanMarkdownLabel(heading[1]);
+        const generic = /^(音源列表|在线导入|其他加速站点|音源可用性|数据来源|软件下载|备用地址|第三方推荐|源状态|失效源|复测记录|更新记录|免责声明)/.test(title);
+        activeLabel = generic ? '' : title;
+        skipSection = /备用地址|第三方推荐|源状态|软件下载|免责声明|失效源|复测记录|更新记录/.test(title);
+        continue;
+      }
+      const bold = line.match(/^\*\*(.+?)\*\*$/);
+      if (bold) { activeLabel = cleanMarkdownLabel(bold[1]); continue; }
+    }
+    const match = line.match(/https?:\/\/[^\s)>"'`]+/);
+    if (!match) continue;
+    const url = match[0].replace(/[.,;]+$/, '');
+    let parsed;
+    try { parsed = new URL(url); } catch (_) { continue; }
+    const legacy = parsed.pathname.match(/\/([^/]+)\/latest\.js$/i);
+    if (legacy) {
+      const dir = decodeURIComponent(legacy[1]);
+      let item = byDir.get(dir);
+      if (!item) {
+        const generic = !activeLabel || /^(其他|在线导入|音源可用性|数据来源)/.test(activeLabel);
+        item = { name: generic ? dir : activeLabel, dir, urls: [] };
+        byDir.set(dir, item);
+      }
+      for (const candidateUrl of expandSourceUrls(url)) {
+        if (!item.urls.includes(candidateUrl)) item.urls.push(candidateUrl);
+      }
+      continue;
+    }
+    if (skipSection || !inFence) continue;
+    if (!/\.js$/i.test(parsed.pathname)) continue;
+    const fileName = decodeURIComponent(parsed.pathname.split('/').pop() || '');
+    if (!/\.js$/i.test(fileName)) continue;
+    const dir = fileName.replace(/\.js$/i, '');
+    if (!dir) continue;
+    let item = byDir.get(dir);
+    if (!item) {
+      item = { name: activeLabel || dir, dir, urls: [] };
+      byDir.set(dir, item);
+    } else if (activeLabel && item.name === item.dir) {
+      item.name = activeLabel;
+    }
+    for (const candidateUrl of expandSourceUrls(url)) {
+      if (!item.urls.includes(candidateUrl)) item.urls.push(candidateUrl);
+    }
+  }
+  return [...byDir.values()];
+}
+
+function parseLiuyunssStatus(markdown) {
+  const text = String(markdown || '');
+  const block = text.match(/<!--\s*SOURCE_STATUS:START\s-->([\s\S]*?)<!--\s*SOURCE_STATUS:END\s-->/i);
+  const body = block ? block[1] : text;
+  const sources = {};
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith('|') || !line.endsWith('|')) continue;
+    const cells = line.split('|').slice(1, -1).map((cell) => cell.trim());
+    if (cells.length < 2) continue;
+    const fileMatch = cells[0].match(/`([^`]+\.js)`/i);
+    if (!fileMatch) continue;
+    const status = cells[cells.length - 1].replace(/[*_`]/g, '').trim();
+    sources[fileMatch[1]] = { available: /可用/.test(status) && !/失效|不可用/.test(status), label: status };
+  }
+  return { sources };
+}
+
+function parsePdoneHealthState(input) {
+  let data = input;
+  if (typeof input === 'string') {
+    try { data = JSON.parse(input); } catch (_) { return { sources: {} }; }
+  }
+  const raw = data && data.sources && typeof data.sources === 'object' && !Array.isArray(data.sources) ? data.sources : {};
+  const sources = {};
+  for (const [name, status] of Object.entries(raw)) {
+    const label = String(status ?? '').trim();
+    sources[name] = { available: label === '可用', label };
+  }
+  return { sources };
+}
+
+async function fetchTextPlayer(url, timeoutMs = 12000) {
+  const response = await fetch(unwrapMaskedUrl(url), {
+    headers: { 'User-Agent': PROBE_UA },
+    signal: AbortSignal.timeout(cappedTimeoutMs(timeoutMs)),
+  });
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  return await response.text();
+}
+
+async function fetchRepoTargetPlayer(spec, kind, branch, name) {
+  const urls = [
+    `https://gcore.jsdelivr.net/gh/${spec.slug}@${branch}/${name}`,
+    `https://raw.githubusercontent.com/${spec.slug}/${branch}/${name}`,
+    `https://gh-proxy.com/https://raw.githubusercontent.com/${spec.slug}/${branch}/${name}`,
+    `https://gh-proxy.org/raw.githubusercontent.com/${spec.slug}/${branch}/${name}`,
+    `https://ghproxy.net/raw.githubusercontent.com/${spec.slug}/${branch}/${name}`,
+  ];
+  const errors = [];
+  for (const url of urls) {
+    try {
+      const text = await fetchTextPlayer(url);
+      if (!text || !text.trim()) { errors.push('内容为空'); continue; }
+      if (kind === 'readme') {
+        if (/#{2,6}\s+/.test(text) && /https?:\/\/[^\s]+\.js(?:\?[^\s]*)?/i.test(text)) return text;
+        errors.push('内容无效');
+        continue;
+      }
+      if (Object.keys(parsePdoneHealthState(text).sources).length) return text;
+      errors.push('检测结果为空');
+    } catch (e) {
+      errors.push(cleanErrorText(e));
+    }
+  }
+  throw new Error((kind === 'readme' ? '订阅仓库说明获取失败：' : '订阅仓库每日检测结果获取失败：') + errors.join('；'));
+}
+
+async function fetchScriptPlayer(candidate) {
+  const errors = [];
+  for (const url of candidate.urls || []) {
+    try {
+      const text = await fetchTextPlayer(url, 15000);
+      if (text.length < 80) { errors.push('内容过短'); continue; }
+      if (text.length > 4 * 1024 * 1024) { errors.push('内容过大'); continue; }
+      if (/^\s*<!doctype html|<html[\s>]/i.test(text)) { errors.push('返回了网页'); continue; }
+      if (!/globalThis\.lx|EVENT_NAMES/.test(text)) { errors.push('不是洛雪音源脚本'); continue; }
+      return { text, url };
+    } catch (e) {
+      errors.push(cleanErrorText(e));
+    }
+  }
+  throw new Error('下载失败：' + errors.slice(0, 3).join('；'));
+}
+
+function savedValidScripts() {
+  return readSavedState().scripts.filter((item) => item && scriptNameOf(item) && typeof item.source === 'string');
+}
+
+async function bootstrapStep(state) {
+  if (!state.bootstrap || typeof state.bootstrap !== 'object') {
+    if (savedValidScripts().length) return false;
+    if (state.bootstrapRetryAt && Date.now() < state.bootstrapRetryAt) return false;
+    state.bootstrap = { doneRepos: [], queue: [] };
+  }
+  const bs = state.bootstrap;
+  if (!Array.isArray(bs.doneRepos)) bs.doneRepos = [];
+  if (!Array.isArray(bs.queue)) bs.queue = [];
+  if (bs.queue.length) {
+    const candidate = bs.queue.shift();
+    writeAutoState(state);
+    try {
+      const got = await fetchScriptPlayer(candidate);
+      const head = got.text.slice(0, 12000);
+      const infoName = String((head.match(/@name[ \t]+([^\r\n*]+)/) || [])[1] || '').trim();
+      const name = infoName || candidate.name;
+      const current = readSavedState();
+      const exists = current.scripts.some((item) => normalizeScriptName(scriptNameOf(item)) === normalizeScriptName(name));
+      if (!exists) {
+        current.scripts.push({ name, source: got.text, origin: got.url, subscription: candidate.repoId, importedAt: Date.now() });
+        if (!current.order.includes(name)) current.order.push(name);
+        filesApi().write(STORE_FILE, JSON.stringify({ version: 1, scripts: current.scripts, order: current.order }));
+        console.warn('[luoxue][auto] 已导入订阅音源「' + name + '」(' + candidate.repoId + ')');
+      }
+      state.syncAttemptAt[name] = Date.now();
+      writeAutoState(state);
+    } catch (e) {
+      console.warn('[luoxue][auto] 下载订阅音源「' + candidate.name + '」失败: ' + cleanErrorText(e));
+    }
+    return true;
+  }
+  const spec = BOOTSTRAP_REPOS.find((item) => !bs.doneRepos.includes(item.id));
+  if (!spec) {
+    state.bootstrap = null;
+    if (!savedValidScripts().length) state.bootstrapRetryAt = Date.now() + BOOTSTRAP_RETRY_MS;
+    writeAutoState(state);
+    return false;
+  }
+  bs.doneRepos.push(spec.id);
+  writeAutoState(state);
+  try {
+    let candidates = [];
+    let status = { sources: {} };
+    if (spec.detection === 'direct-script') {
+      const fileName = spec.file || 'lx-source.js';
+      candidates = [{ name: spec.label || fileName.replace(/\.js$/i, ''), dir: fileName.replace(/\.js$/i, ''), urls: directScriptUrls(spec, fileName) }];
+      status = { sources: { [fileName]: { available: true, label: '仓库主脚本' } } };
+    } else {
+      const markdown = await fetchRepoTargetPlayer(spec, 'readme', spec.branch, 'README.md');
+      candidates = parseRepoReadme(markdown);
+      status = spec.detection === 'health-state'
+        ? parsePdoneHealthState(await fetchRepoTargetPlayer(spec, 'health', spec.healthBranch || 'health-status', 'health-state.json'))
+        : parseLiuyunssStatus(markdown);
+    }
+    const existingNorms = new Set(savedValidScripts().map((item) => normalizeScriptName(scriptNameOf(item))));
+    let added = 0;
+    for (const candidate of candidates) {
+      const entry = status.sources[candidate.dir + '.js'] || status.sources[candidate.dir];
+      if (!entry || !entry.available) continue;
+      const norm = normalizeScriptName(candidate.name);
+      if (existingNorms.has(norm)) continue;
+      if (bs.queue.some((queued) => normalizeScriptName(queued.name) === norm)) continue;
+      bs.queue.push({ ...candidate, repoId: spec.id, repoPriority: spec.priority });
+      added++;
+    }
+    console.warn('[luoxue][auto] 订阅仓库「' + spec.id + '」发现 ' + added + ' 个可用音源');
+  } catch (e) {
+    console.warn('[luoxue][auto] 读取订阅仓库「' + spec.id + '」失败: ' + cleanErrorText(e));
+  }
+  writeAutoState(state);
+  return true;
+}
+
+async function autoMaintenanceStep() {
+  const state = readAutoState();
+  if (!state) return false;
+  if (await bootstrapStep(state)) return true;
+  const refreshItem = nextRefreshItem(state);
+  if (refreshItem) {
+    state.syncAttemptAt[refreshItem.name] = Date.now();
+    writeAutoState(state);
+    try {
+      await refreshScriptOrigin(refreshItem);
+    } catch (e) {
+      console.warn('[luoxue][auto] 拉取「' + refreshItem.name + '」失败: ' + cleanErrorText(e));
+    }
+    return true;
+  }
+  syncFromDisk();
+  const usableEntries = () => sortedLoaded().filter((entry) => entry && !entry.managed && entry.handler);
+  let job = pickAutoCheckJob(usableEntries());
+  if (!job && readSourceSelection().mode !== 'manual') {
+    const saved = readSavedState();
+    for (const item of saved.scripts) {
+      const name = scriptNameOf(item);
+      if (!name || loaded.has(name) || autoLoadFailed.has(name)) continue;
+      const entry = await ensureScriptEntry(name);
+      if (!entry) {
+        autoLoadFailed.add(name);
+        continue;
+      }
+      job = pickAutoCheckJob(usableEntries());
+      if (job) break;
+      await sleepMs(0);
+    }
+  }
+  if (!job) return false;
+  await runAutoCheckJob(job);
+  return true;
+}
+
+async function autoMaintenanceLoop() {
+  const sliceStart = Date.now();
+  const savedAmbient = pushAmbientDeadline(AUTO_SLICE_MS + TIMEOUT + PREFLIGHT_TIMEOUT + 2000);
+  let progressed = false;
+  let paused = false;
+  try {
+    while (Date.now() - sliceStart < AUTO_SLICE_MS) {
+      if (Date.now() < resolveActiveUntil) {
+        paused = true;
+        await sleepMs(250);
+        continue;
+      }
+      const did = await autoMaintenanceStep();
+      if (!did) break;
+      progressed = true;
+      await sleepMs(AUTO_GAP_MS);
+    }
+  } finally {
+    popAmbientDeadline(savedAmbient);
+  }
+  if (progressed || paused) setTimeout(() => kickAutoMaintenance(), 4000);
+}
+
+/** 播放器侧自动维护（拉取已有音源最新版 + 分片检查建路由表）：火并忘，分片让出，不依赖控制台进程 */
+export function kickAutoMaintenance() {
+  if (isConsoleRuntime() || autoRunning || !filesApi()) return;
+  autoRunning = true;
+  autoMaintenanceLoop()
+    .catch((e) => { try { console.warn('[luoxue][auto] 自动维护异常: ' + cleanErrorText(e)); } catch (_) { /* 忽略 */ } })
+    .finally(() => { autoRunning = false; });
+}
+
+export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mode = 'auto_best', notice = null, officialError = '', deadline, startedAt: givenStartedAt }) {
+  const startedAt = givenStartedAt || Date.now();
+  resolveActiveUntil = Number.isFinite(deadline) ? deadline : startedAt + PLAYER_RESOLVE_BUDGET;
+  kickAutoMaintenance();
+  const scripts = await readyScripts(deadline);
   if (!scripts.length) return null;
   if (notice && notice.trackId != null && await noticeIsLive(notice)) {
     pendingHits.delete(String(notice.trackId));
   }
-  return resolveFromScripts({ scripts, source, quality, mode, musicInfo, notice, officialError });
+  return resolveFromScripts({ scripts, source, quality, mode, musicInfo, notice, officialError, startedAt, deadline });
 }
 
 export async function resolveUrl({ title, artist, duration, quality = '320k' }) {

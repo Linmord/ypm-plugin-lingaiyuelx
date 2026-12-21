@@ -1,5 +1,7 @@
 import { hash33, sign } from './crypto.js';
 import { scoped, setting } from '../../shared/storage.js';
+import { cappedTimeoutMs } from '../../shared/deadline.js';
+import { credGet, credSet, credRemove } from '../../shared/credential-store.js';
 const store = scoped('qq');
 import { t } from './i18n.js';
 
@@ -10,14 +12,16 @@ export function resourceId(value) {
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(s)) fail('unavailable', '无效的 QQ 音乐资源编号');
   return s;
 }
-export function session() { return store.get('session') || {}; }
-export function epoch() { return store.get('sessionEpoch') || 0; }
+export function session() { return credGet('p:qq:session') || {}; }
+export function epoch() { return credGet('p:qq:sessionEpoch') || 0; }
 export function clearSession() {
-  store.set('sessionEpoch', epoch() + 1);
-  for (const key of ['session', 'account', 'likedTracks']) store.remove(key);
+  credSet('p:qq:sessionEpoch', epoch() + 1);
+  credRemove('p:qq:session');
+  credRemove('p:qq:account');
+  store.remove('likedTracks');
 }
 export function requireAccount() {
-  const user = store.get('account');
+  const user = credGet('p:qq:account');
   if (!session().musickey || !user) fail('signIn', '请先登录QQ音乐');
   return user;
 }
@@ -51,13 +55,17 @@ export async function cgi(module, method, param = {}, options = {}) {
   }
   const cookie = key ? `uin=${userId}; qqmusic_uin=${userId}; qm_keyst=${key}; qqmusic_key=${key}; guid=${guid()}; tmeLoginType=${credential.loginType || 6}${euin ? `; euin=${euin}` : ''}` : '';
   let response;
+  const timeoutMs = cappedTimeoutMs(Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 15000);
   try {
     response = await fetch(`https://u.y.qq.com/cgi-bin/musics.fcg?_=${Date.now()}&sign=${sign(text)}`, {
       method: 'POST', body: text,
       headers: { 'Content-Type': 'application/json;charset=utf-8', Referer: 'https://y.qq.com/', Origin: 'https://y.qq.com', 'User-Agent': options.platform === 'android' ? 'QQMusic 20090008(android 14)' : BROWSER_UA, ...(cookie ? { Cookie: cookie } : {}) },
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
-  } catch (_) { fail('failed', '无法连接QQ音乐，请检查网络或稍后重试', true); }
+  } catch (e) {
+    if (e?.name === 'TimeoutError') fail('failed', 'QQ音乐取址超时，请稍后重试', true);
+    fail('failed', '无法连接QQ音乐，请检查网络或稍后重试', true);
+  }
   if (!response.ok) fail('failed', t('QQ音乐服务暂时不可用（HTTP {status}），请稍后重试', { status: response.status }), response.status === 429 || response.status >= 500);
   let json;
   try { json = await response.json(); } catch (_) { fail('failed', 'QQ音乐返回了无法识别的响应，请稍后重试', true); }
@@ -124,7 +132,7 @@ export async function playlistWriteCgi(module, method, param = {}, credential = 
         'Content-Type': 'application/json;charset=utf-8',
       },
       body,
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(cappedTimeoutMs(15000)),
     });
   } catch (_) {
     fail('failed', '无法连接 QQ 音乐，请检查网络后重试', true);
@@ -212,12 +220,12 @@ export async function verify(credential = session(), check = () => {}) {
     name: pick(info.nick, info.nickname, info.name) || t('QQ音乐用户'),
     imageUrl: logo ? logo.replace(/^http:/i, 'https:') : '',
   };
-  const old = store.get('account');
+  const old = credGet('p:qq:account');
   if (old?.id !== user.id) store.remove('likedTracks');
   const enriched = { ...credential };
   if (encryptUin) enriched.encryptUin = encryptUin;
-  store.set('session', enriched);
-  store.set('account', user);
+  credSet('p:qq:session', enriched);
+  credSet('p:qq:account', user);
   return user;
 }
 
@@ -235,7 +243,7 @@ export async function webGet(path, params = {}) {
   try {
     response = await fetch(url, {
       headers: { 'User-Agent': BROWSER_UA, Referer: 'https://y.qq.com/' },
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(cappedTimeoutMs(15000)),
     });
   } catch (_) { fail('failed', '无法连接QQ音乐，请检查网络或稍后重试', true); }
   if (!response.ok) fail('failed', t('QQ音乐服务暂时不可用（HTTP {status}）', { status: response.status }), response.status >= 500);

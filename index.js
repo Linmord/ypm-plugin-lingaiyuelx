@@ -8,13 +8,19 @@ import { scoped } from './shared/storage.js';
 import { normalizeQualityMode, qualityModeBand, normalizeCoreQuality, qualityLabel } from './shared/audio-probe.js';
 import * as accountStore from './shared/accounts.js';
 import { t } from './shared/i18n.js';
+import { isConsoleAlive, setConsoleAlive } from './shared/console-state.js';
+import { HOST_STREAM_BUDGET_MS, HOST_CALL_BUDGET_MS, enterCallBudget } from './shared/deadline.js';
+import { credGet } from './shared/credential-store.js';
 import * as luoxue from './shared/luoxue.js';
 // 副作用导入：模块加载时把 Web 控制台拉起来，宿主关插件它就跟着结束
 import './shared/console-launcher.js';
 
 const registry = { netease, qq };
+luoxue.kickAutoMaintenance();
 const LABEL = { netease: '网易云音乐', qq: 'QQ 音乐' };
 const PLATFORM_TAG = { netease: '网易云音乐', qq: 'QQ音乐' };
+// 菜单切换项用的短标签（菜单宽有限，全称会截断）
+const MENU_TAG = { netease: '网易', qq: 'QQ' };
 const CONSOLE_URL = 'http://127.0.0.1:47800';
 /** 搜索默认查哪些音源；网易云作为主音源，官方优先 */
 const PRIMARY = 'netease';
@@ -26,7 +32,6 @@ const SEARCH_MAX_ITEMS = 300;
 const MERGE_LIMIT = 40;
 
 const store = scoped('core');
-const neteaseStore = scoped('netease');
 /** 设置项 clearSessions 是自毁开关：读到 true 就清凭据，提示用户手动关掉 */
 function honorClear() {
   if (typeof host.setting !== 'function') return;
@@ -85,7 +90,7 @@ function hasLocalLogin(name) {
       return Boolean(current && current.credential && current.credential.musickey && !current.invalid);
     }
     if (name === 'netease') {
-      const cookies = neteaseStore.get('cookies');
+      const cookies = credGet('p:netease:cookies');
       return Boolean(cookies && cookies.MUSIC_U);
     }
   } catch (_) { /* 本地状态读不到时按未登录处理 */ }
@@ -138,10 +143,10 @@ function hostProviderSetting() {
 }
 
 /**
- * 歌曲菜单「切换平台」没有写宿主设置的 API，所以切换结果存在插件 storage 的
- * providerOverride 里；宿主设置页里改「使用平台」是更新的明确选择，检测到
- * 它变化时覆盖值自动作废。控制台改设置写的是文件，播放器要重载插件才读得到，
- * 这点和原来所有设置项一致。
+ * 当前平台只存插件 storage 的 providerOverride 一份：宿主没有写设置项的 API，
+ * 设置页里的下拉也不会跟随它变化，所以插件设置不再提供「使用平台」下拉，
+ * 切换走歌曲右键菜单或控制台。旧版残留的 activeProvider 设置值若还在，
+ * 它变化时仍视为更新的明确选择并覆盖 override。
  */
 function effectiveProvider() {
   const hostNow = hostProviderSetting();
@@ -180,12 +185,25 @@ function maybeInvalidateOnProviderChange() {
  * 下次进入首页/发现页时生效。头像仍由宿主在启动/设置保存时刷新，不受轮询影响。
  */
 let polledProvider = '';
+const CONSOLE_DEAD_MESSAGE = '控制台未启动：登录与音源管理暂不可用，请在插件设置开启「允许运行本机程序」并重新加载插件';
+
+function toastNotice(message) {
+  try {
+    if (typeof host !== 'undefined' && host.ui && typeof host.ui.toast === 'function') {
+      host.ui.toast(String(t(message)).slice(0, 120));
+      return true;
+    }
+  } catch (_) { /* 老版本宿主没有 ui.toast 时只写日志 */ }
+  return false;
+}
+
 function scheduleProviderPoll() {
   if (typeof host === 'undefined' || host.__console) return;
   if (typeof setTimeout !== 'function') return;
   const tick = async () => {
     try {
       const resp = await fetch(CONSOLE_URL + '/api/provider', { signal: AbortSignal.timeout(1500) });
+      setConsoleAlive(true);
       if (resp.ok) {
         const data = await resp.json().catch(() => null);
         const name = String(data?.provider || '').trim();
@@ -201,7 +219,17 @@ function scheduleProviderPoll() {
           }
         }
       }
-    } catch (_) {}
+    } catch (_) {
+      // 控制台连不上：依赖本机代理的地址（如 QQ 封面）改走直连；状态刚翻假时失效缓存，
+      // 让宿主以直连地址重渲已缓存页面，而不是继续用死掉的代理地址。
+      if (isConsoleAlive()) {
+        setConsoleAlive(false);
+        try {
+          if (host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate();
+        } catch (_) {}
+        toastNotice('控制台连接中断，登录与音源管理暂不可用，QQ 封面已回落直连');
+      }
+    }
     setTimeout(tick, 2000);
   };
   setTimeout(tick, 2000);
@@ -243,6 +271,8 @@ const hidden = () => {
 };
 
 export async function account() {
+  enterCallBudget();
+  luoxue.kickAutoMaintenance();
   // 设置项可以填账号 ID，也可以填昵称（模糊匹配），都找不到就退回「最近登录」。
   honorClear();
   const skip = hidden();
@@ -265,6 +295,7 @@ export async function account() {
 
 /** 个人主页：优先当前账号所属音源，QQ 暂无详细资料时给基础资料。 */
 export async function profile() {
+  enterCallBudget();
   const name = activeAccountProvider() || PRIMARY;
   const api = registry[name];
   if (!api) throw Object.assign(new Error(t("未知音源")), { code: "unsupported" });
@@ -292,21 +323,46 @@ export async function profile() {
 }
 
 function openConsole() {
+  if (!isConsoleAlive()) return false;
   if (typeof host !== 'undefined' && typeof host.openURL === 'function') {
     host.openURL(CONSOLE_URL);
+    return true;
   }
+  return false;
 }
 
-/** 宿主只有一个「登录」按钮，统一打开账号管理控制台，由用户在控制台选择平台登录。 */
+/** 播放器原生扫码登录：按面板「登录平台」设置（缺省当前平台）扫码，成功后账号入账号表并成为当前平台。加新账号走面板退出→选平台→登录，不从菜单进。 */
 export async function signIn() {
   honorClear();
-  openConsole();
-  throw Object.assign(new Error(t('已打开账号管理控制台，请在那里选择平台登录，完成后重新加载插件')), { code: 'setup' });
+  const chosen = typeof host !== 'undefined' && typeof host.setting === 'function'
+    ? String(host.setting('signInProvider') || '').trim()
+    : '';
+  const name = PROVIDERS.includes(chosen) ? chosen : (effectiveProvider() || PRIMARY);
+  enterCallBudget(9 * 60 * 1000);
+  for (const other of PROVIDERS) {
+    if (other === name) continue;
+    try {
+      if (typeof registry[other].cancelSignIn === 'function') registry[other].cancelSignIn();
+    } catch (_) { /* 取消失败不影响本次登录 */ }
+  }
+  const value = await registry[name].signIn();
+  if (!value) return null;
+  store.set('shownProvider', name);
+  store.set('lastSignInProvider', name);
+  store.set('providerOverride', name);
+  try {
+    if (host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate();
+  } catch (_) { /* 缓存失效失败不影响登录结果 */ }
+  return { ...value, id: encode(name, value.id), name: value.name };
 }
 
-/** 账号切换与退出都在控制台完成；「退出登录」按钮只负责打开控制台，不静默隐藏账号。 */
+/** 原生退出当前平台账号：清掉当前会话与活跃指针，账号保留在账号表，随时可在右键菜单切回。 */
 export function signOut() {
-  openConsole();
+  const shown = String(store.get('shownProvider') || '').trim();
+  const name = PROVIDERS.includes(shown) ? shown : (effectiveProvider() || PRIMARY);
+  try { registry[name].signOut(); } catch (_) { /* 退出失败不影响界面状态 */ }
+  store.remove('shownProvider');
+  toastNotice('已退出当前账号，账号仍在账号表；点登录按钮可扫码添加新账号，右键菜单可切换已保存账号');
 }
 
 /** 设置项 clearSessions 打开时，把所有音源的凭据真正删掉 */
@@ -323,6 +379,7 @@ export function clearSessions() {
 
 /** 单个音源的音乐库/搜索入口；id 全部加命名空间 */
 export async function search({ query = '', kind = 'tracks', offset = 0, provider = '' }) {
+  enterCallBudget();
   // 当前账号所属音源排第一，它的结果会出现在最前面
   const names = provider ? [provider] : await searchSources();
   const showPlatform = readSearchMode() === 'alternate';
@@ -378,6 +435,7 @@ export async function search({ query = '', kind = 'tracks', offset = 0, provider
 }
 
 export async function suggest({ query = '', provider = '' }) {
+  enterCallBudget();
   const all = [];
   const names = provider ? [provider] : await searchSources();
   for (const name of names) {
@@ -387,6 +445,7 @@ export async function suggest({ query = '', provider = '' }) {
 }
 
 export async function hotSearches() {
+  enterCallBudget();
   const name = activeAccountProvider() || PRIMARY;
   const api = registry[name];
   if (!api || typeof api.hotSearches !== 'function') return [];
@@ -394,6 +453,7 @@ export async function hotSearches() {
 }
 
 export async function home() {
+  enterCallBudget();
   maybeInvalidateOnProviderChange();
   for (const name of homeOrder()) {
     try {
@@ -450,6 +510,7 @@ function retagPage(provider, page) {
 }
 
 export async function browse({ page = '' }) {
+  enterCallBudget();
   maybeInvalidateOnProviderChange();
   // 页面名带音源前缀：netease:charts / qq:charts
   const { provider, id } = decode(page);
@@ -472,12 +533,14 @@ export async function browse({ page = '' }) {
 }
 
 export async function album({ id }) {
+  enterCallBudget();
   const { provider, api, id: raw } = target(id);
   const result = await api.album({ id: raw });
   return { album: tagAlbum(provider, result.album), tracks: (result.tracks || []).map((x) => tagTrack(provider, x)) };
 }
 
 export async function artist({ id }) {
+  enterCallBudget();
   const { provider, api, id: raw } = target(id);
   const result = await api.artist({ id: raw });
   return {
@@ -489,6 +552,7 @@ export async function artist({ id }) {
 }
 
 export async function followedArtists({ offset = 0, limit = 50 } = {}) {
+  enterCallBudget();
   const name = activeAccountProvider() || PRIMARY;
   const api = registry[name];
   if (!api || typeof api.followedArtists !== 'function') return { artists: [], more: false };
@@ -499,6 +563,7 @@ export async function followedArtists({ offset = 0, limit = 50 } = {}) {
 }
 
 export async function followArtist({ id: value, on } = {}) {
+  enterCallBudget();
   const { api, id } = target(value);
   if (typeof api.followArtist !== 'function') {
     throw Object.assign(new Error(t("不支持的操作")), { code: "unsupported" });
@@ -507,6 +572,7 @@ export async function followArtist({ id: value, on } = {}) {
 }
 
 export async function similar({ id: value } = {}) {
+  enterCallBudget();
   const { provider, api, id } = target(value);
   if (typeof api.similar !== 'function') return [];
   const tracks = await api.similar({ id });
@@ -519,6 +585,7 @@ export async function similar({ id: value } = {}) {
  * 这里只聚合当前账号所属音源的数据。
  */
 export async function library({ kind = "tracks", offset = 0 } = {}) {
+  enterCallBudget();
   const name = activeAccountProvider() || PRIMARY;
   const api = registry[name];
   if (!api) throw Object.assign(new Error(t("未知音源")), { code: "unsupported" });
@@ -555,6 +622,7 @@ export async function library({ kind = "tracks", offset = 0 } = {}) {
   return { more: false };
 }
 export async function playlists() {
+  enterCallBudget();
   // 只显示当前账号所属平台的歌单；切换账号后这里跟着变
   for (const name of librarySources()) {
     try {
@@ -566,6 +634,7 @@ export async function playlists() {
 }
 
 export async function playlist({ id }) {
+  enterCallBudget();
   const { provider, api, id: raw } = target(id);
   return tagPlaylist(provider, await api.playlist({ id: raw }));
 }
@@ -575,12 +644,14 @@ function unsupportedOperation() {
 }
 
 export async function savePlaylist({ id: value, on } = {}) {
+  enterCallBudget();
   const { api, id } = target(value);
   if (typeof api.savePlaylist !== "function") throw unsupportedOperation();
   return api.savePlaylist({ id, on });
 }
 
 export async function createPlaylist({ name } = {}) {
+  enterCallBudget();
   const provider = activeAccountProvider() || PRIMARY;
   const api = registry[provider];
   if (!api || typeof api.createPlaylist !== "function") throw unsupportedOperation();
@@ -588,12 +659,14 @@ export async function createPlaylist({ name } = {}) {
 }
 
 export async function renamePlaylist({ id: value, name } = {}) {
+  enterCallBudget();
   const { api, id } = target(value);
   if (typeof api.renamePlaylist !== "function") throw unsupportedOperation();
   return api.renamePlaylist({ id, name });
 }
 
 export async function deletePlaylist({ id: value } = {}) {
+  enterCallBudget();
   const { api, id } = target(value);
   if (typeof api.deletePlaylist !== "function") throw unsupportedOperation();
   return api.deletePlaylist({ id });
@@ -608,24 +681,28 @@ function rawPlaylistTrackIds(provider, trackIds) {
 }
 
 export async function addToPlaylist({ id: value, trackIds = [] } = {}) {
+  enterCallBudget();
   const { provider, api, id } = target(value);
   if (typeof api.addToPlaylist !== "function") throw unsupportedOperation();
   return api.addToPlaylist({ id, trackIds: rawPlaylistTrackIds(provider, trackIds) });
 }
 
 export async function removeFromPlaylist({ id: value, trackIds = [] } = {}) {
+  enterCallBudget();
   const { provider, api, id } = target(value);
   if (typeof api.removeFromPlaylist !== "function") throw unsupportedOperation();
   return api.removeFromPlaylist({ id, trackIds: rawPlaylistTrackIds(provider, trackIds) });
 }
 
 export async function saveAlbum({ id: value, on } = {}) {
+  enterCallBudget();
   const { api, id } = target(value);
   if (typeof api.saveAlbum !== "function") throw unsupportedOperation();
   return api.saveAlbum({ id, on });
 }
 
 export async function recent() {
+  enterCallBudget();
   for (const name of librarySources()) {
     try {
       const api = registry[name];
@@ -638,6 +715,7 @@ export async function recent() {
 }
 
 export async function liked({ offset = 0 }) {
+  enterCallBudget();
   for (const name of librarySources()) {
     try {
       const page = await registry[name].liked({ offset });
@@ -648,6 +726,7 @@ export async function liked({ offset = 0 }) {
 }
 
 export async function savedAlbums({ offset = 0 }) {
+  enterCallBudget();
   for (const name of librarySources()) {
     try {
       const list = await registry[name].savedAlbums({ offset });
@@ -660,6 +739,7 @@ export async function savedAlbums({ offset = 0 }) {
 }
 
 export async function isLiked({ ids = [] }) {
+  enterCallBudget();
   const groups = new Map();
   for (const value of ids) {
     const { provider, id } = decode(value);
@@ -681,12 +761,14 @@ export async function isLiked({ ids = [] }) {
 }
 
 export async function like({ id, on }) {
+  enterCallBudget();
   const { provider, api, id: raw } = target(id);
   if (typeof api.like !== 'function') throw Object.assign(new Error(t('不支持的操作')), { code: 'unsupported' });
   return api.like({ id: raw, on });
 }
 
 export async function lyrics({ id }) {
+  enterCallBudget();
   const { provider, api, id: raw } = target(id);
   return api.lyrics({ id: raw });
 }
@@ -696,12 +778,14 @@ export async function lyrics({ id }) {
  * sort 为 hot（热门，接口自带的精选，不分页）或 new（最新，按 offset 翻页）。
  */
 export async function comments({ id: value, sort = 'new', offset = 0 } = {}) {
+  enterCallBudget();
   const { api, id } = target(value);
   if (typeof api.comments !== 'function') throw Object.assign(new Error(t('该音源不支持评论')), { code: 'unsupported' });
   return api.comments({ id, sort, offset });
 }
 
 export async function postComment({ id: value, text, replyTo } = {}) {
+  enterCallBudget();
   const { api, id } = target(value);
   if (typeof api.postComment !== "function") {
     throw Object.assign(new Error(t("该音源不支持评论")), { code: "unsupported" });
@@ -710,6 +794,7 @@ export async function postComment({ id: value, text, replyTo } = {}) {
 }
 
 export async function likeComment({ id: value, commentId, on } = {}) {
+  enterCallBudget();
   const { api, id } = target(value);
   if (typeof api.likeComment !== "function") {
     throw Object.assign(new Error(t("该音源不支持评论")), { code: "unsupported" });
@@ -718,6 +803,7 @@ export async function likeComment({ id: value, commentId, on } = {}) {
 }
 
 export async function deleteComment({ id: value, commentId } = {}) {
+  enterCallBudget();
   const { api, id } = target(value);
   if (typeof api.deleteComment !== "function") {
     throw Object.assign(new Error(t("该音源不支持评论")), { code: "unsupported" });
@@ -726,6 +812,7 @@ export async function deleteComment({ id: value, commentId } = {}) {
 }
 
 export async function dislike({ id: value, station: stationId } = {}) {
+  enterCallBudget();
   const { api, id } = target(value);
   if (typeof api.dislike !== "function") return {};
   return api.dislike({ id, station: stationId });
@@ -737,8 +824,11 @@ export async function dislike({ id: value, station: stationId } = {}) {
  */
 export async function stream({ id: value, quality = 'high' }) {
   const { provider, api, id } = target(value);
+  // 全局截止时间：官方取址与洛雪回落共用同一份墙钟预算，慢网络快速失败而不是久等到宿主的 60 秒调用上限
+  const deadline = enterCallBudget(HOST_STREAM_BUDGET_MS);
+  const startedAt = deadline - HOST_STREAM_BUDGET_MS;
   try {
-    const result = await api.stream({ id, quality });
+    const result = await api.stream({ id, quality, deadline });
     return { ...result, url: result.url };
   } catch (e) {
     // 播客节目没有可替代的第三方音源，失败直接返回。
@@ -749,7 +839,7 @@ export async function stream({ id: value, quality = 'high' }) {
     // 第三方音源往往支持同一个平台，能直接换到可播地址。
     // 这条比「按歌名去别的平台搜」准确得多，不会搜错版本。
     const officialError = e && e.message ? e.message : '';
-    const direct = await tryLuoxueWithId(provider, id, quality, officialError).catch(async (err) => {
+    const direct = await tryLuoxueWithId(provider, id, quality, officialError, deadline, startedAt).catch(async (err) => {
       await luoxue.notifyFinalFailure({ trackId: value }, (err && err.message) || officialError);
       return null;
     });
@@ -761,13 +851,13 @@ export async function stream({ id: value, quality = 'high' }) {
   }
 
   /** 用当前平台的官方 ID 直接向洛雪音源要地址 */
-  async function tryLuoxueWithId(provider, id, quality, officialError = '') {
+  async function tryLuoxueWithId(provider, id, quality, officialError = '', deadline, startedAt) {
     const notice = { trackId: value };
     if (!luoxue.listScripts().length) {
       await luoxue.notifyFinalFailure(notice, officialError);
       return null;
     }
-    const detail = await describe(provider, id).catch(() => null);
+    const detail = await describe(provider, id, deadline).catch(() => null);
     if (!detail) {
       await luoxue.notifyFinalFailure(notice, officialError);
       return null;
@@ -792,6 +882,8 @@ export async function stream({ id: value, quality = 'high' }) {
       musicInfo, source: code, quality: band, mode,
       notice,
       officialError,
+      deadline,
+      startedAt,
     });
     if (!hit) return null;
     const losslessBands = ['flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'];
@@ -830,26 +922,29 @@ function eventTarget(track) {
 }
 
 export async function nowPlaying({ track } = {}) {
+  enterCallBudget();
   const target = eventTarget(track);
   if (!target || typeof target.api.nowPlaying !== "function") return;
   return target.api.nowPlaying({ track: { ...track, id: target.id, source: target.provider } });
 }
 
 export async function scrobble({ track, startedAt, played } = {}) {
+  enterCallBudget();
   const target = eventTarget(track);
   if (!target || typeof target.api.scrobble !== "function") return;
   return target.api.scrobble({ track: { ...track, id: target.id, source: target.provider }, startedAt, played });
 }
 
 export async function playEnded({ track, startedAt, played } = {}) {
+  enterCallBudget();
   const target = eventTarget(track);
   if (!target || typeof target.api.playEnded !== "function") return;
   return target.api.playEnded({ track: { ...track, id: target.id, source: target.provider }, startedAt, played });
 }
 
 /** 回落需要歌名和时长，而 stream 只拿到 id，所以查一次详情 */
-async function describe(provider, id) {
-  const found = await registry[provider]?.detail?.(id);
+async function describe(provider, id, deadline) {
+  const found = await registry[provider]?.detail?.(id, { deadline });
   return found || null;
 }
 
@@ -882,15 +977,20 @@ export function clearSources() {
 }
 
 export function accounts() {
-  return { netease: [], qq: qq.accounts_ ? qq.accounts_() : [] };
+  return {
+    netease: netease.accounts_ ? netease.accounts_() : [],
+    qq: qq.accounts_ ? qq.accounts_() : [],
+  };
 }
 export function switchAccount({ provider, id }) {
-  if (provider !== 'qq') throw Object.assign(new Error(t('该音源不支持多账号')), { code: 'unsupported' });
-  return qq.switchAccount(id);
+  const api = registry[provider];
+  if (!api || typeof api.switchAccount !== 'function') throw Object.assign(new Error(t('该音源不支持多账号')), { code: 'unsupported' });
+  return api.switchAccount(id);
 }
 export function removeAccount({ provider, id }) {
-  if (provider !== 'qq') throw Object.assign(new Error(t('该音源不支持多账号')), { code: 'unsupported' });
-  return qq.removeAccount(id);
+  const api = registry[provider];
+  if (!api || typeof api.removeAccount !== 'function') throw Object.assign(new Error(t('该音源不支持多账号')), { code: 'unsupported' });
+  return api.removeAccount(id);
 }
 
 function rawPlaylistRef(playlist) {
@@ -909,26 +1009,96 @@ export function trackMenu({ track, playlist } = {}) {
   const items = Array.isArray(result) ? result : (result?.items || []);
   const current = effectiveProvider() || PRIMARY;
   const other = PROVIDERS.find((x) => x !== current) || PRIMARY;
+  // 切平台实际切的是该平台当前账号用户，标题写清对方账号名：切号·网易·happy…；未登录就写未登录。
+  let otherUser = '';
+  try {
+    const otherList = other === 'netease'
+      ? (netease.accounts_ ? netease.accounts_() : [])
+      : (qq.accounts_ ? qq.accounts_() : []);
+    const activeOther = (otherList || []).find((a) => a.active);
+    otherUser = activeOther ? String(activeOther.name || activeOther.id) : t('未登录');
+  } catch (_) { /* 账号表读不到时按未登录显示 */ }
+  if (otherUser.length > 12) otherUser = otherUser.slice(0, 12) + '…';
   const extra = [
-    { id: 'switch-provider', title: t('切换到{other}（当前 {current}）', { other: PLATFORM_TAG[other], current: PLATFORM_TAG[current] }) },
+    { id: 'switch-provider', title: t('切号·{other}·{user}', { other: MENU_TAG[other], user: otherUser }) },
     { id: 'open-console', title: t('打开控制台') },
   ];
   if (track?.id) extra.push({ id: 'copy-direct-url', title: t('复制歌曲直链') });
-  const next = [...items, ...extra.filter((x) => !items.some((y) => y?.id === x.id))];
+  const switchItems = [];
+  for (const provider of PROVIDERS) {
+    try {
+      const list = provider === 'netease'
+        ? (netease.accounts_ ? netease.accounts_() : [])
+        : (qq.accounts_ ? qq.accounts_() : []);
+      let shownCount = 0;
+      for (const accountItem of list || []) {
+        if (accountItem.active || shownCount >= 5) continue;
+        const aname = String(accountItem.name || accountItem.id);
+        switchItems.push({
+          id: 'switch-account:' + provider + ':' + accountItem.id,
+          title: t('切号·{name}·「{aname}」', { name: MENU_TAG[provider], aname: aname.length > 12 ? aname.slice(0, 12) + '…' : aname }),
+        });
+        shownCount++;
+      }
+    } catch (_) { /* 账号列表读取失败不影响菜单其余项 */ }
+  }
+  const next = [...items, ...extra.filter((x) => !items.some((y) => y?.id === x.id)), ...switchItems.filter((x) => !items.some((y) => y?.id === x.id))];
   return Array.isArray(result) ? next : { ...result, items: next };
 }
 
 export async function menuAction(args) {
+  enterCallBudget();
+  if (typeof args?.id === 'string' && args.id.startsWith('switch-account:')) {
+    const parts = args.id.split(':');
+    const provider = parts[1];
+    const accountId = parts.slice(2).join(':');
+    const api = registry[provider];
+    if (!api || typeof api.switchAccount !== 'function') return { toast: t('该音源不支持多账号') };
+    try {
+      const list = provider === 'netease'
+        ? (netease.accounts_ ? netease.accounts_() : [])
+        : (qq.accounts_ ? qq.accounts_() : []);
+      const target = (list || []).find((a) => String(a.id) === String(accountId));
+      api.switchAccount(accountId);
+      store.set('providerOverride', provider);
+      store.set('shownProvider', provider);
+      try {
+        if (typeof host !== 'undefined' && host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate();
+      } catch (_) { /* 缓存失效失败不影响切换结果 */ }
+      return { toast: t('已切换到{name}账号「{aname}」，重新进入首页或音乐库后生效', { name: PLATFORM_TAG[provider], aname: String(target?.name || accountId) }) };
+    } catch (e) {
+      return { toast: (e && e.message) || t('切换账号失败') };
+    }
+  }
   if (args?.id === 'switch-provider') {
     const current = effectiveProvider() || PRIMARY;
     const other = PROVIDERS.find((x) => x !== current) || PRIMARY;
     store.set('providerOverride', other);
+    if (isConsoleAlive()) {
+      try {
+        await fetch(CONSOLE_URL + '/api/activeProvider', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ provider: other }),
+          signal: AbortSignal.timeout(1500),
+        });
+      } catch (_) { /* 控制台不在时只写覆盖值，设置文件下次控制台启动会自动对齐 */ }
+    }
     try {
       if (typeof host !== 'undefined' && host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate();
     } catch (_) {}
-    return { toast: t('已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）', { other: PLATFORM_TAG[other] }) };
+    let otherUser = t('未登录');
+    try {
+      const otherList = other === 'netease'
+        ? (netease.accounts_ ? netease.accounts_() : [])
+        : (qq.accounts_ ? qq.accounts_() : []);
+      const activeOther = (otherList || []).find((a) => a.active);
+      if (activeOther) otherUser = String(activeOther.name || activeOther.id);
+    } catch (_) { /* 账号表读不到时按未登录提示 */ }
+    return { toast: t('已切换到{other}·{user}，重新进入首页或发现页后生效（头像将在重载插件后更新）', { other: PLATFORM_TAG[other], user: otherUser }) };
   }
   if (args?.id === 'open-console') {
+    if (!isConsoleAlive()) return { toast: t(CONSOLE_DEAD_MESSAGE) };
     try {
       if (typeof host !== 'undefined' && typeof host.openURL === 'function') host.openURL(CONSOLE_URL);
     } catch (_) {}
@@ -959,6 +1129,7 @@ export async function menuAction(args) {
  * 带平台前缀的 id 由对应平台处理；裸 id 沿用当前主平台。
  */
 export async function station({ id: value = "", seed = "" } = {}) {
+  enterCallBudget();
   const head = String(value || "").split(":")[0];
   const name = PROVIDERS.includes(head) ? head : PRIMARY;
   const api = registry[name];

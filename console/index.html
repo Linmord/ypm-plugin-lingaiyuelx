@@ -1061,7 +1061,7 @@ async function selectSourceName(name) {
 }
 
 function sourceAccessPanel(scripts, settings, lx) {
-  const sourceMode = settings && settings.sourceMode === 'auto' ? 'auto' : 'manual';
+const sourceMode = settings && settings.sourceMode === 'manual' ? 'manual' : 'auto';
   const names = scripts.map((script) => String(script.name || '').trim()).filter(Boolean);
   const requested = String(settings && settings.sourceName || '').trim();
   const sourceName = names.includes(requested) ? requested : (names[0] || '');
@@ -1361,15 +1361,18 @@ function accountList(provider) {
   const rows = provider.accounts.map((account) => {
     const avatar = account.imageUrl ? '<img src="' + esc(account.imageUrl) + '" alt="">' : esc((account.name || '?').slice(0, 1));
     const tags = (account.active ? '<span class="badge on">当前</span>' : '') + (account.invalid ? '<span class="badge err">已失效</span>' : '');
-    const switchBtn = account.active ? '' : '<button class="ghost sm" data-act="switch" data-id="' + esc(account.id) + '" type="button">切换</button>';
+    const switchBtn = account.active ? '' : '<button class="ghost sm" data-act="switch" data-p="' + esc(provider.name) + '" data-id="' + esc(account.id) + '" type="button">切换</button>';
     const hint = account.invalid ? ' · 凭据已过期，重新登录即可恢复' : '';
+    const meta = provider.name === 'qq'
+      ? esc(loginTypeLabel(account.loginType)) + ' · ID ' + esc(account.id)
+      : 'ID ' + esc(account.id);
     return '<div class="acc"><div class="avatar sm">' + avatar + '</div>' +
       '<div class="grow"><div class="name">' + esc(account.name) + tags + '</div>' +
-      '<div class="meta">' + esc(loginTypeLabel(account.loginType)) + ' · ID ' + esc(account.id) + esc(hint) + '</div></div>' +
-      switchBtn + '<button class="ghost sm" data-act="remove-acc" data-id="' + esc(account.id) + '" type="button">删除</button></div>';
+      '<div class="meta">' + meta + esc(hint) + '</div></div>' +
+      switchBtn + '<button class="ghost sm" data-act="remove-acc" data-p="' + esc(provider.name) + '" data-id="' + esc(account.id) + '" type="button">删除</button></div>';
   }).join('');
   return '<div class="acc-list"><div class="acc-title">已保存的账号' +
-    '<button class="ghost sm" data-act="verify-acc" type="button">检查登录状态</button></div>' + rows + '</div>';
+    '<button class="ghost sm" data-act="verify-acc" data-p="' + esc(provider.name) + '" type="button">检查登录状态</button></div>' + rows + '</div>';
 }
 
 function cookieForm() {
@@ -1405,7 +1408,8 @@ function providerCard(provider) {
         : '');
   } else {
     buttons = provider.loggedIn
-      ? '<button class="' + (provider.active ? 'ghost' : 'primary') + '" data-act="use-provider" data-p="' + provider.name + '" data-current="' + (provider.active ? '1' : '0') + '" type="button">' +
+      ? '<button class="primary" data-act="login" data-p="' + provider.name + '" type="button">再加账号</button>' +
+        '<button class="' + (provider.active ? 'ghost' : '') + '" data-act="use-provider" data-p="' + provider.name + '" data-current="' + (provider.active ? '1' : '0') + '" type="button">' +
           (provider.active ? '当前使用中' : '使用这个平台') + '</button>' +
         '<button class="ghost" data-act="logout" data-p="' + provider.name + '" type="button">退出当前</button>'
       : '<button class="primary" data-act="login" data-p="' + provider.name + '" type="button">登录</button>';
@@ -2400,7 +2404,7 @@ document.addEventListener('click', async (event) => {
         const mode = btn.dataset.mode;
         if (mode) await api('/api/loginMode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) });
         await api('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: name }) });
-        toast(mode === 'qq' ? '正在获取 QQ 二维码…' : '正在获取微信二维码…');
+        toast(name === 'netease' ? '正在获取登录二维码…' : (mode === 'qq' ? '正在获取 QQ 二维码…' : '正在获取微信二维码…'));
       } else if (act === 'cookie') {
         const form = document.getElementById('cookie-form');
         if (form) form.classList.toggle('show');
@@ -2503,10 +2507,10 @@ document.addEventListener('click', async (event) => {
         await api('/api/activeProvider', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: name }) });
         toast('已切换到 ' + (name === 'qq' ? 'QQ 音乐' : '网易云音乐') + '，重载插件后生效');
       } else if (act === 'switch') {
-        await api('/api/accounts/switch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: btn.dataset.id }) });
+        await api('/api/accounts/switch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: name, id: btn.dataset.id }) });
         toast('已切换账号');
       } else if (act === 'verify-acc') {
-        const data = await api('/api/accounts/verify', { method: 'POST' });
+        const data = await api('/api/accounts/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: name }) });
         const dead = (data.accounts || []).filter((account) => account.invalid).length;
         toast(dead ? dead + ' 个账号登录已失效，重新登录即可恢复' : '全部账号登录状态正常');
       } else if (act === 'remove-acc') {
@@ -2514,7 +2518,7 @@ document.addEventListener('click', async (event) => {
           btn.disabled = false;
           return;
         }
-        await api('/api/accounts/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: btn.dataset.id }) });
+        await api('/api/accounts/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: name, id: btn.dataset.id }) });
         toast('已删除，重新加载插件后就不会再出现了');
       }
     } catch (err) {

@@ -8,6 +8,7 @@ test/
 *.bak
 _tmp*
 _*.mjs
+install-player*.py
 
 # 系统
 .DS_Store

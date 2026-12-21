@@ -4,6 +4,7 @@
 // QQConnectLogin.QQLogin（tmeLoginType=2），同样不需要 MQTT 通道。
 import { cgi, fail } from './client.js';
 import { hash33 } from './crypto.js';
+import { decodeQrContent } from './qrdecode.js';
 import { t } from './i18n.js';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36';
@@ -48,7 +49,7 @@ export async function createQr() {
 
   const bytes = new Uint8Array(await response.arrayBuffer());
   const type = response.headers.get('content-type') || 'image/png';
-  return { qrsig, image: 'data:' + type + ';base64,' + bytesToBase64(bytes) };
+  return { qrsig, image: 'data:' + type + ';base64,' + bytesToBase64(bytes), content: decodeQrContent(bytes) };
 }
 
 function pickCookie(list, name) {

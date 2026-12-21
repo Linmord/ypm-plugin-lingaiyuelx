@@ -9,6 +9,7 @@ import { t } from './i18n.js';
 import { createQr, exchange as exchangeWxCode, pollStatus, STATUS as WX_STATUS } from './wxlogin.js';
 import { createQr as createQqQr, exchange as exchangeQqCode, pollStatus as pollQqStatus, STATUS as QQ_STATUS } from './qqlogin.js';
 import * as accounts from '../../shared/accounts.js';
+import { credSet } from '../../shared/credential-store.js';
 
 let attempt = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -140,7 +141,9 @@ async function signInByQq() {
         continue;
       }
       check();
-      host.signInPrompt({ qr: qr.image, text: t('请用手机 QQ 扫描二维码，并在手机上确认登录') });
+      const inPlayer = typeof host !== 'undefined' && host && !host.__console;
+      if (inPlayer && !qr.content) return await signInByWeChat();
+      host.signInPrompt({ qr: inPlayer ? qr.content : qr.image, text: t('请用手机 QQ 扫描二维码，并在手机上确认登录') });
 
       let done = null;
       while (Date.now() < deadline) {
@@ -148,7 +151,7 @@ async function signInByQq() {
         const status = await pollQqStatus(qr.qrsig);
         check();
         const hint = QQ_STATUS[status.code];
-        if (hint !== undefined && hint) host.signInPrompt({ qr: qr.image, text: t(hint) });
+        if (hint !== undefined && hint) host.signInPrompt({ qr: inPlayer ? qr.content : qr.image, text: t(hint) });
         if (status.code === 0) { done = status; break; }
         if (status.code === 65) break;
         if (status.code === 68) fail('signIn', '已在手机上取消登录，请重新扫码');
@@ -173,12 +176,13 @@ async function signInByQq() {
 
 /** 登录收尾：复核凭据、写入多账号表、设为当前账号 */
 async function finish(credential, check) {
-  host.storage.set('session', credential);
+  credSet('p:qq:session', credential);
   const user = await verify(credential, check);
   check();
   // 登录只写入账号表；是否切到它由 switchAccount 决定。
   // 这样已登录状态下也能继续登录新账号，不会把当前账号顶掉。
   const existing = accounts.list('qq').find((a) => a.id === String(credential.uin));
+  const hadActive = !!accounts.current('qq');
   accounts.upsert('qq', {
     id: String(credential.uin),
     name: user.name,
@@ -186,8 +190,8 @@ async function finish(credential, check) {
     loginType: credential.loginType,
     credential,
   }, { keepActive: true });
-  // 第一个账号自动成为当前；后续登录不动当前账号
-  if (!existing && accounts.list('qq').length === 1) accounts.setActive('qq', String(credential.uin));
+  // 没有当前账号（首次登录或退出当前账号后新登录）时新账号自动成为当前
+  if (!hadActive) accounts.setActive('qq', String(credential.uin));
   return user;
 }
 
@@ -257,6 +261,10 @@ export async function account() {
 }
 
 /** 退出只切走当前账号，凭据留在账号表里，随时可以切回来 */
+export function cancelSignIn() {
+  attempt++;
+}
+
 export function signOut() {
   attempt++;
   accounts.setActive('qq', '');

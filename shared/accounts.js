@@ -4,9 +4,14 @@
 // - 每个音源可以保存多个账号，各自独立凭据
 // - 有一个「当前账号」指针，account() 返回它
 // - signOut 只切走当前账号，凭据保留；要删用 removeAccount
-import { scoped } from '../shared/storage.js';
+import { credGet, credSet } from './credential-store.js';
 
-const store = scoped('core');
+// 凭据走 files 存储（见 credential-store.js）：宿主 storage 整表回写不会冲掉控制台刚写入的账号
+const store = {
+  get: (name) => credGet('p:core:' + name),
+  set: (name, value) => credSet('p:core:' + name, value),
+  remove: (name) => credSet('p:core:' + name, undefined),
+};
 
 /** 账号列表的存储键 */
 const key = (provider) => 'accounts:' + provider;
@@ -89,7 +94,10 @@ export function purge(provider) {
   const alive = raw.filter((a) => !isRemoved(provider, a, dead));
   if (alive.length === raw.length) return 0;
   save(provider, alive);
-  if (!alive.some((a) => a.id === activeId(provider))) setActive(provider, alive[0] ? alive[0].id : '');
+  // 当前指针指向已被删的账号时只清指针（回到未登录），绝不自动顶上另一个账号：
+  // active 为空通常是用户刚退出登录，自动顶号会让已退出的账号在重载后“又登上另一个”。
+  const id = activeId(provider);
+  if (id && !alive.some((a) => a.id === id)) setActive(provider, '');
   return raw.length - alive.length;
 }
 
@@ -142,7 +150,8 @@ export function remove(provider, id) {
   const accounts = (Array.isArray(raw) ? raw : []).filter((a) => a.id !== id);
   save(provider, accounts);
   if (activeId(provider) === id) {
-    setActive(provider, accounts[0] ? accounts[0].id : '');
+    // 删掉的正是当前账号 → 回到未登录，不自动顶上列表里另一个账号（用户可用右键菜单切换）
+    setActive(provider, '');
   }
 }
 

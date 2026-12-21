@@ -7,6 +7,8 @@ import * as model from './models.js';
 import { lyricText } from './lyrics.js';
 import { hash33 } from './crypto.js';
 import { detectTrialUrl, normalizeCoreQuality, qualityModeBand, qualityRank } from '../../shared/audio-probe.js';
+import { remainingMs } from '../../shared/deadline.js';
+import { credGet } from '../../shared/credential-store.js';
 // 显式导出，便于宿主安装前静态识别能力。
 export { account, signIn, signOut, clearAll, accounts_, switchAccount, removeAccount, verifyAccounts } from './login.js';
 
@@ -22,8 +24,6 @@ const RADIO_ID = 99;
 const RADIO_BATCH = 5;
 const RADIO_BATCH_GAP = 120;
 const DAILY_PLAYLIST = 'daily30';
-const DAILY_BRIDGE_URL = 'http://127.0.0.1:47800/api/qq/daily30';
-const DAILY_BRIDGE_TIMEOUT = 12000;
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 const DAILY_PLAYLIST_TTL = 5 * 60 * 1000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -378,27 +378,6 @@ function daily30Record(dayKey, tracks, meta = {}) {
   };
 }
 
-function daily30FromBridge(payload, dayKey) {
-  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.tracks)) return null;
-  if (payload.dateKey && String(payload.dateKey) !== dayKey) return null;
-  const value = daily30Record(dayKey, payload.tracks, payload);
-  return value.tracks.length ? value : null;
-}
-
-async function bridgeDaily30(dayKey) {
-  if (typeof host !== 'undefined' && host && host.__console === true) return null;
-  try {
-    const response = await fetch(DAILY_BRIDGE_URL, {
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(DAILY_BRIDGE_TIMEOUT),
-    });
-    if (!response.ok) return null;
-    return daily30FromBridge(await response.json(), dayKey);
-  } catch (_) {
-    return null;
-  }
-}
-
 export async function daily30() {
   requireAccount();
   return fetchDaily30();
@@ -411,11 +390,6 @@ async function fetchDaily30() {
   const cacheKey = `${credential.uin || ''}:${today}`;
   if (daily30Cache && daily30Cache.key === cacheKey && Date.now() - daily30Cache.at < DAILY_PLAYLIST_TTL) {
     return daily30Cache.value;
-  }
-  const bridged = await bridgeDaily30(today);
-  if (bridged && bridged.tracks.length >= 30) {
-    daily30Cache = { key: cacheKey, at: Date.now(), value: bridged };
-    return bridged;
   }
   const feed = await cgi('music.recommend.RecommendFeed', 'get_recommend_feed', {
     direction: 0, page: 1, v_cache: [], v_uniq: [], s_num: 0,
@@ -456,9 +430,8 @@ async function fetchDaily30() {
     description: model.clean(page.info?.desc || '') || t('根据你的喜好每日更新'),
     coverUrl: model.pickUrl(page.info?.picurl || page.info?.picurl2 || page.info?.logo || card?.cover),
   });
-  const value = bridged && bridged.tracks.length > direct.tracks.length ? bridged : direct;
-  daily30Cache = { key: cacheKey, at: Date.now(), value };
-  return value;
+  daily30Cache = { key: cacheKey, at: Date.now(), value: direct };
+  return direct;
 }
 
 export async function playlist({ id }) {
@@ -511,7 +484,7 @@ export async function playlist({ id }) {
   const capped = page.rows.slice(0, PLAYLIST_MAX);
   const info = page.info || {};
   const creator = info.creator || {};
-  const user = signedIn() ? store.get('account') : null;
+  const user = signedIn() ? credGet('p:qq:account') : null;
   const mine = Number(info.owndir) === 1 || Number(info.dirid) === 201 ||
     Boolean(user && String(creator.musicid ?? '') === String(user.id));
   const base = model.playlist({ ...info, id: String(playlistId) }, {
@@ -860,7 +833,7 @@ export async function postComment({ id: value, text, replyTo } = {}) {
   const addedId = String(data?.AddedCmId || data?.id || '');
   if (!addedId) fail('failed', 'QQ 音乐未返回评论编号，请刷新后确认评论是否已发表');
   for (const key of [`new:${songId}`, `hot:${songId}`]) commentCursors.delete(key);
-  const account = accountStore.current('qq') || store.get('account') || {};
+  const account = accountStore.current('qq') || credGet('p:qq:account') || {};
   return model.comment({
     CmId: addedId,
     Content: content,
@@ -1372,18 +1345,18 @@ export async function browse({ page = '' } = {}) {
   fail('unsupported', '不支持这个发现页面');
 }
 
-async function songDetail(id) {
+async function songDetail(id, options = {}) {
   id = resourceId(id);
   const existing = model.songCache.get(id);
   if (existing?.file?.media_mid) return existing;
-  const j = await cgi('music.pf_song_detail_svr', 'get_song_detail_yqq', /^\d+$/.test(id) ? { song_id: numeric(id) } : { song_mid: id });
+  const j = await cgi('music.pf_song_detail_svr', 'get_song_detail_yqq', /^\d+$/.test(id) ? { song_id: numeric(id) } : { song_mid: id }, { timeoutMs: remainingMs(options.deadline) });
   const song = j.track_info;
   if (!song) fail('unavailable', '歌曲暂不可用');
   model.track(song);
   return song;
 }
 
-export async function stream({ id, quality = 'high' }) {
+export async function stream({ id, quality = 'high', deadline }) {
   const mode = qualityOf('qq');
   const lossless = [['F000', '.flac', 'lossless', 1411200]];
   const high = [['M800', '.mp3', 'high', 320000]];
@@ -1394,11 +1367,13 @@ export async function stream({ id, quality = 'high' }) {
     : [...standard];
   const autoMode = mode === 'auto_best';
   const fixedTier = normalizeCoreQuality(qualityModeBand(mode));
-  const song = await songDetail(id);
+  if (remainingMs(deadline) === 0) fail('failed', 'QQ音乐取址超时，请稍后重试', true);
+  const song = await songDetail(id, { deadline });
   const mid = resourceId(song.mid || id), media = song.file?.media_mid;
   const names = formats.map(([prefix, ext]) => `${prefix}${media ? resourceId(media) : mid + mid}${ext}`);
   const credential = currentCredential();
-  const data = await cgi('music.vkey.GetVkey', 'UrlGetVkey', { filename: names, guid: guid(), songmid: names.map(() => mid), songtype: names.map(() => song.type || 0), uin: credential.uin || '0', loginflag: credential.musickey ? 1 : 0, platform: '20', ctx: 0 }, { session: credential });
+  if (remainingMs(deadline) === 0) fail('failed', 'QQ音乐取址超时，请稍后重试', true);
+  const data = await cgi('music.vkey.GetVkey', 'UrlGetVkey', { filename: names, guid: guid(), songmid: names.map(() => mid), songtype: names.map(() => song.type || 0), uin: credential.uin || '0', loginflag: credential.musickey ? 1 : 0, platform: '20', ctx: 0 }, { session: credential, timeoutMs: remainingMs(deadline) });
   let unsupportedAddress = false;
   // 服务端返回顺序不保证音质排序，按请求的优先级选择完整音频。
   const ordered = names.flatMap((name) => model.list(data.midurlinfo).filter((item) => item.filename === name));
@@ -1426,9 +1401,9 @@ export async function stream({ id, quality = 'high' }) {
 }
 
 /** 回落取址需要歌名、歌手和时长；失败返回 null，由调用方决定是否放弃 */
-export async function detail(value) {
+export async function detail(value, options = {}) {
   try {
-    const song = await songDetail(value);
+    const song = await songDetail(value, options);
     const names = model.list(song.singer).map((x) => x.name).filter(Boolean);
     return {
       title: model.clean(song.name || song.title),

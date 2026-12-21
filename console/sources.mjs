@@ -11,6 +11,7 @@ import {
   evaluateAudioQuality, qualityRank, qualityLabel, CORE_QUALITIES,
   normalizeCoreQuality, normalizeQualityMode, qualityModeBand,
 } from '../shared/audio-probe.js';
+import { unmaskText, unwrapMaskedUrl } from '../shared/unmask.js';
 
 const SUBSCRIPTION_REPOS = [
   {
@@ -602,12 +603,13 @@ function responsePreviewFromBytes(bytes) {
   const controlCount = (text.match(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffd]/g) || []).length;
   if (controlCount > Math.max(2, Math.floor(text.length * 0.05))) return {};
   return {
-    responsePreview: text.slice(0, RESPONSE_PREVIEW_LIMIT),
+    responsePreview: unmaskText(text).slice(0, RESPONSE_PREVIEW_LIMIT),
     responsePreviewTruncated: text.length > RESPONSE_PREVIEW_LIMIT || source.length >= RESPONSE_PREVIEW_BYTES,
   };
 }
 
 async function probeAudioUrl(url, context = {}) {
+  url = unwrapMaskedUrl(url);
   const expectedSec = Number(context && (context.durationSec || context.duration || context.interval)) || 0;
   const startTrial = detectTrialUrl(url);
   if (startTrial) {
@@ -988,7 +990,7 @@ async function testCapability(entry, source, quality, tracks = null, evaluation 
     let cell;
     try {
       const hit = await requestSource(entry, source, quality, sample.info);
-      const url = hit && typeof hit === 'object' ? hit.url : hit;
+      const url = unwrapMaskedUrl(hit && typeof hit === 'object' ? hit.url : hit);
       const picked = hit && typeof hit === 'object' && hit.type ? String(hit.type) : '';
       if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
         const reason = '音源没有返回 http(s) 播放地址';
