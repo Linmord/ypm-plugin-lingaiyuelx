@@ -4,6 +4,7 @@
 // 为什么需要它：YesPlayMusic 宿主只有一个账号槽位，两个音源的登录无法在应用内切换。
 // 插件能访问 127.0.0.1（已实测），所以把账号管理搬到本地网页，直接读写插件的 storage.json。
 import http from 'node:http';
+import { tmpdir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -614,7 +615,9 @@ const server = http.createServer(async (req, res) => {
       const plan = planTerminalWindow(process.platform, {
         argv,
         title: '小林的音源扩展 · 终端日志',
-        cwd: HERE,
+        // 工作目录放临时目录：放插件目录会占着 console/ 子目录，
+        // 卸载时删不干净，残留空目录会被宿主当成缺 plugin.json 的坏插件。
+        cwd: tmpdir(),
       });
       const attempts = [plan, ...(plan.fallbacks || [])];
       const failures = [];
@@ -628,7 +631,7 @@ const server = http.createServer(async (req, res) => {
               detached: true,
               stdio: 'ignore',
               windowsHide: false,
-              cwd: attempt.cwd || HERE,
+              cwd: attempt.cwd || tmpdir(),
             });
           } catch (e) {
             return resolve({ ok: false, error: e && e.message ? e.message : String(e) });
