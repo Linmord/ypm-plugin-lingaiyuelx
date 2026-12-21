@@ -115,6 +115,8 @@ const PROVIDERS = ['netease', 'qq'];
 const LABEL = { netease: '网易云音乐', qq: 'QQ 音乐' };
 const EVALUATION_TRACK_LIMIT = 600;
 const evaluationTracks = new Map();
+const QQ_IMAGE_ROOTS = ['qq.com', 'gtimg.cn', 'qlogo.cn'];
+const QQ_IMAGE_MAX_BYTES = 20 * 1024 * 1024;
 
 const PROBE_FILE = path.join(process.env.TEMP || '/tmp', 'ypm-probe.log');
 const log = (msg) => {
@@ -368,7 +370,8 @@ async function status() {
   // 标出当前使用中的音源，UI 用它高亮
   const saved = String(settings.activeProvider || '').trim();
   const recent = hostBridge.storage.get('p:core:lastSignInProvider');
-  const active = PROVIDERS.includes(saved) ? saved : (PROVIDERS.includes(recent) ? recent : 'netease');
+  const override = String(hostBridge.storage.get('p:core:providerOverride') || '').trim();
+  const active = PROVIDERS.includes(override) ? override : (PROVIDERS.includes(saved) ? saved : (PROVIDERS.includes(recent) ? recent : 'netease'));
   for (const p of out) p.active = p.name === active;
   // 插件版本：直接读 plugin.json，页脚显示用
   let version = '';
@@ -395,6 +398,28 @@ function json(res, code, body) {
   res.end(text);
 }
 
+function qqImageTarget(value) {
+  let parsed;
+  try { parsed = new URL(String(value || '').trim()); } catch { return null; }
+  if (parsed.username || parsed.password) return null;
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  if (parsed.port && parsed.port !== '80' && parsed.port !== '443') return null;
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+  if (!QQ_IMAGE_ROOTS.some((root) => host === root || host.endsWith('.' + root))) return null;
+  parsed.protocol = 'https:';
+  parsed.port = '';
+  return parsed;
+}
+
+function isImageBytes(bytes) {
+  if (!bytes || bytes.length < 4) return false;
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return true;
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return true;
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return true;
+  return bytes.length >= 12 && String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]) === 'RIFF' &&
+    String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]) === 'WEBP';
+}
+
 async function readBody(req) {
   const chunks = [];
   for await (const c of req) chunks.push(c);
@@ -412,6 +437,52 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/status') return json(res, 200, await status());
+
+    if (url.pathname === '/api/qq/image' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const target = qqImageTarget(url.searchParams.get('url'));
+      if (!target) return json(res, 400, { error: '不支持的图片地址' });
+      let upstream;
+      try {
+        upstream = await fetch(target.href, {
+          headers: {
+            Accept: 'image/jpeg,image/png,image/gif,image/*;q=0.8',
+            Referer: 'https://y.qq.com/',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36',
+          },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(12000),
+        });
+      } catch (e) {
+        return json(res, 502, { error: '图片获取失败' });
+      }
+      if (!upstream.ok || !qqImageTarget(upstream.url)) {
+        return json(res, 502, { error: '图片不可用' });
+      }
+      const type = String(upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      const bytes = Buffer.from(await upstream.arrayBuffer());
+      if (bytes.length > QQ_IMAGE_MAX_BYTES || (!type.startsWith('image/') && !isImageBytes(bytes))) {
+        return json(res, 502, { error: '图片不可用' });
+      }
+      res.writeHead(200, {
+        'Content-Type': type.startsWith('image/') ? type : 'image/jpeg',
+        'Content-Length': bytes.length,
+        'Cache-Control': 'public, max-age=86400',
+        'Access-Control-Allow-Origin': '*',
+      });
+      return res.end(req.method === 'HEAD' ? undefined : bytes);
+    }
+
+    if (url.pathname === '/api/qq/daily30' && req.method === 'GET') {
+      try {
+        const mod = await provider('qq');
+        if (typeof mod.daily30 !== 'function') {
+          return json(res, 400, { error: '当前插件版本不支持每日30首直连' });
+        }
+        return json(res, 200, await mod.daily30());
+      } catch (e) {
+        return json(res, 502, { error: e && e.message ? e.message : String(e) });
+      }
+    }
 
     if (url.pathname === '/api/settings' && req.method === 'POST') {
       const patch = await readBody(req);

@@ -4,6 +4,7 @@ const store = scoped('netease');
 import * as model from "./models.js";
 import { t } from "./i18n.js";
 import { detectTrialUrl, normalizeCoreQuality, qualityModeBand, qualityRank } from "../../shared/audio-probe.js";
+import { createPodcasts, PODCASTS_PAGE, isPodcastPage, isPodcastPlaylist, isPodcastTrack } from "./podcasts.js";
 
 const PAGE = 50;
 // 评论一页 20 条，和宿主评论页滚动加载的节奏一致。
@@ -13,6 +14,14 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const offsetOf = (value) => Math.max(0, Math.floor(Number(value) || 0));
 const currentId = () => store.get("account")?.id || "";
 let loginSequence = 0;
+const podcasts = createPodcasts({
+  api,
+  trackOf: model.track,
+  playlistOf: model.playlist,
+  t,
+  openURL: (url) => host.openURL(url),
+  sessionRevision: () => store.get("sessionEpoch") || 0,
+});
 
 // 心动模式：接口只认「我喜欢的音乐」歌单作为上下文，seed 是接着哪首放。
 const HEARTBEAT = "heartbeat";
@@ -125,6 +134,63 @@ export function signOut() {
   resetSession();
 }
 
+/** 个人主页：等级、关注/粉丝、累计听歌、我的歌单与本周最常听。 */
+export async function profile() {
+  const user = requireAccount();
+  const uid = id(user.id);
+  const [detail, week, albums, ownLists] = await Promise.all([
+    api(`/api/v1/user/detail/${uid}`),
+    api("/api/v1/play/record", { uid, type: 1 }).catch(() => null),
+    api("/api/album/sublist", { limit: 1, offset: 0, total: true }).catch(() => null),
+    playlists().catch(() => []),
+  ]);
+  const p = detail.profile || {};
+  const weekData = week?.weekData || [];
+  const topTracks = [];
+  const byArtist = new Map();
+  for (const item of weekData) {
+    const plays = Number(item.playCount) || 0;
+    const song = item.song;
+    if (!song?.id) continue;
+    if (topTracks.length < 20) topTracks.push({ ...model.track(song), plays });
+    for (const a of song.ar || []) {
+      if (!a?.name) continue;
+      const key = String(a.id || a.name);
+      const current = byArtist.get(key) || { artist: model.artist(a), plays: 0 };
+      current.plays += plays;
+      byArtist.set(key, current);
+    }
+  }
+  const topArtists = [...byArtist.values()].sort((a, b) => b.plays - a.plays).slice(0, 5);
+  const mine = (Array.isArray(ownLists) ? ownLists : []).filter((x) => x.mine);
+  const badges = [];
+  if (detail.level) badges.push(`Lv.${detail.level}`);
+  if (Number(p.vipType) > 0) badges.push(t("黑胶 VIP"));
+  const facts = [
+    { label: t("关注"), value: String(p.follows ?? 0) },
+    { label: t("粉丝"), value: String(p.followeds ?? 0) },
+  ];
+  if (p.createTime) {
+    const year = new Date(Number(p.createTime) + 8 * 3600 * 1000).getUTCFullYear();
+    if (year) facts.push({ label: t("加入"), value: String(year) });
+  }
+  return {
+    name: p.nickname || user.name,
+    imageUrl: p.avatarUrl ? String(p.avatarUrl).replace(/^http:/, "https:") : undefined,
+    signature: p.signature || undefined,
+    badges,
+    facts,
+    stats: [
+      { label: t("累计听歌"), value: Number(detail.listenSongs) || 0, unit: t("首"), link: "songs" },
+      { label: t("收藏专辑"), value: Number(albums?.count) || 0, link: "albums" },
+      { label: t("我的歌单"), value: mine.length, link: "playlists" },
+    ],
+    topArtists: topArtists.length ? topArtists : undefined,
+    topTracks: topTracks.length ? { title: t("本周最常听"), tracks: topTracks } : undefined,
+    playlists: mine,
+  };
+}
+
 export async function search({ query = "", kind = "tracks", offset = 0 }) {
   if (!query.trim()) return { [kind]: [], more: false };
   const types = { tracks: 1, albums: 10, artists: 100, playlists: 1000 };
@@ -150,6 +216,12 @@ export async function suggest({ query = "" }) {
     ...(j.result?.artists || []).map((x) => x.name),
     ...(j.result?.albums || []).map((x) => x.name),
   ].filter(Boolean))].slice(0, 10);
+}
+
+export async function hotSearches() {
+  const r = await api("/api/hotsearchlist/get");
+  return (r.data || []).filter((x) => x.searchWord)
+    .map((x) => (x.content ? { word: x.searchWord, hint: x.content } : x.searchWord));
 }
 
 async function details(ids) {
@@ -189,11 +261,45 @@ export async function album({ id: value }) {
 
 export async function artist({ id: value }) {
   const artistId = id(value);
-  const [j, albums] = await Promise.all([
+  const albumsAt = (offset) => api(`/api/artist/albums/${artistId}`, { limit: 50, offset, total: true }, { timeoutMs: 8000 }).catch(() => ({}));
+  const [j, first, second, similarArtists] = await Promise.all([
     api(`/api/v1/artist/${artistId}`),
-    api(`/api/artist/albums/${artistId}`, { limit: 100, offset: 0, total: true }),
+    albumsAt(0),
+    albumsAt(50),
+    api("/api/discovery/simiArtist", { artistid: artistId }, { timeoutMs: 5000 }).catch(() => ({})),
   ]);
-  return { artist: model.artist(j.artist), tracks: (j.hotSongs || []).map((x) => model.track(x)), albums: (albums.hotAlbums || []).map(model.album), related: [] };
+  const albums = [];
+  const seen = new Set();
+  for (const x of [...(first.hotAlbums || []), ...(second.hotAlbums || [])]) {
+    if (!x || !x.id || seen.has(String(x.id))) continue;
+    seen.add(String(x.id));
+    albums.push(model.album(x));
+  }
+  return {
+    artist: model.artist(j.artist),
+    tracks: (j.hotSongs || []).map((x) => model.track(x)),
+    albums,
+    related: (similarArtists.artists || []).map(model.artist),
+  };
+}
+
+export async function followedArtists({ offset = 0, limit = 50 } = {}) {
+  requireAccount();
+  const start = offsetOf(offset);
+  const size = Math.max(1, Math.min(100, Number(limit) || 50));
+  const j = await api("/api/artist/sublist", { limit: size, offset: start, total: true });
+  const artists = (j.data || []).map(model.artist);
+  const total = Number(j.count) || 0;
+  const more = j.hasMore == null
+    ? (total ? start + artists.length < total : artists.length === size)
+    : Boolean(j.hasMore);
+  return { artists, more };
+}
+
+export async function followArtist({ id: value, on }) {
+  requireAccount();
+  const artistId = id(value);
+  await api(`/api/artist/${on ? "sub" : "unsub"}`, { artistId, artistIds: `[${artistId}]` });
 }
 
 async function dailyTracks() {
@@ -202,6 +308,23 @@ async function dailyTracks() {
 }
 
 export async function playlist({ id: value }) {
+  if (isPodcastPlaylist(value)) return podcasts.playlist({ id: value });
+  // 右键「歌曲信息」打开的伪歌单：一个页面装一首歌与可展开的文字信息。
+  if (typeof value === "string" && value.startsWith(INFO_PREFIX)) {
+    const info = await songInfo(value.slice(INFO_PREFIX.length));
+    return {
+      id: value,
+      name: info.song.name || t("歌曲信息"),
+      description: info.lines.join("\n"),
+      owner: (info.song.ar || []).map((a) => a.name).filter(Boolean).join(" / "),
+      imageUrl: info.track?.album?.imageUrl || "",
+      trackCount: 1,
+      mine: false,
+      saved: false,
+      fixed: true,
+      tracks: info.track ? [info.track] : [],
+    };
+  }
   // 日推是插件内的只读列表，不是网易云歌单，不能传给普通歌单接口。
   if (typeof value === "string" && DAILY_PLAYLIST.test(value)) {
     requireAccount();
@@ -225,6 +348,60 @@ export async function playlist({ id: value }) {
   const added = new Map(entries.map((x) => [x.id, x.added]));
   const tracks = ids.length ? ids.map((x) => attachAdded(known.get(x), added.get(x))) : [...known.values()];
   return { ...model.playlist(p, currentId()), tracks, trackCount: p.trackCount ?? tracks.length };
+}
+
+export async function savePlaylist({ id: value, on }) {
+  if (isPodcastPlaylist(value) || isPodcastTrack(value)) fail("unsupported", "播客暂不支持此操作");
+  requireAccount();
+  await api(`/api/playlist/${on ? "subscribe" : "unsubscribe"}`, { id: id(value) });
+}
+
+export async function createPlaylist({ name } = {}) {
+  const user = requireAccount();
+  const title = String(name || "").trim();
+  if (!title) fail("unavailable", "歌单名称不能为空");
+  const r = await api("/api/playlist/create", { name: title, privacy: 0, type: "NORMAL" });
+  if (!r.playlist) fail("unavailable", r.message || "歌单没建成");
+  return { ...model.playlist(r.playlist, user.id), mine: true, saved: false, fixed: false };
+}
+
+export async function renamePlaylist({ id: value, name }) {
+  if (isPodcastPlaylist(value) || isPodcastTrack(value)) fail("unsupported", "播客暂不支持此操作");
+  requireAccount();
+  const title = String(name || "").trim();
+  if (!title) fail("unavailable", "歌单名称不能为空");
+  await api("/api/playlist/update/name", { id: id(value), name: title });
+}
+
+export async function deletePlaylist({ id: value }) {
+  if (isPodcastPlaylist(value) || isPodcastTrack(value)) fail("unsupported", "播客暂不支持此操作");
+  requireAccount();
+  await api("/api/playlist/remove", { ids: `[${id(value)}]` });
+}
+
+async function manipulatePlaylist(op, value, trackIds) {
+  if (isPodcastPlaylist(value) || isPodcastTrack(value) || (Array.isArray(trackIds) && trackIds.some(isPodcastTrack))) {
+    fail("unsupported", "播客暂不支持此操作");
+  }
+  requireAccount();
+  const playlistId = id(value);
+  const ids = [...new Set((Array.isArray(trackIds) ? trackIds : []).map((x) => id(x)))];
+  if (!ids.length) return;
+  await api("/api/playlist/manipulate/tracks", {
+    op, pid: playlistId, trackIds: JSON.stringify(ids), imme: "true",
+  });
+  // 红心歌单也可能被增删，清掉喜欢缓存让宿主下次刷新拿到最新顺序。
+  store.remove("likedIds");
+  store.remove("likedAt");
+  likedCache = null;
+}
+
+export async function addToPlaylist({ id: value, trackIds = [] } = {}) {
+  return manipulatePlaylist("add", value, trackIds);
+}
+
+export async function removeFromPlaylist({ id: value, trackIds = [] } = {}) {
+  return manipulatePlaylist("del", value, trackIds);
 }
 
 export async function playlists() {
@@ -350,6 +527,7 @@ export async function isLiked({ ids = [] }) {
 }
 
 export async function like({ id: value, on }) {
+  if (isPodcastTrack(value) || isPodcastPlaylist(value)) fail("unsupported", "播客暂不支持此操作");
   requireAccount();
   await api("/api/radio/like", { alg: "itembased", trackId: id(value), like: Boolean(on), time: "3" });
   store.remove("likedIds");
@@ -393,7 +571,13 @@ async function heartbeatSeed() {
 }
 
 export async function station({ id: value = "", seed = "" }) {
-  if (String(value).split(":")[0] !== HEARTBEAT) fail("unsupported", "不支持这个电台");
+  const kind = String(value || "").split(":")[0];
+  if (kind === "fm") {
+    requireAccount();
+    const r = await api("/api/v1/radio/get");
+    return { tracks: (r.data || []).map((x) => model.track(x)).filter(Boolean), more: true };
+  }
+  if (kind !== HEARTBEAT) fail("unsupported", "不支持这个电台");
   const user = requireAccount();
   const explicit = Boolean(seed);
   const start = seed ? id(seed) : await heartbeatSeed();
@@ -424,8 +608,27 @@ export async function station({ id: value = "", seed = "" }) {
   return { tracks, more: true };
 }
 
+export async function dislike({ id: value } = {}) {
+  requireAccount();
+  await api("/api/radio/trash/add", { songId: id(value), alg: "RT", time: 25 });
+}
+
 export async function home() {
-  const j = await api("/api/personalized/playlist", { limit: 24, total: true, n: 1000 });
+  const [j, chartList, fresh] = await Promise.all([
+    api("/api/personalized/playlist", { limit: 24, total: true, n: 1000 }),
+    api("/api/toplist").catch(() => null),
+    api("/api/personalized/newsong", { type: "recommend", limit: 12, areaId: 0 }).catch(() => null),
+  ]);
+  const chartRequest = Promise.all((chartList?.list || [])
+    .filter((x) => x?.id)
+    .slice(0, 4)
+    .map((item) => chartWithTracks({
+      id: String(item.id),
+      name: item.name || t("未命名歌单"),
+      imageUrl: coverUrl(item.coverImgUrl || item.coverUrl),
+      description: item.updateFrequency || "",
+      trackCount: item.trackCount ?? item.playCount ?? 0,
+    }))).catch(() => []);
   const sections = [];
   if (hasSession()) {
     // 宿主把 modes 画成首页大卡/小行。心动模式放第一个，后面跟我喜欢的音乐和最近播放。
@@ -460,17 +663,49 @@ export async function home() {
       const tracks = (await recent()).slice(0, 50);
       if (tracks.length) modes.push({ title: t("最近播放"), subtitle: t("接着上次的收听"), tracks });
     } catch (_) { /* 取不到就不放这一项 */ }
+    modes.push({ title: t("私人 FM"), subtitle: t("根据你的口味一直放下去"), station: "fm" });
     sections.push({ style: "modes", modes });
     sections.push({ title: t("每日推荐"), links: [{ title: t("每日推荐歌曲"), page: "daily", subtitle: t("根据你的听歌喜好更新") }] });
   }
+  const top = (await chartRequest).filter((x) => x.tracks?.length);
+  if (top.length) sections.push({ title: t("排行榜"), style: "charts", playlists: top });
+  const newTracks = (fresh?.result || [])
+    .map((item) => item?.song || item)
+    .filter((song) => song?.id != null)
+    .slice(0, 12)
+    .map((song) => model.track(song));
+  if (newTracks.length) sections.push({ title: t("新歌速递"), style: "songs", tracks: newTracks });
   sections.push({ title: t("推荐歌单"), style: "shelf", playlists: (j.result || []).map((x) => model.playlist(x, currentId())) });
-  sections.push({ title: t("发现音乐"), links: [{ title: t("排行榜"), page: "charts" }, { title: t("最新专辑"), page: "new-albums" }, { title: t("热门歌单"), page: "playlists:全部:0" }] });
+  sections.push({ title: t("发现音乐"), links: [{ title: t("排行榜"), page: "charts" }, { title: t("新碟上架"), page: "new-albums" }, { title: t("热门歌单"), page: "playlists:全部:0" }] });
   return { title: t("网易云音乐"), sections };
 }
 
 function coverUrl(url, size = 512) {
   const value = String(url || "").replace(/^http:\/\//, "https://").split("?")[0];
   return /\.music\.126\.net\//.test(value) ? `${value}?param=${size}y${size}` : value;
+}
+
+function discoverTabs(selected = "") {
+  return [
+    [t("推荐歌单"), ""],
+    [t("播客"), PODCASTS_PAGE],
+    [t("新碟上架"), "new-albums"],
+    [t("排行榜"), "charts"],
+    [t("我的云盘"), "cloud"],
+  ].map(([title, page]) => ({ title, page, selected: page === selected }));
+}
+
+async function chartWithTracks(playlist, limit = 3) {
+  try {
+    const j = await api("/api/v6/playlist/detail", { id: id(playlist.id), n: limit, s: 0 }, { timeoutMs: 8000 });
+    const privileges = new Map((j.privileges || []).map((x) => [String(x.id), x]));
+    const tracks = (j.playlist?.tracks || [])
+      .slice(0, limit)
+      .map((x) => model.track(x, privileges.get(String(x.id))));
+    return tracks.length ? { ...playlist, tracks } : playlist;
+  } catch (_) {
+    return playlist;
+  }
 }
 
 async function chartsPage() {
@@ -480,20 +715,17 @@ async function chartsPage() {
     const list = (group.list || []).filter((item) => item.id && item.targetType === "PLAYLIST");
     if (!list.length) continue;
     if (group.displayType === "TOP_3") {
+      const playlists = await Promise.all(list.map((item) => chartWithTracks({
+        id: String(item.id),
+        name: item.name || t("未命名歌单"),
+        imageUrl: coverUrl(item.coverUrl),
+        description: item.updateFrequency || "",
+        trackCount: item.playCount ?? 0,
+      })));
       sections.push({
         title: group.name,
         style: "charts",
-        playlists: list.map((item) => ({
-          id: String(item.id),
-          name: item.name,
-          imageUrl: coverUrl(item.coverUrl),
-          description: item.updateFrequency || "",
-          tracks: (item.tracks || []).slice(0, 3).map((song, index) => ({
-            id: `${item.id}-${index}`,
-            name: song.first || "",
-            artists: [{ id: "", name: song.second || "" }],
-          })),
-        })),
+        playlists,
       });
     } else {
       sections.push({
@@ -508,10 +740,17 @@ async function chartsPage() {
       });
     }
   }
-  return { title: t("排行榜"), sections };
+  return { title: t("排行榜"), sections, tabs: discoverTabs("charts") };
 }
 
 export async function browse({ page = "" }) {
+  if (isPodcastPage(page)) {
+    return {
+      title: t("播客"),
+      ...(await podcasts.browse({ page })),
+      tabs: discoverTabs(PODCASTS_PAGE),
+    };
+  }
   if (page === "cloud" || page.startsWith("cloud:")) {
     requireAccount();
     const rawOffset = page === "cloud" ? "0" : page.slice(6);
@@ -528,7 +767,7 @@ export async function browse({ page = "" }) {
     if (links.length) sections.push({ links });
     return {
       title: t("我的云盘"), sections,
-      tabs: [{ title: t("热门歌单"), page: "" }, { title: t("我的云盘"), page: "cloud", selected: true }],
+      tabs: discoverTabs("cloud"),
       // 新版宿主的发现页通过 filters 翻页，保留 links 兼容旧版页面。
       filters: links.length ? [links] : [],
     };
@@ -540,8 +779,12 @@ export async function browse({ page = "" }) {
   // 上游新发现页使用单数 chart；保留旧 page=charts，兼容已有导航和外部链接。
   if (page === "charts" || page === "chart") return chartsPage();
   if (page === "new-albums") {
-    const j = await api("/api/discovery/newAlbum");
-    return { title: t("最新专辑"), sections: [{ style: "grid", albums: (j.albums || []).map(model.album) }] };
+    const j = await api("/api/album/new", { area: "ALL", limit: 20, offset: 0, total: true });
+    return {
+      title: t("新碟上架"),
+      sections: [{ style: "grid", albums: (j.albums || []).map(model.album) }],
+      tabs: discoverTabs("new-albums"),
+    };
   }
   const [prefix, category = "全部", offset = "0"] = page.split(":");
   if (page && prefix !== "playlists") fail("unsupported", "不支持这个发现页面");
@@ -550,12 +793,16 @@ export async function browse({ page = "" }) {
   const sections = [{ style: "grid", playlists: (j.playlists || []).map((x) => model.playlist(x, currentId())) }];
   if (j.more) sections.push({ links: [{ title: t("下一页"), page: `playlists:${category}:${start + 30}` }] });
   return {
-    title: t("热门歌单"), sections,
-    tabs: [...["全部", "华语", "欧美", "日语", "韩语", "轻音乐", "古典", "电子"].map((title) => ({ title: t(title), page: `playlists:${title}:0`, selected: title === category })), { title: t("我的云盘"), page: "cloud" }],
+    title: t("推荐歌单"),
+    sections,
+    tabs: discoverTabs(""),
+    filters: [[...["全部", "华语", "欧美", "日语", "韩语", "轻音乐", "古典", "电子"]
+      .map((title) => ({ title: t(title), page: `playlists:${title}:0`, selected: title === category }))]],
   };
 }
 
 export async function stream({ id: value, quality = "high" }) {
+  if (isPodcastTrack(value)) return podcasts.stream({ id: value });
   const mode = qualityOf('netease');
   const songId = id(value);
   const requestLevel = async (level) => {
@@ -694,6 +941,7 @@ function parseYrc(yrc, translationLrc = "") {
 }
 
 export async function lyrics({ id: value }) {
+  if (isPodcastTrack(value)) return { lrc: "" };
   const songId = id(value);
   const j = await api("/api/song/lyric", { id: songId, tv: -1, lv: -1, rv: -1, kv: -1, _nmclfl: 1 });
   let lrc = j.lrc?.lyric || "";
@@ -725,9 +973,10 @@ export async function lyrics({ id: value }) {
 
 /**
  * 歌曲评论：热门评论取接口返回的 hotComments（精选，不分页），最新评论按 offset 翻页。
- * 宿主只读展示，不发送也不点赞（按上游范围）。
+ * 支持发布、回复与点赞。
  */
 export async function comments({ id: value, sort = "new", offset = 0 }) {
+  if (isPodcastTrack(value)) return { comments: [], total: 0, more: false };
   const songId = id(value);
   const start = offsetOf(offset);
   const hot = sort === "hot";
@@ -738,6 +987,35 @@ export async function comments({ id: value, sort = "new", offset = 0 }) {
     total: Number(j.total) || 0,
     more: hot ? false : Boolean(j.more),
   };
+}
+
+export async function postComment({ id: value, text, replyTo } = {}) {
+  if (isPodcastTrack(value)) fail("unsupported", "播客暂不支持此操作");
+  requireAccount();
+  const songId = id(value);
+  const content = String(text ?? "").trim();
+  if (!content) fail("unavailable", "评论内容不能为空");
+  const threadId = `R_SO_4_${songId}`;
+  const r = replyTo
+    ? await api("/api/resource/comments/reply", { threadId, content, commentId: String(replyTo) })
+    : await api("/api/resource/comments/add", { threadId, content });
+  return r.comment ? model.comment(r.comment) : null;
+}
+
+export async function likeComment({ id: value, commentId, on } = {}) {
+  if (isPodcastTrack(value)) fail("unsupported", "播客暂不支持此操作");
+  requireAccount();
+  const songId = id(value);
+  const cid = String(commentId ?? "").trim();
+  if (!cid) fail("unavailable", "无效的评论编号");
+  await api(`/api/v1/comment/${on ? "like" : "unlike"}`, { threadId: `R_SO_4_${songId}`, commentId: cid });
+}
+
+export async function similar({ id: value } = {}) {
+  if (isPodcastTrack(value)) return [];
+  const songId = id(value);
+  const r = await api("/api/v1/discovery/simiSong", { songid: songId, limit: 50, offset: 0 });
+  return (r.songs || []).map((x) => model.track(x)).filter(Boolean);
 }
 
 /** 回落取址需要歌名、歌手和时长；失败返回 null，由调用方决定是否放弃 */
@@ -757,21 +1035,79 @@ export async function detail(value) {
   }
 }
 
+const INFO_ACTION = "song-info";
+const INFO_PREFIX = "info-";
+const VERSION_HINTS = [
+  [/(unplugged|不插电|不插電)/i, "不插电"],
+  [/(\blive\b|现场|現場|演唱会|演唱會)/i, "现场版"],
+  [/(instrumental|karaoke|off ?vocal|伴奏|纯音乐|純音樂)/i, "伴奏 / 纯音乐"],
+  [/(acoustic|原声版|原聲版)/i, "原声版"],
+  [/(remix|混音)/i, "混音版"],
+  [/(\bdemo\b)/i, "Demo"],
+  [/(cover|翻唱)/i, "翻唱"],
+];
+
+function versionOf(song) {
+  const text = [song.name, song.al?.name, ...(song.alia || []), ...(song.tns || [])].filter(Boolean).join(" ");
+  for (const [re, label] of VERSION_HINTS) if (re.test(text)) return t(label);
+  return "";
+}
+
+function dateText(ms) {
+  if (typeof ms !== "number" || !ms) return "";
+  const d = new Date(ms + 8 * 3600 * 1000);
+  return Number.isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
+}
+
+async function songInfo(value) {
+  const songId = id(value);
+  const r = await api("/api/v3/song/detail", { c: JSON.stringify([{ id: songId }]) });
+  const s = (r.songs || [])[0];
+  if (!s) fail("unavailable", "找不到这首歌的信息");
+  const albumId = s.al?.id != null ? String(s.al.id) : "";
+  const albumDetail = albumId
+    ? await api(`/api/v1/album/${albumId}`, {}, { timeoutMs: 6000 }).catch(() => null)
+    : null;
+  const company = albumDetail?.album?.company || "";
+  const version = versionOf(s);
+  const release = dateText(Number(s.publishTime) || 0);
+  const alias = [...(s.alia || []), ...(s.tns || [])].filter(Boolean);
+  const mm = s.dt ? `${Math.floor(s.dt / 60000)}:${String(Math.floor((s.dt % 60000) / 1000)).padStart(2, "0")}` : "";
+  const lines = [
+    release ? `${t("发行")}：${release}` : "",
+    s.al?.name ? `${t("专辑")}：《${s.al.name}》${s.no ? ` · #${s.no}` : ""}` : "",
+    version ? `${t("版本")}：${version}（${t("据名称判断")}）` : "",
+    company ? `${t("唱片公司")}：${company}` : "",
+    mm ? `${t("时长")}：${mm}` : "",
+    alias.length ? `${t("别名")}：${alias.join(" / ")}` : "",
+    s.mv ? `MV：https://music.163.com/mv?id=${s.mv}` : "",
+    `https://music.163.com/song?id=${s.id}`,
+  ].filter(Boolean);
+  const privilege = (r.privileges || []).find((x) => String(x.id) === String(s.id)) || {};
+  return { song: s, lines, track: model.track(s, privilege) };
+}
+
 const songPageURL = (songId) => `https://music.163.com/song?id=${id(songId)}`;
 const canCopySongLink = (track) =>
   (!track?.source || track.source === "netease") && /^0*[1-9]\d*$/.test(String(track?.id ?? ""));
 
-export function trackMenu({ track } = {}) {
-  const items = [
-    { id: "heartbeat", title: t("从这里开始心动模式") },
-    { id: "open-netease", title: t("在网易云音乐网页打开") },
-  ];
-  if (canCopySongLink(track)) items.push({ id: "copy-song-link", title: t("复制歌曲链接") });
+export function trackMenu({ track, playlist } = {}) {
+  if (isPodcastTrack(track?.id)) return podcasts.trackMenu({ track, playlist });
+  const canAct = canCopySongLink(track);
+  const items = [{ id: "heartbeat", title: t("从这里开始心动模式") }];
+  if (canAct) items.push({ id: INFO_ACTION, title: t("歌曲信息"), icon: "info" });
+  items.push({ id: "open-netease", title: t("在网易云音乐网页打开") });
+  if (canAct) items.push({ id: "copy-song-link", title: t("复制歌曲链接") });
   return items;
 }
 
-export function menuAction({ id: action, track }) {
+export function menuAction({ id: action, track, playlist }) {
+  if (isPodcastTrack(track?.id)) return podcasts.menuAction({ id: action, track, playlist });
   if (action === "heartbeat") return { station: { id: HEARTBEAT, seed: id(track?.id) } };
+  if (action === INFO_ACTION) {
+    if (!canCopySongLink(track)) fail("unavailable", "无效的网易云资源编号");
+    return { open: { kind: "playlist", id: `${INFO_PREFIX}${id(track.id)}` } };
+  }
   if (action === "copy-song-link") {
     if (!canCopySongLink(track)) fail("unavailable", "无效的网易云资源编号");
     return { copy: songPageURL(track.id) };

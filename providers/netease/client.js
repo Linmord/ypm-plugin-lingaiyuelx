@@ -49,13 +49,14 @@ export async function api(path, data = {}, options = {}) {
     store.set("deviceId", deviceId);
   }
   const header = {
-    os: "pc", appver: "3.1.11", deviceId, versioncode: "140",
+    os: "pc", appver: "3.1.17.204416", deviceId, versioncode: "140", mobilename: "",
+    buildver: String(Math.floor(Date.now() / 1000)),
     osver: "Microsoft-Windows-10-Professional-build-19045-64bit",
     channel: "netease", resolution: "1920x1080", __csrf: jar.__csrf || "",
     requestId: `${Date.now()}_${Math.floor(Math.random() * 10000)}`,
     ...jar,
   };
-  const text = JSON.stringify({ ...data, header });
+  const text = JSON.stringify({ ...data, header, e_r: false });
   const digest = host.crypto.md5(`nobody${path}use${text}md5forencrypt`);
   const params = host.crypto.aesEcbEncrypt(KEY, `${path}${SEPARATOR}${text}${SEPARATOR}${digest}`);
   let response;
