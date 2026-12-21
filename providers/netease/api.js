@@ -1,9 +1,12 @@
-import { api, report, fail, id, hasSession, requireAccount, resetSession, verify } from "./client.js";
+import { api, report, fail, id, hasSession, requireAccount, resetSession, verify, applyActiveNeteaseSession, ensureNeteaseMigrated } from "./client.js";
 import { scoped, setting as readSetting, qualityOf } from '../../shared/storage.js';
 const store = scoped('netease');
 import * as model from "./models.js";
 import { t } from "./i18n.js";
 import { detectTrialUrl, normalizeCoreQuality, qualityModeBand, qualityRank } from "../../shared/audio-probe.js";
+import { remainingMs } from "../../shared/deadline.js";
+import { credGet, credSet } from "../../shared/credential-store.js";
+import * as accounts from "../../shared/accounts.js";
 import { createPodcasts, PODCASTS_PAGE, isPodcastPage, isPodcastPlaylist, isPodcastTrack } from "./podcasts.js";
 
 const PAGE = 50;
@@ -12,7 +15,7 @@ const COMMENT_PAGE = 20;
 const DAILY_PLAYLIST = /^daily-recommendations-\d{4}-\d{2}-\d{2}$/;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const offsetOf = (value) => Math.max(0, Math.floor(Number(value) || 0));
-const currentId = () => store.get("account")?.id || "";
+const currentId = () => credGet('p:netease:account')?.id || "";
 let loginSequence = 0;
 const podcasts = createPodcasts({
   api,
@@ -20,7 +23,7 @@ const podcasts = createPodcasts({
   playlistOf: model.playlist,
   t,
   openURL: (url) => host.openURL(url),
-  sessionRevision: () => store.get("sessionEpoch") || 0,
+  sessionRevision: () => credGet('p:netease:sessionEpoch') || 0,
 });
 
 // 心动模式：接口只认「我喜欢的音乐」歌单作为上下文，seed 是接着哪首放。
@@ -28,18 +31,29 @@ const HEARTBEAT = "heartbeat";
 // 「我喜欢的音乐」顺序与收藏时间来自歌单的 trackIds[].at，like/get 只给 id、没有顺序。
 const LIKED_TTL = 30000;
 const LIKED_PAGE_TTL = 5000;
-const sessionKey = (userId) => `${userId}:${store.get("sessionEpoch") || 0}`;
+const sessionKey = (userId) => `${userId}:${credGet('p:netease:sessionEpoch') || 0}`;
 const attachAdded = (track, added) => (track && added ? { ...track, added } : track);
 const isLikedPlaylist = (x, userId) => Boolean(userId) && String(x?.creator?.userId ?? x?.userId ?? "") === userId && Number(x?.specialType) === 5;
 let likedPlaylistCache = null;
 let likedCache = null;
 
 export async function account() {
+  applyActiveNeteaseSession();
   if (!hasSession()) return null;
-  try { return await verify(); }
-  catch (e) {
+  try {
+    const user = await verify();
+    try {
+      const cur = accounts.current('netease');
+      if (cur && (cur.invalid || cur.invalidAt)) accounts.upsert('netease', { ...cur, invalid: false, invalidAt: 0 }, { keepActive: true });
+    } catch (_) { /* 失效标记清理失败不影响返回 */ }
+    return user;
+  } catch (e) {
     // 网络错误保留会话，只有确实过期时才清掉。
     if (e.code !== "signIn") throw e;
+    try {
+      const cur = accounts.current('netease');
+      if (cur) accounts.upsert('netease', { ...cur, invalid: true, invalidAt: Date.now() }, { keepActive: true });
+    } catch (_) { /* 失效标记失败不影响退出 */ }
     resetSession();
     return null;
   }
@@ -47,14 +61,14 @@ export async function account() {
 
 export async function signIn() {
   // 生成新二维码时保留原会话；用户取消或网络失败不会登出已有账号。
-  const original = store.get("cookies");
-  const originalAccount = store.get("account");
-  const epoch = store.get("sessionEpoch") || 0;
+  const original = credGet('p:netease:cookies');
+  const originalAccount = credGet('p:netease:account');
+  const epoch = credGet('p:netease:sessionEpoch') || 0;
   const sequence = ++loginSequence;
   const deadline = Date.now() + 8 * 60 * 1000;
   let succeeded = false;
   function current() {
-    if (sequence !== loginSequence || (store.get("sessionEpoch") || 0) !== epoch) {
+    if (sequence !== loginSequence || (credGet('p:netease:sessionEpoch') || 0) !== epoch) {
       fail("signIn", "扫码登录已取消，请重新点击登录");
     }
     if (Date.now() >= deadline) fail("signIn", "扫码登录超时，请重新点击登录");
@@ -110,6 +124,16 @@ export async function signIn() {
             const result = await verify(cookies, current);
             current();
             succeeded = true;
+            try {
+              const hadActive = !!accounts.current('netease');
+              accounts.upsert('netease', {
+                id: String(result.id),
+                name: result.name,
+                imageUrl: result.imageUrl || '',
+                credential: { cookies: credGet('p:netease:cookies') || cookies, account: result },
+              }, { keepActive: true });
+              if (!hadActive) accounts.setActive('netease', String(result.id));
+            } catch (_) { /* 入表失败不影响本次登录会话 */ }
             return result;
           }
           default:
@@ -121,17 +145,68 @@ export async function signIn() {
   } finally {
     // 重新点登录后，旧调用的结果不能清掉新调用的二维码或覆盖其会话。
     if (sequence === loginSequence) host.signInPrompt();
-    if (!succeeded && sequence === loginSequence && (store.get("sessionEpoch") || 0) === epoch) {
-      store.set("cookies", original ?? null);
-      store.set("account", originalAccount ?? null);
+    if (!succeeded && sequence === loginSequence && (credGet('p:netease:sessionEpoch') || 0) === epoch) {
+      credSet('p:netease:cookies', original ?? null);
+      credSet('p:netease:account', originalAccount ?? null);
     }
   }
+}
+
+export function cancelSignIn() {
+  loginSequence++;
 }
 
 export function signOut() {
   // 仅退出本插件，避免使用户官方客户端的登录失效。
   loginSequence++;
+  accounts.setActive('netease', '');
   resetSession();
+}
+
+export function accounts_() {
+  ensureNeteaseMigrated();
+  return accounts.publicView('netease');
+}
+
+export function switchAccount(id) {
+  ensureNeteaseMigrated();
+  const found = accounts.list('netease').find((a) => a.id === String(id));
+  if (!found) fail('unavailable', '找不到这个账号');
+  accounts.setActive('netease', found.id);
+  applyActiveNeteaseSession();
+  return accounts.publicView('netease');
+}
+
+export function removeAccount(id) {
+  ensureNeteaseMigrated();
+  accounts.remove('netease', String(id));
+  if (accounts.current('netease')) applyActiveNeteaseSession();
+  else resetSession();
+  return accounts.publicView('netease');
+}
+
+/** 逐个检查账号登录态（控制台「检查登录状态」用）；只有确实过期才标记失效，网络错误不动标记 */
+export async function verifyAccounts() {
+  ensureNeteaseMigrated();
+  for (const saved of accounts.list('netease')) {
+    const cookies = saved.credential?.cookies || {};
+    if (!cookies.MUSIC_U) {
+      accounts.upsert('netease', { ...saved, invalid: true, invalidAt: Date.now() }, { keepActive: true });
+      continue;
+    }
+    try {
+      const user = await verify(cookies);
+      accounts.upsert('netease', { ...saved, name: user.name || saved.name, imageUrl: user.imageUrl || saved.imageUrl || '', invalid: false, invalidAt: 0 }, { keepActive: true });
+    } catch (e) {
+      if (e && e.code === 'signIn') {
+        accounts.upsert('netease', { ...saved, invalid: true, invalidAt: Date.now() }, { keepActive: true });
+      }
+    }
+  }
+  // verify() 会把最后一个账号的 cookies 写进会话槽，检查完恢复当前账号会话
+  if (accounts.current('netease')) applyActiveNeteaseSession();
+  else resetSession();
+  return accounts.publicView('netease');
 }
 
 /** 个人主页：等级、关注/粉丝、累计听歌、我的歌单与本周最常听。 */
@@ -633,7 +708,7 @@ export async function home() {
   if (hasSession()) {
     // 宿主把 modes 画成首页大卡/小行。心动模式放第一个，后面跟我喜欢的音乐和最近播放。
     const modes = [{ title: t("心动模式"), subtitle: t("接着当前歌曲继续推荐"), station: HEARTBEAT }];
-    const account = store.get("account");
+    const account = credGet('p:netease:account');
     if (account?.id) {
       try {
         const listId = await likedPlaylistId(account);
@@ -801,12 +876,13 @@ export async function browse({ page = "" }) {
   };
 }
 
-export async function stream({ id: value, quality = "high" }) {
-  if (isPodcastTrack(value)) return podcasts.stream({ id: value });
+export async function stream({ id: value, quality = "high", deadline }) {
+  if (isPodcastTrack(value)) return podcasts.stream({ id: value, deadline });
   const mode = qualityOf('netease');
   const songId = id(value);
   const requestLevel = async (level) => {
-    const j = await api("/api/song/enhance/player/url/v1", { ids: JSON.stringify([songId]), level, encodeType: "flac" });
+    if (remainingMs(deadline) === 0) fail("failed", "网易云取址超时，请稍后重试", true);
+    const j = await api("/api/song/enhance/player/url/v1", { ids: JSON.stringify([songId]), level, encodeType: "flac" }, { timeoutMs: remainingMs(deadline) });
     const s = j.data?.[0];
     if (!s?.url || (s.freeTrialInfo && s.freeTrialInfo !== "null")) return null;
     if (!/^https?:\/\//i.test(s.url) || detectTrialUrl(s.url)) return null;
@@ -949,7 +1025,7 @@ export async function lyrics({ id: value }) {
   // yrc 带逐字时间；取不到就只交行级 lrc，由宿主退回逐行滚动。
   let lines = parseYrc(lyricText(j.yrc), translation);
   // 云盘歌曲没有在线歌词时，读取上传文件内嵌的歌词；普通曲库文件不带歌词。
-  const account = hasSession() ? store.get("account") : null;
+  const account = hasSession() ? credGet('p:netease:account') : null;
   if (missingOnlineLyrics(lrc, j) && account?.id) {
     try {
       const cloud = await api("/api/cloud/lyric/get", { userId: account.id, songId, lv: -1, kv: -1 });
@@ -1019,10 +1095,10 @@ export async function similar({ id: value } = {}) {
 }
 
 /** 回落取址需要歌名、歌手和时长；失败返回 null，由调用方决定是否放弃 */
-export async function detail(value) {
+export async function detail(value, options = {}) {
   try {
     const songId = id(value);
-    const j = await api("/api/v3/song/detail", { c: JSON.stringify([{ id: songId }]) });
+    const j = await api("/api/v3/song/detail", { c: JSON.stringify([{ id: songId }]) }, { timeoutMs: remainingMs(options?.deadline) });
     const song = j.songs?.[0];
     if (!song) return null;
     return {

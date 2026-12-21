@@ -14,6 +14,7 @@ import { manualCommand, planTerminalWindow } from './logcmd.mjs';
 import { createSourceManager } from './sources.mjs';
 import { withRemoved } from '../shared/accounts.js';
 import { normalizeQualityMode } from '../shared/audio-probe.js';
+import { unmaskText } from '../shared/unmask.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -366,7 +367,7 @@ async function status() {
       catch (e) { error = e && e.message ? e.message : String(e); }
     }
     let accountList = [];
-    if (name === 'qq' && typeof mod?.accounts_ === 'function') {
+    if (typeof mod?.accounts_ === 'function') {
       try { accountList = mod.accounts_(); } catch { /* 账号表损坏时忽略 */ }
     }
     out.push({
@@ -494,18 +495,6 @@ const server = http.createServer(async (req, res) => {
       return res.end(req.method === 'HEAD' ? undefined : bytes);
     }
 
-    if (url.pathname === '/api/qq/daily30' && req.method === 'GET') {
-      try {
-        const mod = await provider('qq');
-        if (typeof mod.daily30 !== 'function') {
-          return json(res, 400, { error: '当前插件版本不支持每日30首直连' });
-        }
-        return json(res, 200, await mod.daily30());
-      } catch (e) {
-        return json(res, 502, { error: e && e.message ? e.message : String(e) });
-      }
-    }
-
     if (url.pathname === '/api/netease/report' && req.method === 'POST') {
       try {
         const { logs } = await readBody(req);
@@ -597,6 +586,7 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         if (!e || e.code !== 'ENOENT') readError = e && e.message ? e.message : String(e);
       }
+      text = unmaskText(text);
       if (text.length > 300000) text = text.slice(-300000);
       return json(res, 200, {
         ok: true,
@@ -876,21 +866,26 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/accounts') {
-      const mod = await provider('qq');
+      const pname = url.searchParams.get('provider') || 'qq';
+      if (!PROVIDERS.includes(pname)) return json(res, 400, { error: '未知音源' });
+      const mod = await provider(pname);
       const list = typeof mod.accounts_ === 'function' ? mod.accounts_() : [];
-      return json(res, 200, { accounts: list, loginMode: readSettings()['qq:loginMode'] || 'wechat' });
+      return json(res, 200, { accounts: list, provider: pname, loginMode: readSettings()['qq:loginMode'] || 'wechat' });
     }
 
     if (url.pathname === '/api/accounts/switch' && req.method === 'POST') {
-      const { id } = await readBody(req);
-      const mod = await provider('qq');
+      const body = await readBody(req);
+      const pname = body.provider || 'qq';
+      if (!PROVIDERS.includes(pname)) return json(res, 400, { error: '未知音源' });
+      const { id } = body;
+      const mod = await provider(pname);
       const accounts = mod.switchAccount(id);
       // 同时记下这个账号属于哪个音源，插件用它决定首页/账号显示
-      writeSettings({ ...readSettings(), activeProvider: 'qq' });
-      forceProviderOverride('qq');
-      markSignedIn('qq');
-      log('切换账号: ' + id + '（音源 qq）');
-      return json(res, 200, { ok: true, accounts });
+      writeSettings({ ...readSettings(), activeProvider: pname });
+      forceProviderOverride(pname);
+      markSignedIn(pname);
+      log('切换账号: ' + id + '（音源 ' + pname + '）');
+      return json(res, 200, { ok: true, provider: pname, accounts });
     }
 
     if (url.pathname === '/api/activeProvider' && req.method === 'POST') {
@@ -903,24 +898,30 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/accounts/remove' && req.method === 'POST') {
-      const { id } = await readBody(req);
-      const mod = await provider('qq');
+      const body = await readBody(req);
+      const pname = body.provider || 'qq';
+      if (!PROVIDERS.includes(pname)) return json(res, 400, { error: '未知音源' });
+      const { id } = body;
+      const mod = await provider(pname);
       const accounts = mod.removeAccount(id);
       // 只写 storage 是不够的：宿主持有一份内存副本，几秒后就把整表写回磁盘，
       // 删掉的账号会复活。所以在 settings.json 里留一条墓碑（它只在插件加载时读一次），
       // 插件下次加载看到墓碑会把这些账号从自己的存储里清掉。
       const settings = readSettings();
-      writeSettings({ ...settings, removedAccounts: withRemoved(settings.removedAccounts, 'qq', String(id)) });
-      log('删除账号: ' + id);
-      return json(res, 200, { ok: true, accounts });
+      writeSettings({ ...settings, removedAccounts: withRemoved(settings.removedAccounts, pname, String(id)) });
+      log('删除账号: ' + id + '（音源 ' + pname + '）');
+      return json(res, 200, { ok: true, provider: pname, accounts });
     }
 
     if (url.pathname === '/api/accounts/verify' && req.method === 'POST') {
-      const mod = await provider('qq');
+      const body = await readBody(req).catch(() => ({}));
+      const pname = body.provider || url.searchParams.get('provider') || 'qq';
+      if (!PROVIDERS.includes(pname)) return json(res, 400, { error: '未知音源' });
+      const mod = await provider(pname);
       const accounts = typeof mod.verifyAccounts === 'function' ? await mod.verifyAccounts() : mod.accounts_();
       const dead = accounts.filter((a) => a.invalid).length;
-      log('检查登录状态: ' + accounts.length + ' 个账号，' + dead + ' 个失效');
-      return json(res, 200, { ok: true, accounts });
+      log('检查登录状态(' + pname + '): ' + accounts.length + ' 个账号，' + dead + ' 个失效');
+      return json(res, 200, { ok: true, provider: pname, accounts });
     }
 
     if (url.pathname === '/api/loginMode' && req.method === 'POST') {

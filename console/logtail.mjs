@@ -5,6 +5,7 @@
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import path from 'node:path';
+import { unmaskText } from '../shared/unmask.js';
 
 const TITLE = '小林的音源扩展 · 终端日志';
 const POLL_MS = 350;
@@ -43,7 +44,7 @@ process.stdout.on('error', () => process.exit(0));
 function write(text) {
   if (!text) return;
   try {
-    process.stdout.write(text);
+    process.stdout.write(unmaskText(text));
   } catch (_) { /* 终端关闭时退出 */ }
 }
 

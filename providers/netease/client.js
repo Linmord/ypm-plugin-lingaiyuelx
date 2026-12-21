@@ -1,6 +1,10 @@
 // 仅请求网易云自己的接口。Cookie 不会交给音频 CDN，也不打印到日志。
 import { t } from "./i18n.js";
 import { scoped, setting } from '../../shared/storage.js';
+import { isConsoleAlive } from '../../shared/console-state.js';
+import { cappedTimeoutMs } from '../../shared/deadline.js';
+import { credGet, credSet, credRemove } from '../../shared/credential-store.js';
+import * as accounts from '../../shared/accounts.js';
 const store = scoped('netease');
 const ORIGIN = "https://interfacepc.music.163.com";
 const KEY = "e82ckenh8dichen8";
@@ -25,16 +29,49 @@ function pairs(text) {
   return jar;
 }
 
-export function session() { return store.get("cookies") || {}; }
+export function session() { return credGet('p:netease:cookies') || {}; }
 export function hasSession() { return Boolean(session().MUSIC_U); }
 
 export function resetSession() {
-  store.set("sessionEpoch", (store.get("sessionEpoch") || 0) + 1);
-  for (const key of ["cookies", "account", "likedIds", "likedAt", "likedListId"]) store.remove(key);
+  credSet('p:netease:sessionEpoch', (credGet('p:netease:sessionEpoch') || 0) + 1);
+  credRemove('p:netease:cookies');
+  credRemove('p:netease:account');
+  for (const key of ["likedIds", "likedAt", "likedListId"]) store.remove(key);
+}
+
+export function ensureNeteaseMigrated() {
+  try {
+    if (accounts.list('netease').length) return;
+    const cookies = credGet('p:netease:cookies');
+    const account = credGet('p:netease:account');
+    if (cookies && cookies.MUSIC_U && account && account.id) {
+      accounts.upsert('netease', {
+        id: String(account.id),
+        name: account.name || '',
+        imageUrl: account.imageUrl || '',
+        credential: { cookies, account },
+      });
+    }
+  } catch (_) { /* 迁移失败不影响当前会话 */ }
+}
+
+export function applyActiveNeteaseSession() {
+  ensureNeteaseMigrated();
+  const current = accounts.current('netease');
+  if (!current) return;
+  const sessionAccount = credGet('p:netease:account');
+  if (hasSession() && sessionAccount && String(sessionAccount.id) === String(current.id)) return;
+  const credential = current.credential || {};
+  if (credential.cookies && credential.cookies.MUSIC_U && credential.account && credential.account.id) {
+    credSet('p:netease:sessionEpoch', (credGet('p:netease:sessionEpoch') || 0) + 1);
+    credSet('p:netease:cookies', credential.cookies);
+    credSet('p:netease:account', credential.account);
+    for (const key of ["likedIds", "likedAt", "likedListId"]) store.remove(key);
+  }
 }
 
 export function requireAccount() {
-  const account = store.get("account");
+  const account = credGet('p:netease:account');
   if (!hasSession() || !account) fail("signIn", "请先登录网易云音乐");
   return account;
 }
@@ -42,7 +79,7 @@ export function requireAccount() {
 export async function api(path, data = {}, options = {}) {
   if (!/^\/api\/[A-Za-z0-9/_-]+$/.test(path)) fail("failed", "无效的接口路径");
   const jar = options.cookies ?? session();
-  const epoch = store.get("sessionEpoch") || 0;
+  const epoch = credGet('p:netease:sessionEpoch') || 0;
   let deviceId = store.get("deviceId");
   if (!deviceId) {
     deviceId = host.crypto.md5(`${Date.now()}:${Math.random()}`);
@@ -70,7 +107,7 @@ export async function api(path, data = {}, options = {}) {
         "Cookie": Object.entries(header).map(([k, v]) => `${k}=${v}`).join("; "),
       },
       body: new URLSearchParams({ params }).toString(),
-      signal: AbortSignal.timeout(options.timeoutMs ?? 20000),
+      signal: AbortSignal.timeout(cappedTimeoutMs(options.timeoutMs ?? 20000)),
     });
   } catch (_) { fail("failed", "无法连接网易云音乐，请检查网络或稍后重试", true); }
   if (!response.ok) {
@@ -93,10 +130,10 @@ export async function api(path, data = {}, options = {}) {
     Object.assign(cookies, pairs(pair));
   }
   // 退出登录后，旧的在途请求不能把已清除的会话写回来。
-  if (options.persist !== false && (store.get("sessionEpoch") || 0) === epoch) {
+  if (options.persist !== false && (credGet('p:netease:sessionEpoch') || 0) === epoch) {
     const current = session();
     for (const line of response.headers.getSetCookie()) Object.assign(current, pairs(line.split(";", 1)[0]));
-    store.set("cookies", current);
+    credSet('p:netease:cookies', current);
   }
   return options.withCookies ? { result, cookies } : result;
 }
@@ -110,13 +147,13 @@ export async function report(logs) {
   const jar = session();
   if (!jar.MUSIC_U || !Array.isArray(logs) || !logs.length) return false;
   // 播放器运行时走系统代理时 clientlog 经常静默连不上，优先经本地控制台直连上报。
-  if (typeof host !== "undefined" && host && host.__console !== true) {
+  if (typeof host !== "undefined" && host && host.__console !== true && isConsoleAlive()) {
     try {
       const bridge = await fetch("http://127.0.0.1:47800/api/netease/report", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ logs }),
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(cappedTimeoutMs(2500)),
       });
       if (bridge.ok) {
         const data = await bridge.json().catch(() => null);
@@ -147,7 +184,7 @@ export async function report(logs) {
         Cookie: Object.entries(header).map(([key, value]) => `${key}=${value}`).join("; "),
       },
       body: new URLSearchParams({ params }).toString(),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(cappedTimeoutMs(4000)),
     });
     return response.ok;
   } catch (_) {
@@ -156,22 +193,22 @@ export async function report(logs) {
 }
 
 export async function verify(cookies = session(), checkCurrent = () => {}) {
-  const epoch = store.get("sessionEpoch") || 0;
+  const epoch = credGet('p:netease:sessionEpoch') || 0;
   const { result, cookies: updated } = await api("/api/w/nuser/account/get", {}, {
     cookies, persist: false, withCookies: true,
   });
   const p = result.profile;
-  if ((store.get("sessionEpoch") || 0) !== epoch) fail("signIn", "登录状态已变化，请重新扫码");
+  if ((credGet('p:netease:sessionEpoch') || 0) !== epoch) fail("signIn", "登录状态已变化，请重新扫码");
   checkCurrent();
   if (!p?.userId || !updated.MUSIC_U) fail("signIn", "无法确认网易云账号，请重新登录");
   const account = { id: String(p.userId), name: p.nickname || t("网易云用户"), imageUrl: p.avatarUrl || "" };
-  store.set("cookies", updated);
-  const old = store.get("account");
+  credSet('p:netease:cookies', updated);
+  const old = credGet('p:netease:account');
   if (old?.id !== account.id) {
     store.remove("likedIds");
     store.remove("likedAt");
     store.remove("likedListId");
   }
-  store.set("account", account);
+  credSet('p:netease:account', account);
   return account;
 }

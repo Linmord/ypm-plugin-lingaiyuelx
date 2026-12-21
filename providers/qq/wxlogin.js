@@ -21,8 +21,9 @@ const STATUS = {
 };
 
 /**
- * 取二维码。
- * 返回 { uuid, image }：image 是 data URL，直接交给 host.signInPrompt 显示。
+ * 取二维码。返回 { uuid, image }：image 是二维码内容链接本身。
+ * 宿主弹窗把 qr 当文字编码成二维码，传图片 data URL 会超出编码容量直接生成失败；
+ * 控制台页面则会把链接再编码成二维码图片展示，两边都适用。
  */
 export async function createQr() {
   const params = new URLSearchParams({
@@ -43,26 +44,9 @@ export async function createQr() {
   const match = /uuid=(.+?)"/.exec(html);
   if (!match) fail('failed', '微信未返回登录二维码，请稍后重试');
   const uuid = match[1];
-
-  const image = await fetch('https://open.weixin.qq.com/connect/qrcode/' + encodeURIComponent(uuid), {
-    headers: { 'User-Agent': UA, Referer: 'https://open.weixin.qq.com/connect/qrconnect' },
-    signal: AbortSignal.timeout(15000),
-  }).catch(() => null);
-  if (!image || !image.ok) fail('failed', '无法获取二维码图片，请稍后重试', true);
-
-  const bytes = new Uint8Array(await image.arrayBuffer());
-  const type = image.headers.get('content-type') || 'image/jpeg';
-  return { uuid, image: 'data:' + type + ';base64,' + bytesToBase64(bytes) };
+  return { uuid, image: 'https://open.weixin.qq.com/connect/confirm?uuid=' + encodeURIComponent(uuid) };
 }
 
-function bytesToBase64(bytes) {
-  let text = '';
-  // 分块避免 String.fromCharCode 参数过多导致栈溢出
-  for (let i = 0; i < bytes.length; i += 8192) {
-    text += String.fromCharCode(...bytes.subarray(i, i + 8192));
-  }
-  return btoa(text);
-}
 
 /**
  * 长轮询扫码状态。微信这个接口会挂住约 35 秒，未扫码时返回 408。

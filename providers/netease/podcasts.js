@@ -1,6 +1,8 @@
 // 播客页面、电台详情与节目播放。
 // 接口与 ID 结构来自 EricStoneChina/ypm-plugin-neteasecloudmusic v0.4.0（MIT，见 LICENSE-ERICSTONE），
 // 原始参考：hubandad/mygo-music-netease 与 NeteaseCloudMusicApiEnhanced/api-enhanced v4.42.0（MIT）。
+import { remainingMs } from "../../shared/deadline.js";
+
 export const PODCASTS_PAGE = "podcasts";
 const RADIO_PREFIX = "podcast-radio:";
 const PROGRAM_PREFIX = "podcast-program:";
@@ -168,18 +170,18 @@ export function createPodcasts({ api, trackOf, playlistOf, t, openURL, sessionRe
     };
   }
 
-  async function stream({ id }) {
+  async function stream({ id, deadline }) {
     const programKey = programId(id);
     if (!programKey) unavailable();
     const revision = sessionRevision();
-    const { program } = await api("/api/dj/program/detail", { id: programKey });
+    const { program } = await api("/api/dj/program/detail", { id: programKey }, { timeoutMs: remainingMs(deadline) });
     const audioId = neteaseId(program?.mainSong?.id);
     if (neteaseId(program?.id) !== programKey || !audioId || revision !== sessionRevision()) unavailable();
     const radioId = neteaseId(program.radio?.id);
     // 节目数据可能缺少所属电台的付费与购买信息，单独补查一次电台详情。
-    const radio = radioId ? (await api("/api/djradio/v2/get", { id: radioId })).data : program.radio;
+    const radio = radioId ? (await api("/api/djradio/v2/get", { id: radioId }, { timeoutMs: remainingMs(deadline) })).data : program.radio;
     if ((radioId && neteaseId(radio?.id) !== radioId) || blocked(program, radio) || revision !== sessionRevision()) unavailable();
-    const result = await api("/api/song/enhance/player/url/v1", { ids: `[${audioId}]`, level: "standard", encodeType: "flac" });
+    const result = await api("/api/song/enhance/player/url/v1", { ids: `[${audioId}]`, level: "standard", encodeType: "flac" }, { timeoutMs: remainingMs(deadline) });
     const source = rowsOf(result.data).find((item) => neteaseId(item?.id) === audioId);
     if (Number(source?.code) !== 200 || typeof source?.url !== "string" || !/^https?:\/\/[^\s/]+/i.test(source.url) ||
         source.freeTrialInfo || Number(source.freeTrialPrivilege?.listenType) === 1 || revision !== sessionRevision()) unavailable();

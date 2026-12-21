@@ -7,6 +7,8 @@
 // 所以：模块加载时 spawn 一个 node 跑 server.mjs。
 // 另外 server.mjs 自己也会盯父进程，宿主被强杀时也能退出，双保险。
 
+import { setConsoleAlive } from './console-state.js';
+
 const CONSOLE_PORT = 47800;
 let consoleProc = null;
 let consoleTried = false;
@@ -63,14 +65,21 @@ function notifyLaunchFailure(message) {
 function launch() {
   if (consoleTried) return;
   consoleTried = true;
+  const failureMessage = "控制台未能启动：请确认已安装 Node.js 18+，并在插件菜单开启「允许运行本机程序」，然后重新加载插件";
 
   if (typeof host === "undefined" || typeof host.spawn !== "function") {
     console.warn("[console] 宿主不支持 host.spawn，控制台需要手动启动");
+    setConsoleAlive(false);
+    notifyLaunchFailure(failureMessage);
     return;
   }
 
   const dir = (host.dir || "").replace(/\\/g, "/");
-  if (!dir) return;
+  if (!dir) {
+    setConsoleAlive(false);
+    notifyLaunchFailure(failureMessage);
+    return;
+  }
   const script = dir + "/console/server.mjs";
   const args = [script, "--plugin-dir", dir];
   if (host.dataDir) args.push("--data-dir", String(host.dataDir));
@@ -82,13 +91,15 @@ function launch() {
   for (const bin of candidates) {
     try {
       consoleProc = host.spawn(bin, args);
+      setConsoleAlive(true);
       console.warn("[console] 已启动管理控制台 http://127.0.0.1:" + CONSOLE_PORT + "（" + bin + "）");
       return;
     } catch (e) {
       failures.push(bin + "：" + (e && e.message ? e.message : e));
     }
   }
-  const message = "控制台未能启动：请确认已安装 Node.js 18+，并在插件菜单开启「允许运行本机程序」，然后重新加载插件";
+  const message = failureMessage;
+  setConsoleAlive(false);
   console.warn(
     "[console] 找不到可用且已获授权的 node，控制台需要手动启动。" +
     (failures.length ? "尝试结果：" + failures.join("；") + "。" : "") +
@@ -111,6 +122,7 @@ export function consoleStatus() {
 
 // 模块加载即启动：控制台已经在跑就跳过，避免重复开进程。
 consoleAlive().then((alive) => {
+  setConsoleAlive(alive);
   if (alive) {
     console.warn("[console] 控制台已在运行，跳过启动");
     return;

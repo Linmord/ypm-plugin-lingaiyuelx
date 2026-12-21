@@ -1,4 +1,5 @@
 import { t } from "./i18n.js";
+import { isConsoleAlive } from "../../shared/console-state.js";
 
 export const list = (value) => Array.isArray(value) ? value : [];
 const arr = (value) => value == null ? [] : Array.isArray(value) ? value : [value];
@@ -35,6 +36,8 @@ function proxyImageUrl(value) {
   const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
   if (!QQ_IMAGE_ROOTS.some((root) => host === root || host.endsWith("." + root))) return value;
   parsed.protocol = "https:";
+  // 控制台不在时本机代理地址必然加载失败，直接给原始地址（gtimg 等封面本身允许直连）
+  if (!isConsoleAlive()) return parsed.href;
   return IMAGE_PROXY_URL + encodeURIComponent(parsed.href);
 }
 

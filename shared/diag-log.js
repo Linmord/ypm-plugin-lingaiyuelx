@@ -1,5 +1,7 @@
 // 将插件运行期 console 输出同步写入 files/logs/diagnostics.log，
 // 供控制台查看；宿主自带的诊断日志只在宿主内存，插件无法直接读取。
+import { unmaskText } from './unmask.js';
+
 const LOG_FILE = 'logs/diagnostics.log';
 const MAX_CHARS = 256 * 1024;
 const MAX_MESSAGE = 16 * 1024;
@@ -81,8 +83,8 @@ function scheduleFlush(immediate = false) {
 }
 
 function appendEntry(prefix, message, detail = '') {
-  let body = String(message == null ? '' : message).slice(0, MAX_MESSAGE);
-  let extra = String(detail == null ? '' : detail).slice(0, MAX_MESSAGE);
+  let body = unmaskText(String(message == null ? '' : message)).slice(0, MAX_MESSAGE);
+  let extra = unmaskText(String(detail == null ? '' : detail)).slice(0, MAX_MESSAGE);
   if (!body && !extra) body = '';
   let out = '[' + stamp() + '] ' + prefix + '\n';
   const writeBody = (text) => {
