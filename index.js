@@ -256,7 +256,7 @@ export async function account() {
       if (value) {
         // 记下当前展示的音源，供账号切换与状态展示使用
         store.set('shownProvider', name);
-        return { ...value, id: encode(name, value.id), name: value.name + ' · ' + LABEL[name] };
+        return { ...value, id: encode(name, value.id), name: value.name };
       }
     } catch (_) { /* 某个音源未登录或离线不影响另一个 */ }
   }
@@ -301,11 +301,6 @@ function openConsole() {
 export async function signIn() {
   honorClear();
   openConsole();
-  // 已有登录态时直接返回当前平台账号：宿主在登录完成/设置保存时会用它刷新
-  // 头像与首页问候（菜单/控制台切换平台后，这两处靠手动「退出→登录」即可更新，
-  // 不必重载插件）。完全未登录时仍抛错引导去控制台登录。
-  const acc = await account().catch(() => null);
-  if (acc) return acc;
   throw Object.assign(new Error(t('已打开账号管理控制台，请在那里选择平台登录，完成后重新加载插件')), { code: 'setup' });
 }
 
