@@ -166,7 +166,7 @@ function maybeInvalidateOnProviderChange() {
     const last = String(store.get('activeProviderCache') || '').trim();
     if (last && last !== current) {
       if (typeof host !== 'undefined' && host.cache && typeof host.cache.invalidate === 'function') {
-        host.cache.invalidate(['home', 'browse']);
+        host.cache.invalidate();
       }
     }
     if (current !== last) store.set('activeProviderCache', current);
@@ -889,9 +889,9 @@ export async function menuAction(args) {
     const other = PROVIDERS.find((x) => x !== current) || PRIMARY;
     store.set('providerOverride', other);
     try {
-      if (typeof host !== 'undefined' && host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate(['home', 'browse']);
+      if (typeof host !== 'undefined' && host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate();
     } catch (_) {}
-    return { toast: t('已切换到{other}，重新进入首页或发现页后生效', { other: PLATFORM_TAG[other] }) };
+    return { toast: t('已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）', { other: PLATFORM_TAG[other] }) };
   }
   if (args?.id === 'open-console') {
     try {

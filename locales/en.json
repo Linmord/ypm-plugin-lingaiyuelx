@@ -228,5 +228,6 @@
   "切换到{other}（当前 {current}）": "Switch to {other} (current: {current})",
   "打开控制台": "Open console",
   "已切换到{other}，重新进入首页或发现页后生效": "Switched to {other}; re-enter Home or Discover to see it",
-  "已在浏览器打开控制台": "Console opened in your browser"
+  "已在浏览器打开控制台": "Console opened in your browser",
+  "已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）": "Switched to {other}; re-enter Home or Discover (avatar updates after plugin reload)"
 }

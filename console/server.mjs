@@ -146,8 +146,17 @@ function readSettings() {
 }
 function writeSettings(next) {
   // 数据目录可能还不存在（首次运行、或用户指了一个新路径），先建再写
+  const prevProvider = String(readSettings().activeProvider || '').trim();
   mkdirSync(DATA_DIR, { recursive: true });
   writeFileSync(SETTINGS_FILE, JSON.stringify(next, null, 2), 'utf8');
+  // 平台真的变了才同步插件 storage 的覆盖值：否则播放器菜单切换留下的覆盖值
+  // 会盖掉控制台刚选的平台，状态页看起来像点了没反应。
+  try {
+    const name = String(next?.activeProvider || '').trim();
+    if (name !== prevProvider && ['netease', 'qq'].includes(name) && typeof hostBridge !== 'undefined') {
+      hostBridge.storage.set('p:core:providerOverride', name);
+    }
+  } catch (_) {}
 }
 function migrateLegacySettings() {
   const current = readSettings();

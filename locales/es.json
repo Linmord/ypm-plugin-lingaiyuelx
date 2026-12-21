@@ -228,5 +228,6 @@
   "切换到{other}（当前 {current}）": "Cambiar a {other} (actual: {current})",
   "打开控制台": "Abrir consola",
   "已切换到{other}，重新进入首页或发现页后生效": "Cambiado a {other}; vuelve a Inicio o Descubrir",
-  "已在浏览器打开控制台": "Consola abierta en el navegador"
+  "已在浏览器打开控制台": "Consola abierta en el navegador",
+  "已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）": "Cambiado a {other}; vuelve a Inicio o Descubrir (el avatar se actualiza al recargar el plugin)"
 }

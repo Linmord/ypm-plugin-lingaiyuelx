@@ -228,5 +228,6 @@
   "切换到{other}（当前 {current}）": "Zu {other} wechseln (aktuell: {current})",
   "打开控制台": "Konsole öffnen",
   "已切换到{other}，重新进入首页或发现页后生效": "Zu {other} gewechselt; Home oder Entdecken erneut öffnen",
-  "已在浏览器打开控制台": "Konsole im Browser geöffnet"
+  "已在浏览器打开控制台": "Konsole im Browser geöffnet",
+  "已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）": "Zu {other} gewechselt; Home oder Entdecken erneut öffnen (Avatar wird nach dem Neuladen aktualisiert)"
 }
