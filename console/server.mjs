@@ -158,6 +158,11 @@ function writeSettings(next) {
     }
   } catch (_) {}
 }
+function forceProviderOverride(name) {
+  try {
+    if (['netease', 'qq'].includes(name) && typeof hostBridge !== 'undefined') hostBridge.storage.set('p:core:providerOverride', name);
+  } catch (_) {}
+}
 function migrateLegacySettings() {
   const current = readSettings();
   const next = { ...current };
@@ -496,6 +501,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/settings' && req.method === 'POST') {
       const patch = await readBody(req);
       writeSettings({ ...readSettings(), ...patch });
+      if (Object.prototype.hasOwnProperty.call(patch, 'activeProvider')) forceProviderOverride(String(patch.activeProvider || '').trim());
       return json(res, 200, { ok: true, settings: readSettings() });
     }
 
@@ -862,6 +868,7 @@ const server = http.createServer(async (req, res) => {
       const accounts = mod.switchAccount(id);
       // 同时记下这个账号属于哪个音源，插件用它决定首页/账号显示
       writeSettings({ ...readSettings(), activeProvider: 'qq' });
+      forceProviderOverride('qq');
       markSignedIn('qq');
       log('切换账号: ' + id + '（音源 qq）');
       return json(res, 200, { ok: true, accounts });
@@ -871,6 +878,7 @@ const server = http.createServer(async (req, res) => {
       const { provider: name } = await readBody(req);
       if (!['netease', 'qq'].includes(name)) return json(res, 400, { error: '未知音源' });
       writeSettings({ ...readSettings(), activeProvider: name });
+      forceProviderOverride(name);
       log('当前音源切换为: ' + name);
       return json(res, 200, { ok: true, provider: name });
     }

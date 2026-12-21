@@ -2257,7 +2257,7 @@ async function refresh() {
         ? document.activeElement.selectionStart : null;
       $('#providers').innerHTML = (data.providers || []).map(providerCard).join('');
       $('#luoxue').innerHTML = luoxueBlock(lx, data.settings || {});
-      $('#settings').innerHTML = settingsBlock(data.settings || {});
+      $('#settings').innerHTML = settingsBlock(Object.assign({}, data.settings || {}, { activeProvider: data.activeProvider || (data.settings || {}).activeProvider }));
       renderSystemInfo(data);
       restoreForm(snap);
       applyLxFilter();
