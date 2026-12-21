@@ -13,8 +13,7 @@ archive = out / f"YesPlayMusic-{manifest['id']}-{manifest['version']}.zip"
 
 files = [root / name for name in [
     'plugin.json', 'icon.png', 'index.js',
-    'LICENSE', 'LICENSE-NETEASE', 'LICENSE-QQMUSIC', 'LICENSE-FLYTOTMOON', 'LICENSE-YOURADOPTYD',
-    'LICENSE-ERICSTONE', 'LICENSE-QMWEB-SIGN', 'THIRD_PARTY_MIT_LICENSE',
+    'LICENSE',
     'README.md',
 ]]
 for directory in ['locales', 'shared', 'providers', 'console', 'docs']:
