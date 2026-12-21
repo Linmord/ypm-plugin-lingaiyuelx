@@ -506,6 +506,17 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (url.pathname === '/api/netease/report' && req.method === 'POST') {
+      try {
+        const { logs } = await readBody(req);
+        const client = await import('../providers/netease/client.js');
+        const ok = await client.report(Array.isArray(logs) ? logs : []);
+        return json(res, 200, { ok: ok === true });
+      } catch (e) {
+        return json(res, 200, { ok: false, error: e && e.message ? e.message : String(e) });
+      }
+    }
+
     if (url.pathname === '/api/settings' && req.method === 'POST') {
       const patch = await readBody(req);
       writeSettings({ ...readSettings(), ...patch });

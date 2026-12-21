@@ -191,6 +191,15 @@ export async function artist({ id }) {
     detail.singer_list?.[0] || detail.singerList?.[0] || detail;
   if (!singer || typeof singer !== 'object') fail('unavailable', '找不到这位歌手');
   const info = model.artist({ ...singer, mid: id });
+  if (signedIn()) {
+    try {
+      const credential = currentCredential();
+      const gTk = hash33(credential.musickey || '', 5381);
+      const st = await cgi('Concern.ConcernSystemServer', 'cgi_qry_concern_status', { vec_userinfo: [{ usertype: 1, userid: id }], opertype: 5, encrypt_singerid: 1 }, { session: credential, comm: { ct: 20, cv: 2276, platform: 'wk_v17', g_tk: gTk, g_tk_new_20200303: gTk, needNewCode: 1, notice: 0 } });
+      const v = st?.map_singer_status?.[id];
+      if (typeof v === 'number') info.following = v === 1;
+    } catch (_) {}
+  }
   const artistAlbums = mapAlbums(albums.albumList || albums.list).map((album) =>
     album.artists?.length ? album : { ...album, artists: [{ id: info.id, name: info.name, imageUrl: info.imageUrl }] });
   return {
@@ -629,15 +638,15 @@ export async function followedArtists({ offset = 0, limit = 50 } = {}) {
   const euin = encryptedUin();
   const size = Math.max(1, Math.min(100, Number(limit) || 50));
   const data = await cgi('music.concern.RelationList', 'GetFollowSingerList', { HostUin: euin, From: offsetOf(offset), Size: size }, { session: credential });
-  const rawUsers = data?.userList || data?.data?.userList || data?.users || data?.list || [];
+  const rawUsers = data?.List || data?.list || data?.userList || data?.data?.userList || data?.users || [];
   const artists = model.list(rawUsers).map((entry) => {
     const base = entry?.SingerInfo || entry?.singer || entry;
-    const mid = String(base?.singerMid || base?.mid || entry?.mid || '').trim();
-    const id = String(base?.singerId || base?.id || entry?.id || mid || '').trim();
-    if (!id && !mid) return null;
-    return model.artist({ id: mid || id, name: model.clean(base?.singerName || base?.name || entry?.name), pic: base?.pic || base?.avatar || entry?.avatar });
+    const mid = String(entry?.MID || base?.singerMid || base?.mid || entry?.mid || '').trim();
+    const id = String(mid || base?.singerId || entry?.singerId || entry?.id || entry?.OtherInfo?.SingerID || '').trim();
+    if (!id) return null;
+    return { ...model.artist({ mid: id, name: model.clean(entry?.Name || base?.singerName || base?.name || entry?.name), pic: entry?.AvatarUrl || base?.pic || base?.avatar || entry?.avatar }), following: true };
   }).filter(Boolean);
-  const total = Number(data?.total || data?.Total || 0);
+  const total = Number(data?.Total ?? data?.total ?? 0);
   const more = total ? offsetOf(offset)+artists.length < total : artists.length === size;
   return { artists, more };
 }
@@ -1003,6 +1012,37 @@ async function fetchRecent(limit = RECENT_MAX, credential = currentCredential())
 export async function recent() {
   requireAccount();
   return fetchRecent(RECENT_MAX, currentCredential());
+}
+
+const qqNumericIdCache = new Map();
+let lastQQReport = { mid: '', at: 0 };
+// QQ 播放上报：开始播放时记一次（PlayRecentlyWrite），与读侧 PlayRecentlyRead 同一份云端记录。
+async function reportQQPlay(midValue) {
+  try {
+    const credential = currentCredential();
+    if (!credential?.musickey) return;
+    const mid = String(midValue || '').trim();
+    if (!mid) return;
+    const now = Date.now();
+    if (lastQQReport.mid === mid && now - lastQQReport.at < 60000) return;
+    let numId = qqNumericIdCache.get(mid);
+    if (!numId) {
+      const song = await songDetail(mid).catch(() => null);
+      numId = Number(song?.id);
+      if (!Number.isSafeInteger(numId) || numId <= 0) return;
+      qqNumericIdCache.set(mid, numId);
+    }
+    lastQQReport = { mid, at: now };
+    await cgi('music.musicasset.PlayRecentlyWrite', 'ReportPlayRecentlyInfo', { data: [{ id: String(numId), type: 2, lastTime: Math.floor(now / 1000), listenCnt: 1, auxillaryID: mid }] }, { session: credential });
+  } catch (_) {}
+}
+
+export async function nowPlaying({ track } = {}) {
+  await reportQQPlay(track?.id);
+}
+
+export async function playEnded({ track } = {}) {
+  await reportQQPlay(track?.id);
 }
 
 function firstText(...values) {

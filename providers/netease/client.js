@@ -109,6 +109,21 @@ const CLIENT_LOG_PATH = "/api/feedback/weblog";
 export async function report(logs) {
   const jar = session();
   if (!jar.MUSIC_U || !Array.isArray(logs) || !logs.length) return false;
+  // 播放器运行时走系统代理时 clientlog 经常静默连不上，优先经本地控制台直连上报。
+  if (typeof host !== "undefined" && host && host.__console !== true) {
+    try {
+      const bridge = await fetch("http://127.0.0.1:47800/api/netease/report", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ logs }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (bridge.ok) {
+        const data = await bridge.json().catch(() => null);
+        if (data?.ok) return true;
+      }
+    } catch (_) { /* 控制台不在时回落直连 */ }
+  }
   let deviceId = store.get("deviceId");
   if (!deviceId) {
     deviceId = host.crypto.md5(`${Date.now()}:${Math.random()}`);

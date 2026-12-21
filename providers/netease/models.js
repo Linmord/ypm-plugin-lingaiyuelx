@@ -14,7 +14,9 @@ export function timestamp(x) {
 }
 
 export function artist(x = {}) {
-  return { id: sid(x.id), name: x.name || t("未知歌手"), imageUrl: image(x.picUrl || x.img1v1Url) };
+  const record = { id: sid(x.id), name: x.name || t("未知歌手"), imageUrl: image(x.picUrl || x.img1v1Url) };
+  if (typeof x.followed === "boolean") record.following = x.followed;
+  return record;
 }
 
 export function album(x = {}) {
