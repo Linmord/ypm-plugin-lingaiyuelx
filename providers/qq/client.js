@@ -62,28 +62,123 @@ export async function cgi(module, method, param = {}, options = {}) {
   let json;
   try { json = await response.json(); } catch (_) { fail('failed', 'QQ音乐返回了无法识别的响应，请稍后重试', true); }
   const result = json.req_0;
-  const code = Number(json.code || result?.code || result?.data?.code || 0);
+  const code = Number(json.code || result?.code || 0);
   if (code !== 0 || !result || !Object.prototype.hasOwnProperty.call(result, 'data')) {
-    if ([1000, 104400, 104401].includes(code)) fail('signIn', 'QQ音乐登录已失效，请重新登录');
-    if ([20277, 20278, 20279, 20450, 104604].includes(code)) fail('signIn', 'QQ 音乐账号受限或设备数量已达上限，请在官方 App 检查后重试');
+    if ([301, 1000, 104400, 104401].includes(code)) fail('signIn', 'QQ音乐登录已失效，请重新登录');
+    if ([20277, 20278, 20450].includes(code)) fail('signIn', 'QQ 音乐账号已被限制，请在官方 App 中检查后重试');
+    if (code === 20279) fail('signIn', 'QQ 音乐登录设备数量已达上限，请在官方 App 中移除设备后重试');
+    if (code === 104604) fail('failed', '操作过于频繁，请稍后再试', true);
     // 500003 / 500020 是接口级的临时拒绝；是否重试由具体调用方决定，避免在通用层叠加重试。
     if (code === 500003 || code === 500020) fail('failed', t('QQ 音乐暂时拒绝了这次请求（{code}），请稍后重试', { code }), true);
     // 10006 = 参数不合法。微信登录的 uin 是 19 位数字，转 Number 会丢精度导致这个错误。
     // 50026 = 凭据无效，通常是 token 已过期（有效期只有 300 秒）或已被兑换过。
     if (code === 10006) fail('failed', 'QQ音乐拒绝了登录参数（10006）：账号标识或扫码凭据格式不合法，请重新扫码');
     if (code === 50026) fail('failed', 'QQ音乐登录凭据已失效（50026）：扫码凭据有效期只有 5 分钟且只能兑换一次，请尽快重新扫码');
-    fail('failed', t('QQ音乐请求失败（{code}）：{message}', { code, message: String(result?.data?.errMsg || result?.data?.msg || json.msg || t('请稍后重试')).slice(0, 120) }));
+    if (code === 2000) fail('failed', 'QQ 音乐要求更新请求签名（2000），请更新插件后重试');
+    if (code === 80105) fail('failed', 'QQ 音乐拒绝了这次操作（80105），请稍后重试');
+    const error = new Error(t('QQ音乐请求失败（{code}）：{message}', {
+      code,
+      message: String(result?.data?.errMsg || result?.data?.msg || json.msg || t('请稍后重试')).slice(0, 120),
+    }));
+    error.code = 'failed';
+    error.businessCode = code;
+    error.retryable = code === 2001;
+    error.data = result?.data;
+    throw error;
   }
   return result.data;
 }
 
+/**
+ * 红心等歌单写入走 QQ 音乐客户端（Android）通道。
+ * 扫码登录拿到的是客户端 musickey，官网网页签名通道会以 80105 拒绝写入。
+ */
+export async function playlistWriteCgi(module, method, param = {}, credential = session()) {
+  if (!credential || !credential.musickey) fail('signIn', '请先登录 QQ 音乐');
+  const userId = String(credential.uin || '0');
+  const key = credential.musickey;
+  const euin = credential.encryptUin || credential.euin || '';
+  const loginType = credential.loginType || 6;
+  const comm = {
+    ct: 11,
+    cv: 20090008,
+    v: 20090008,
+    chid: '10003505',
+    tmeAppID: 'qqmusic',
+    guid: guid(),
+    qq: userId,
+    authst: key,
+    tmeLoginType: loginType,
+    ...(euin ? { euin } : {}),
+  };
+  const body = JSON.stringify({ comm, req_0: { module, method, param } });
+  const cookie = `uin=${userId}; qqmusic_uin=${userId}; qm_keyst=${key}; qqmusic_key=${key}; guid=${guid()}; tmeLoginType=${loginType}${euin ? `; euin=${euin}` : ''}`;
+  let response;
+  try {
+    response = await fetch('https://u.y.qq.com/cgi-bin/musicu.fcg', {
+      method: 'POST',
+      headers: {
+        'User-Agent': 'QQMusic 20090008(android 14)',
+        Referer: 'https://y.qq.com/',
+        Cookie: cookie,
+        'Content-Type': 'application/json;charset=utf-8',
+      },
+      body,
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (_) {
+    fail('failed', '无法连接 QQ 音乐，请检查网络后重试', true);
+  }
+  if (!response.ok) {
+    fail('failed', t('QQ 音乐服务暂时不可用（HTTP {status}），请稍后重试', { status: response.status }),
+      response.status === 429 || response.status >= 500);
+  }
+  let json;
+  try {
+    json = await response.json();
+  } catch (_) {
+    fail('failed', 'QQ 音乐返回了无法识别的响应，请稍后重试', true);
+  }
+  const block = json?.req_0;
+  if (!block || typeof block !== 'object' || Array.isArray(block)) {
+    fail('failed', 'QQ 音乐返回了无法识别的响应，请稍后重试', true);
+  }
+  const data = block.data && typeof block.data === 'object' ? block.data : null;
+  const codes = [json?.code, block?.code, data?.code, data?.subcode, data?.retCode]
+    .filter((code) => code !== undefined && code !== null);
+  const bad = codes.find((code) => Number(code) !== 0);
+  if (bad !== undefined) {
+    const detail = block.msg || block.errMsg || data?.msg || data?.errMsg || json?.msg || '';
+    const code = Number(bad);
+    if ([301, 1000, 104400, 104401].includes(code)) fail('signIn', 'QQ 音乐登录已失效，请重新登录');
+    if ([20277, 20278, 20450].includes(code)) fail('signIn', 'QQ 音乐账号已被限制，请在官方 App 中检查后重试');
+    if (code === 20279) fail('signIn', 'QQ 音乐登录设备数量已达上限，请在官方 App 中移除设备后重试');
+    if (code === 104604) fail('failed', '操作过于频繁，请稍后再试', true);
+    if (code === 2000) fail('failed', 'QQ 音乐要求更新请求签名（2000），请更新插件后重试');
+    if (code === 80105) fail('failed', 'QQ 音乐拒绝了这次红心操作（80105），请稍后重试');
+    fail('failed', t('QQ音乐请求失败（{code}）：{message}', {
+      code,
+      message: String(detail || t('请稍后重试')).slice(0, 120),
+    }));
+  }
+  const hasSuccess = (block.code !== undefined && Number(block.code) === 0) ||
+    (data && data.retCode !== undefined && Number(data.retCode) === 0);
+  if (!hasSuccess) fail('failed', 'QQ 音乐没有返回操作结果，请稍后刷新重试');
+  return data || {};
+}
+
 export function credentialFrom(data) {
-  const source = { ...(data?.data || {}), ...data };
+  const source = { ...(data?.data && typeof data.data === 'object' ? data.data : {}), ...data };
   const id = [source.str_musicid, source.musicid, source.uin].find((x) => typeof x === 'string' && /^\d+$/.test(x) && x !== '0')
     || [source.musicid, source.uin].find((x) => Number.isSafeInteger(x) && x > 0);
   if (!id || typeof source.musickey !== 'string' || !source.musickey) fail('signIn', 'QQ音乐未签发正式登录凭据，请重新扫码');
   const result = { uin: String(id), musickey: source.musickey, loginType: source.loginType ?? 6 };
-  for (const key of ['refresh_token', 'refresh_key', 'openid', 'access_token', 'unionid', 'str_musicid', 'expired_at', 'encryptUin']) {
+  const encryptUin = source.encryptUin || source.encrypt_uin || source.euin;
+  if (encryptUin) result.encryptUin = String(encryptUin);
+  for (const key of [
+    'refresh_token', 'refresh_key', 'openid', 'access_token', 'unionid', 'str_musicid',
+    'expired_at', 'expired_in', 'musicid', 'first_login', 'keyExpiresIn', 'musickeyCreateTime',
+  ]) {
     if (source[key] !== undefined) result[key] = source[key];
   }
   return result;
@@ -92,13 +187,36 @@ export function credentialFrom(data) {
 export async function verify(credential = session(), check = () => {}) {
   if (!credential.musickey) fail('signIn', '请先登录QQ音乐');
   const data = await cgi('music.UserInfo.userInfoServer', 'GetLoginUserInfo', {}, { session: credential, platform: 'android' });
-  const info = data.info || data.userInfo || data.user;
-  if (!info || !(info.nick || info.nickname || info.logo || info.uin)) fail('signIn', '无法确认QQ音乐账号，请重新登录');
+  const nested = data?.data && typeof data.data === 'object' ? data.data : {};
+  const profile = data?.profile && typeof data.profile === 'object' ? data.profile : {};
+  const nestedProfile = nested?.profile && typeof nested.profile === 'object' ? nested.profile : {};
+  const candidates = [
+    data?.info, data?.userInfo, data?.user, profile.info,
+    nested?.info, nested?.userInfo, nested?.user, nestedProfile.info,
+    profile, nestedProfile, nested, data,
+  ];
+  const info = candidates.find((candidate) => candidate && typeof candidate === 'object' &&
+    (candidate.nick || candidate.nickname || candidate.name || candidate.logo ||
+      candidate.headurl || candidate.headUrl || candidate.avatar || candidate.uin || candidate.mid));
+  if (!info) fail('signIn', '无法确认QQ音乐账号，请重新登录');
   check();
-  const user = { id: credential.uin, name: info.nick || info.nickname || t('QQ音乐用户'), imageUrl: info.logo || info.headurl || info.avatar || '' };
+  const pick = (...values) => values.map((value) => String(value ?? '').trim()).find(Boolean) || '';
+  const encryptUin = pick(
+    data?.encryptUin, data?.encrypt_uin, profile.encryptUin, profile.encrypt_uin,
+    nested?.encryptUin, nested?.encrypt_uin, nestedProfile.encryptUin, nestedProfile.encrypt_uin,
+    info.encryptUin, info.encrypt_uin, credential.encryptUin, credential.euin
+  );
+  const logo = pick(info.logo, info.headurl, info.headUrl, info.avatar, info.avatarUrl, info.head_pic);
+  const user = {
+    id: credential.uin,
+    name: pick(info.nick, info.nickname, info.name) || t('QQ音乐用户'),
+    imageUrl: logo ? logo.replace(/^http:/i, 'https:') : '',
+  };
   const old = store.get('account');
   if (old?.id !== user.id) store.remove('likedTracks');
-  store.set('session', { ...credential, encryptUin: data.encryptUin || info.encryptUin || credential.encryptUin || '' });
+  const enriched = { ...credential };
+  if (encryptUin) enriched.encryptUin = encryptUin;
+  store.set('session', enriched);
   store.set('account', user);
   return user;
 }
@@ -124,7 +242,7 @@ export async function webGet(path, params = {}) {
   let json;
   try { json = await response.json(); } catch (_) { fail('failed', 'QQ音乐返回了无法识别的响应，请稍后重试', true); }
   const code = Number(json.code ?? 0);
-  if (code !== 0) fail('failed', t('QQ音乐请求失败（{code}）：{message}', { code, message: String(json.message || t('请稍后重试')).slice(0, 120) }));
+  if (code !== 0) fail('failed', t('QQ音乐请求失败（{code}）：{message}', { code, message: String(json.message || json.msg || t('请稍后重试')).slice(0, 120) }));
   // 网页版接口有的把结果放在 data 里（分类歌单），有的直接返回顶层字段（公开歌单详情）。
   return json.data ?? json;
 }
