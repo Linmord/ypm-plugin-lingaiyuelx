@@ -118,20 +118,20 @@ Windows 还需到「设置 → 插件 → 小林的音源扩展」开启 **允�
 
 该许可证基于 MIT，允许使用、修改、分发与销售，但不向 Anthropic, PBC 及其关联方、代表其行事的个人或自动化系统授予任何权利，并保留相应的文本与数据挖掘权利；它属于 source-available 许可，不是 OSI 开源许可。
 
-第三方来源部分继续遵循各自原许可证，详见下方「第三方」及根目录的 `LICENSE-NETEASE`、`LICENSE-QQMUSIC`、`LICENSE-FLYTOTMOON`、`LICENSE-YOURADOPTYD`、`LICENSE-ERICSTONE`、`LICENSE-QMWEB-SIGN`、`THIRD_PARTY_MIT_LICENSE`。
+第三方来源部分继续遵循各自原许可证，详见下方「第三方」。
 
 ## 第三方
 
 业务逻辑基于两个 MIT 协议的社区插件，在此基础上增加了多音源聚合、多账号、洛雪音源接入：
 
-- [lymzzyh/ypm-plugin-netease](https://github.com/lymzzyh/ypm-plugin-netease) — 见 `LICENSE-NETEASE`
-- [lymzzyh/ypm-plugin-qqmusic](https://github.com/lymzzyh/ypm-plugin-qqmusic) — 见 `LICENSE-QQMUSIC`
-- [flytotmoon/ypm-plugin-qqmusic](https://github.com/flytotmoon/ypm-plugin-qqmusic) — 见 `LICENSE-FLYTOTMOON`
-- [jixunmoe/qmweb-sign](https://github.com/jixunmoe/qmweb-sign) — 见 `LICENSE-QMWEB-SIGN`
-- [youradoptyd/ypm-plugin-netease](https://github.com/youradoptyd/ypm-plugin-netease) / [aliuxq/ypm-plugin-netease](https://github.com/aliuxq/ypm-plugin-netease) — 见 `LICENSE-YOURADOPTYD`
-- [EricStoneChina/ypm-plugin-neteasecloudmusic](https://github.com/EricStoneChina/ypm-plugin-neteasecloudmusic) — 播客页面与节目播放（v0.4.0），见 `LICENSE-ERICSTONE`
+- [lymzzyh/ypm-plugin-netease](https://github.com/lymzzyh/ypm-plugin-netease)
+- [lymzzyh/ypm-plugin-qqmusic](https://github.com/lymzzyh/ypm-plugin-qqmusic)
+- [flytotmoon/ypm-plugin-qqmusic](https://github.com/flytotmoon/ypm-plugin-qqmusic)
+- [jixunmoe/qmweb-sign](https://github.com/jixunmoe/qmweb-sign)
+- [youradoptyd/ypm-plugin-netease](https://github.com/youradoptyd/ypm-plugin-netease) / [aliuxq/ypm-plugin-netease](https://github.com/aliuxq/ypm-plugin-netease)
+- [EricStoneChina/ypm-plugin-neteasecloudmusic](https://github.com/EricStoneChina/ypm-plugin-neteasecloudmusic) — 播客页面与节目播放（v0.4.0）
 
-图标来自 [lyswhut/lx-music-desktop](https://github.com/lyswhut/lx-music-desktop)（MIT），见 `THIRD_PARTY_MIT_LICENSE`。
+图标来自 [lyswhut/lx-music-desktop](https://github.com/lyswhut/lx-music-desktop)（MIT）。
 
 ## 免责声明
 
