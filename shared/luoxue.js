@@ -115,10 +115,11 @@ function isConsoleRuntime() {
 
 function cleanSourceMode(value) {
   const key = String(value ?? '').trim().toLowerCase();
-  return key === 'auto' || key === '自动' ? 'auto' : 'manual';
+  // 未设置时默认全自动；只有明确选了手动才走指定音源
+  return key === 'manual' || key === '手动' ? 'manual' : 'auto';
 }
 
-/** 音源来源：manual（指定，默认）只加载控制台选中的音源；auto 加载全部并走可用音源排序。 */
+/** 音源来源：auto（默认）加载全部并走可用音源排序；manual（指定）只加载控制台选中的音源。 */
 function readSourceSelection() {
   let mode = '';
   let name = '';

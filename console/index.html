@@ -1061,7 +1061,7 @@ async function selectSourceName(name) {
 }
 
 function sourceAccessPanel(scripts, settings, lx) {
-  const sourceMode = settings && settings.sourceMode === 'auto' ? 'auto' : 'manual';
+const sourceMode = settings && settings.sourceMode === 'manual' ? 'manual' : 'auto';
   const names = scripts.map((script) => String(script.name || '').trim()).filter(Boolean);
   const requested = String(settings && settings.sourceName || '').trim();
   const sourceName = names.includes(requested) ? requested : (names[0] || '');
