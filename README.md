@@ -19,7 +19,7 @@
 
 - 需要 **YesPlayMusic 3.2.0 或更高**。
 - **Node.js 18+ 仅在打开控制台时需要**；不安装 Node 也能在播放器内登录、切号、播放和自动维护音源。Windows 使用控制台还需在插件菜单开启「允许运行本机程序」。
-- **安装**：播放器「设置 → 插件」粘贴 `github.com/Linmord/ypm-plugin-lingaiyuelx`，或下载 [Release](https://github.com/Linmord/ypm-plugin-lingaiyuelx/releases) 的 zip 解压后本地安装；安装后确认版本为 `1.0.4-fix`。
+- **安装**：播放器「设置 → 插件」粘贴 `github.com/Linmord/ypm-plugin-lingaiyuelx`，或下载 [Release](https://github.com/Linmord/ypm-plugin-lingaiyuelx/releases) 的 zip 解压后本地安装；安装后确认版本为 `1.0.5`。
 
 ## 界面
 
@@ -77,6 +77,11 @@
 - 仅监听本机 `127.0.0.1` 且无鉴权，请勿暴露到局域网或公网。
 
 ## 更新记录
+
+### 1.0.5
+
+- 版本号调整为 `1.0.5`，作为 1.0.4 之后的正式修复版，汇总 1.0.4-fix 的全部修复。
+- 修复「洛雪音源」关闭后仍会回落解析的问题，兼容宿主 boolean 设置的关闭值 `""`；同步修正灰歌可播判断与控制台开关回显。
 
 ### 1.0.4-fix
 
