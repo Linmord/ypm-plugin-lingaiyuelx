@@ -177,6 +177,12 @@ export function switchAccount(id) {
   return accounts.publicView('netease');
 }
 
+/** 另一平台歌曲跨到网易云取址前，确保使用网易云当前账号，但不改变界面当前平台。 */
+export function preparePlayback() {
+  applyActiveNeteaseSession();
+  return hasSession();
+}
+
 export function removeAccount(id) {
   ensureNeteaseMigrated();
   accounts.remove('netease', String(id));
@@ -266,7 +272,7 @@ export async function profile() {
   };
 }
 
-export async function search({ query = "", kind = "tracks", offset = 0 }) {
+export async function search({ query = "", kind = "tracks", offset = 0, deadline }) {
   if (!query.trim()) return { [kind]: [], more: false };
   const types = { tracks: 1, albums: 10, artists: 100, playlists: 1000 };
   const names = { tracks: "songs", albums: "albums", artists: "artists", playlists: "playlists" };
@@ -274,7 +280,7 @@ export async function search({ query = "", kind = "tracks", offset = 0 }) {
   const mappers = { tracks: model.track, albums: model.album, artists: model.artist, playlists: (x) => model.playlist(x, currentId()) };
   if (!types[kind]) fail("unsupported", "不支持这种搜索类型");
   const start = offsetOf(offset);
-  const j = await api("/api/cloudsearch/pc", { s: query.trim(), type: types[kind], limit: PAGE, offset: start, total: true });
+  const j = await api("/api/cloudsearch/pc", { s: query.trim(), type: types[kind], limit: PAGE, offset: start, total: true }, { timeoutMs: remainingMs(deadline) });
   const r = j.result || {};
   const items = r[names[kind]] || [];
   // 不把 Array.map 的序号误传成 track 的 privilege 参数。
