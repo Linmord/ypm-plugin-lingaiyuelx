@@ -6,7 +6,7 @@ import { t } from './i18n.js';
 import * as model from './models.js';
 import { lyricText } from './lyrics.js';
 import { hash33 } from './crypto.js';
-import { detectTrialUrl, normalizeCoreQuality, qualityModeBand, qualityRank } from '../../shared/audio-probe.js';
+import { detectTrialUrl } from '../../shared/audio-probe.js';
 import { remainingMs } from '../../shared/deadline.js';
 import { credGet } from '../../shared/credential-store.js';
 // 显式导出，便于宿主安装前静态识别能力。
@@ -1356,30 +1356,44 @@ async function songDetail(id, options = {}) {
   return song;
 }
 
-export async function stream({ id, quality = 'high', deadline }) {
+const QQ_FORMATS = [
+  { code: 'AI00', ext: '.flac', quality: 'lossless', level: 'master', bitRate: 9216000 },
+  { code: 'RS01', ext: '.flac', quality: 'lossless', level: 'hires', bitRate: 4608000 },
+  { code: 'F000', ext: '.flac', quality: 'lossless', level: 'lossless', bitRate: 1411200 },
+  { code: 'M800', ext: '.mp3', quality: 'high', level: 'high', bitRate: 320000 },
+  { code: 'M500', ext: '.mp3', quality: 'standard', level: 'standard', bitRate: 128000 },
+];
+
+const QQ_MODE_FORMATS = {
+  auto_best: ['master', 'hires', 'lossless', 'high', 'standard'],
+  master: ['master'],
+  hires: ['master', 'hires'],
+  lossless: ['master', 'hires', 'lossless'],
+  high: ['high'],
+  standard: ['standard'],
+};
+
+export async function stream({ id, quality = 'high', deadline, credential: suppliedCredential }) {
   const mode = qualityOf('qq');
-  const lossless = [['F000', '.flac', 'lossless', 1411200]];
-  const high = [['M800', '.mp3', 'high', 320000]];
-  const standard = [['M500', '.mp3', 'standard', 128000]];
-  const formats = mode === 'auto_best' ? [...lossless, ...high, ...standard]
-    : mode === 'lossless' ? [...lossless]
-    : mode === 'high' ? [...high]
-    : [...standard];
-  const autoMode = mode === 'auto_best';
-  const fixedTier = normalizeCoreQuality(qualityModeBand(mode));
+  const wanted = QQ_MODE_FORMATS[mode] || QQ_MODE_FORMATS.auto_best;
   if (remainingMs(deadline) === 0) fail('failed', 'QQ音乐取址超时，请稍后重试', true);
   const song = await songDetail(id, { deadline });
   const mid = resourceId(song.mid || id), media = song.file?.media_mid;
-  const names = formats.map(([prefix, ext]) => `${prefix}${media ? resourceId(media) : mid + mid}${ext}`);
-  const credential = currentCredential();
+  const tail = media ? resourceId(media) : mid + mid;
+  const credential = suppliedCredential?.musickey ? suppliedCredential : currentCredential();
   if (remainingMs(deadline) === 0) fail('failed', 'QQ音乐取址超时，请稍后重试', true);
-  const data = await cgi('music.vkey.GetVkey', 'UrlGetVkey', { filename: names, guid: guid(), songmid: names.map(() => mid), songtype: names.map(() => song.type || 0), uin: credential.uin || '0', loginflag: credential.musickey ? 1 : 0, platform: '20', ctx: 0 }, { session: credential, timeoutMs: remainingMs(deadline) });
   let unsupportedAddress = false;
-  // 服务端返回顺序不保证音质排序，按请求的优先级选择完整音频。
-  const ordered = names.flatMap((name) => model.list(data.midurlinfo).filter((item) => item.filename === name));
-  for (const item of ordered) {
-    const pos = names.indexOf(item.filename);
-    if (pos < 0 || !item.purl || Number(item.result || 0) !== 0 || item.isTry || item.is_try || item.trial || /(?:^|\/)RS02|(?:^|[?&])(?:fromtag=preview|trial=1)/i.test(item.purl)) continue;
+  for (const format of QQ_FORMATS) {
+    if (!wanted.includes(format.level)) continue;
+    if (remainingMs(deadline) === 0) fail('failed', 'QQ音乐取址超时，请稍后重试', true);
+    const filename = format.code + tail + format.ext;
+    const data = await cgi('music.vkey.GetVkey', 'UrlGetVkey', {
+      filename: [filename], guid: guid(), songmid: [mid], songtype: [song.type || 0],
+      uin: credential.uin || '0', loginflag: credential.musickey ? 1 : 0, platform: '20', ctx: 0,
+    }, { session: credential, timeoutMs: remainingMs(deadline) });
+    const items = model.list(data.midurlinfo);
+    const item = items.find((entry) => entry?.filename === filename) || items[0] || {};
+    if (!item.purl || Number(item.result || 0) !== 0 || item.isTry || item.is_try || item.trial || /(?:^|\/)RS02|(?:^|[?&])(?:fromtag=preview|trial=1)/i.test(item.purl)) continue;
     unsupportedAddress = true;
     const bases = model.list(data.sip).filter((x) => /^https?:\/\//.test(x));
     if (!bases.length) bases.push('https://isure.stream.qqmusic.qq.com/');
@@ -1389,11 +1403,15 @@ export async function stream({ id, quality = 'high', deadline }) {
       // aqqmusic 是官方返回的独立 CDN 名称，并非 qqmusic.tc.qq.com 的子域名。
       const official = url.hostname === 'aqqmusic.tc.qq.com' || url.hostname.endsWith('.qqmusic.qq.com') || url.hostname.endsWith('.qqmusic.tc.qq.com');
       if (url.protocol !== 'https:' || !official || url.username || url.password || (url.port && url.port !== '443')) continue;
-      if (url.pathname.split('/').pop() !== names[pos]) continue;
+      if (url.pathname.split('/').pop() !== filename) continue;
       if (detectTrialUrl(url.href)) continue;
-      const returnedTier = normalizeCoreQuality(formats[pos][2]);
-      if (!autoMode && qualityRank(returnedTier) < qualityRank(fixedTier)) continue;
-      return { url: url.href, type: formats[pos][1].slice(1), quality: formats[pos][2], bitRate: formats[pos][3] };
+      return {
+        url: url.href,
+        type: format.ext.slice(1),
+        quality: format.quality,
+        bitRate: format.bitRate,
+        level: format.level,
+      };
     }
   }
   if (unsupportedAddress) fail('failed', 'QQ音乐返回了暂不支持的音频地址，请更新插件或稍后重试');

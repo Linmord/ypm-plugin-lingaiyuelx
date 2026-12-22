@@ -882,13 +882,20 @@ export async function browse({ page = "" }) {
   };
 }
 
-export async function stream({ id: value, quality = "high", deadline }) {
+export async function stream({ id: value, quality = "high", deadline, credential }) {
   if (isPodcastTrack(value)) return podcasts.stream({ id: value, deadline });
   const mode = qualityOf('netease');
   const songId = id(value);
+  const cookies = credential?.cookies?.MUSIC_U ? credential.cookies : null;
+  const loggedIn = Boolean(cookies) || hasSession();
   const requestLevel = async (level) => {
     if (remainingMs(deadline) === 0) fail("failed", "网易云取址超时，请稍后重试", true);
-    const j = await api("/api/song/enhance/player/url/v1", { ids: JSON.stringify([songId]), level, encodeType: "flac" }, { timeoutMs: remainingMs(deadline) });
+    const request = { timeoutMs: remainingMs(deadline) };
+    if (cookies) {
+      request.cookies = cookies;
+      request.persist = false;
+    }
+    const j = await api("/api/song/enhance/player/url/v1", { ids: JSON.stringify([songId]), level, encodeType: "flac" }, request);
     const s = j.data?.[0];
     if (!s?.url || (s.freeTrialInfo && s.freeTrialInfo !== "null")) return null;
     if (!/^https?:\/\//i.test(s.url) || detectTrialUrl(s.url)) return null;
@@ -896,9 +903,9 @@ export async function stream({ id: value, quality = "high", deadline }) {
     const returnedTier = ['hires', 'lossless', 'jyeffect', 'sky', 'jymaster', 'master'].includes(returnedLevel) || Number(s.br) >= 700000
       ? 'flac'
       : (['exhigh', 'high'].includes(returnedLevel) || Number(s.br) >= 200000 ? '320k' : '128k');
-    return { s, returnedTier };
+    return { s, returnedTier, returnedLevel };
   };
-  const formatResult = ({ s, returnedTier }) => {
+  const formatResult = ({ s, returnedTier, returnedLevel }) => {
     const resultQuality = returnedTier === 'flac' ? 'lossless' : returnedTier === '320k' ? 'high' : 'standard';
     return {
       url: s.url.replace(/^http:\/\//i, "https://"),
@@ -906,30 +913,39 @@ export async function stream({ id: value, quality = "high", deadline }) {
       quality: resultQuality,
       bitRate: s.br || (returnedTier === 'flac' ? 1411200 : returnedTier === '320k' ? 320000 : 128000),
       size: s.size || 0,
+      level: returnedLevel,
     };
   };
-  if (mode === 'auto_best') {
-    const levels = ['standard', 'exhigh', 'lossless'];
-    const settled = await Promise.allSettled(levels.map((level) => requestLevel(level)));
-    const usable = [];
-    let firstError = null;
-    settled.forEach((item, index) => {
-      if (item.status === 'fulfilled') {
-        if (item.value) usable.push({ ...item.value, index, rank: qualityRank(item.value.returnedTier) });
-      } else if (!firstError) {
-        firstError = item.reason;
-      }
-    });
-    usable.sort((a, b) => (b.rank - a.rank) || (b.index - a.index));
-    if (usable.length) return formatResult(usable[0]);
-    if (firstError) throw firstError;
-  } else {
-    const level = mode === 'lossless' ? 'lossless' : mode === 'high' ? 'exhigh' : 'standard';
-    const fixedTier = normalizeCoreQuality(qualityModeBand(mode));
-    const got = await requestLevel(level);
-    if (got && qualityRank(got.returnedTier) >= qualityRank(fixedTier)) return formatResult(got);
+  const fixedTier = normalizeCoreQuality(qualityModeBand(mode));
+  const levels = mode === 'auto_best'
+    ? ['jymaster', 'jyeffect', 'hires', 'lossless', 'exhigh', 'standard']
+    : mode === 'master'
+      ? ['jymaster']
+      : mode === 'hires'
+        ? ['jymaster', 'jyeffect', 'hires']
+        : mode === 'lossless'
+          ? ['jymaster', 'jyeffect', 'hires', 'lossless']
+          : [mode === 'high' ? 'exhigh' : 'standard'];
+  const meetsRequested = (got) => {
+    if (mode === 'master') return ['jymaster', 'master'].includes(got.returnedLevel);
+    if (mode === 'hires') return ['jymaster', 'master', 'hires', 'jyeffect', 'sky'].includes(got.returnedLevel);
+    return qualityRank(got.returnedTier) >= qualityRank(fixedTier);
+  };
+  let firstError = null;
+  for (const level of levels) {
+    if (remainingMs(deadline) === 0) break;
+    try {
+      const got = await requestLevel(level);
+      if (!got) continue;
+      if (mode === 'auto_best') return formatResult(got);
+      if (meetsRequested(got)) return formatResult(got);
+    } catch (e) {
+      if (!firstError) firstError = e;
+      if (e?.code === 'signIn') break;
+    }
   }
-  fail("unavailable", hasSession() ? "此歌曲需要会员、单独购买，或当前地区无版权；不会以试听片段代替完整歌曲" : "此歌曲需要登录或相应会员权限，请先扫码登录网易云音乐");
+  if (firstError) throw firstError;
+  fail("unavailable", loggedIn ? "此歌曲需要会员、单独购买，或当前地区无版权；不会以试听片段代替完整歌曲" : "此歌曲需要登录或相应会员权限，请先扫码登录网易云音乐");
 }
 
 const lyricText = (value) => typeof value === "string" ? value : value?.lyric || "";

@@ -431,6 +431,16 @@ function formatSampleRate(rate) {
   return (Math.round(rate / 100) / 10) + 'kHz';
 }
 
+export function formatAudioSpec(info) {
+  if (!info) return '';
+  const rate = formatSampleRate(Number(info.sampleRate) || 0);
+  const bits = Number(info.bitsPerSample) > 0 ? Number(info.bitsPerSample) + 'bit' : '';
+  if (rate && bits) return rate + '/' + bits;
+  if (rate) return rate;
+  const kbps = Math.round(Number(info.avgKbps) || 0);
+  return kbps > 0 ? kbps + 'kbps' : '';
+}
+
 /** 把实测字节映射为实际可达音质档位（有损按平均码率归档，无损按位深/采样率归档）。 */
 export function actualQualityFromInfo(info) {
   if (!info) return '';

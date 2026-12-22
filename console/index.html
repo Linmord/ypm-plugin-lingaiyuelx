@@ -1324,11 +1324,19 @@ function settingsBlock(settings) {
     '<select data-set="quality">' +
       [['auto_best', '自动'], ['lossless', '无损'], ['high', '高音质 320k'], ['standard', '标准 128k']].map(([value, label]) =>
         '<option value="' + value + '"' + (quality === value ? ' selected' : '') + '>' + label + '</option>').join('') + '</select>');
-  const officialOn = settings.officialBridge === true || settings.officialBridge === 1 || settings.officialBridge === 'true' || settings.officialBridge === '1' || settings.officialBridge === 'on';
-  html += settingRow('官方音源', '开启后，歌曲优先用「使用平台」的音源，拿不到音频时，匹配其他官方平台音源。官方音源与登录账号一致，开启后优先级大于洛雪音源',
+  const officialRaw = settings.officialBridge;
+  const officialMode = ['auto', 'fallback', 'prefer'].includes(officialRaw)
+    ? officialRaw
+    : (officialRaw === true || officialRaw === 1 || officialRaw === 'true' || officialRaw === '1' || officialRaw === 'on' ? 'fallback' : 'off');
+  html += settingRow('官方音源', '关闭：只使用歌曲所在平台的当前官方账号。自动：先按当前账号、其他已登录有效账号的顺序尝试源平台官方，再匹配另一平台并逐个尝试其账号，任一账号取到完整音频即返回，全部失败后按原有洛雪设置处理。源平台失败时借用：原平台当前账号不可用或登录失效时匹配另一平台官方。优先指定平台官方：先尝试下方优先平台官方，再回原平台官方。',
     '<select data-set="officialBridge">' +
-      '<option value="false"' + (!officialOn ? ' selected' : '') + '>关闭</option>' +
-      '<option value="true"' + (officialOn ? ' selected' : '') + '>开启</option></select>');
+      [['off', '关闭'], ['auto', '自动（逐账号尝试）'], ['fallback', '源平台失败时借用'], ['prefer', '优先指定平台官方']].map(([value, label]) =>
+        '<option value="' + value + '"' + (officialMode === value ? ' selected' : '') + '>' + label + '</option>').join('') + '</select>');
+  const officialProvider = settings.officialBridgeProvider === 'qq' ? 'qq' : 'netease';
+  html += settingRow('官方音源优先平台', '仅「优先指定平台官方」模式生效；与「使用平台」相互独立。自动模式会遍历两个平台的已登录有效账号。',
+    '<select data-set="officialBridgeProvider">' +
+      [['netease', '网易云音乐'], ['qq', 'QQ音乐']].map(([value, label]) =>
+        '<option value="' + value + '"' + (officialProvider === value ? ' selected' : '') + '>' + label + '</option>').join('') + '</select>');
   const fallbackOn = settings.fallback !== false && settings.fallback !== 'false' && settings.fallback !== '0';
   html += settingRow('洛雪音源', '官方拿不到音频时，用导入的洛雪音源取址',
     '<select data-set="fallback">' +
@@ -2603,7 +2611,7 @@ document.addEventListener('change', async (event) => {
       patch = { [select.dataset.set]: select.value };
     }
     await api('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch) });
-    const needsReload = ['activeProvider', 'searchMode', 'quality', 'sourceMode', 'sourceName'].includes(select.dataset.set);
+    const needsReload = ['activeProvider', 'searchMode', 'quality', 'sourceMode', 'sourceName', 'officialBridge', 'officialBridgeProvider'].includes(select.dataset.set);
     toast(needsReload ? '已保存，重载插件后生效（在插件设置里改可立即生效）' : '已保存，需重载插件生效');
   } catch (err) {
     toast('保存失败：' + (err && err.message ? err.message : String(err)));
