@@ -14,7 +14,9 @@ export function timestamp(x) {
 }
 
 export function artist(x = {}) {
-  const record = { id: sid(x.id), name: x.name || t("未知歌手"), imageUrl: image(x.picUrl || x.img1v1Url) };
+  const artistId = sid(x.id);
+  // 网易云用编号 0 占位无效艺人（如「群星」），归一为空串让上层按名字聚合。
+  const record = { id: artistId === "0" ? "" : artistId, name: x.name || t("未知歌手"), imageUrl: image(x.picUrl || x.img1v1Url) };
   if (typeof x.followed === "boolean") record.following = x.followed;
   return record;
 }

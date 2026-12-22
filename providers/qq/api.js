@@ -1,6 +1,6 @@
 import * as accountStore from '../../shared/accounts.js';
 import { cgi, webGet, fail, guid, requireAccount, resourceId, playlistWriteCgi, session } from './client.js';
-import { scoped, setting as readSetting, qualityOf } from '../../shared/storage.js';
+import { scoped, qualityOf } from '../../shared/storage.js';
 const store = scoped('qq');
 import { t } from './i18n.js';
 import * as model from './models.js';
@@ -456,7 +456,7 @@ export async function playlist({ id }) {
     if (!detail.tracks.length) fail('unavailable', '这个排行榜暂时没有歌曲');
     return topPagePlaylist(raw, detail.info, detail.tracks);
   }
-  const cacheKey = 'pl:' + raw;
+  const cacheKey = 'pl:' + (accountStore.activeId('qq') || '-') + ':' + raw;
   const cached = cacheGet(cacheKey);
   if (cached) return cached;
 
@@ -484,7 +484,7 @@ export async function playlist({ id }) {
   const capped = page.rows.slice(0, PLAYLIST_MAX);
   const info = page.info || {};
   const creator = info.creator || {};
-  const user = signedIn() ? credGet('p:qq:account') : null;
+  const user = signedIn() ? (accountStore.current('qq') || credGet('p:qq:account')) : null;
   const mine = Number(info.owndir) === 1 || Number(info.dirid) === 201 ||
     Boolean(user && String(creator.musicid ?? '') === String(user.id));
   const base = model.playlist({ ...info, id: String(playlistId) }, {

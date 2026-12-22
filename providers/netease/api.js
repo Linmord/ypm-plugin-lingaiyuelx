@@ -1,5 +1,5 @@
 import { api, report, fail, id, hasSession, requireAccount, resetSession, verify, applyActiveNeteaseSession, ensureNeteaseMigrated } from "./client.js";
-import { scoped, setting as readSetting, qualityOf } from '../../shared/storage.js';
+import { scoped, qualityOf } from '../../shared/storage.js';
 const store = scoped('netease');
 import * as model from "./models.js";
 import { t } from "./i18n.js";
@@ -17,6 +17,25 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const offsetOf = (value) => Math.max(0, Math.floor(Number(value) || 0));
 const currentId = () => credGet('p:netease:account')?.id || "";
 let loginSequence = 0;
+// YesPlayMusic 3.2.0 按 images 选尺寸（≤256 用 small、≤512 用 medium、更大用 large）。
+function sizedImages(url) {
+  const value = String(url || "").trim();
+  if (!value) return undefined;
+  const at = (px) => `${value}${value.includes("?") ? "&" : "?"}param=${px}y${px}`;
+  return { small: at(256), medium: at(512), large: at(1024) };
+}
+function withImages(artist) {
+  const images = sizedImages(artist?.imageUrl);
+  return images ? { ...artist, images } : artist;
+}
+function invalidateCache(...paths) {
+  try {
+    const fn = typeof host !== "undefined" && host.cache && host.cache.invalidate;
+    if (typeof fn !== "function") return;
+    if (!paths.length) fn();
+    else fn(paths.length === 1 ? paths[0] : paths);
+  } catch (_) { /* 老宿主没有缓存失效接口时忽略 */ }
+}
 const podcasts = createPodcasts({
   api,
   trackOf: model.track,
@@ -357,7 +376,7 @@ export async function artist({ id: value }) {
     albums.push(model.album(x));
   }
   return {
-    artist: model.artist(j.artist),
+    artist: withImages(model.artist(j.artist)),
     tracks: (j.hotSongs || []).map((x) => model.track(x)),
     albums,
     related: (similarArtists.artists || []).map(model.artist),
@@ -369,7 +388,7 @@ export async function followedArtists({ offset = 0, limit = 50 } = {}) {
   const start = offsetOf(offset);
   const size = Math.max(1, Math.min(100, Number(limit) || 50));
   const j = await api("/api/artist/sublist", { limit: size, offset: start, total: true });
-  const artists = (j.data || []).map(model.artist);
+  const artists = (j.data || []).map((x) => withImages(model.artist(x)));
   const total = Number(j.count) || 0;
   const more = j.hasMore == null
     ? (total ? start + artists.length < total : artists.length === size)
@@ -381,6 +400,7 @@ export async function followArtist({ id: value, on }) {
   requireAccount();
   const artistId = id(value);
   await api(`/api/artist/${on ? "sub" : "unsub"}`, { artistId, artistIds: `[${artistId}]` });
+  invalidateCache("library/artists", `artist/${artistId}`);
 }
 
 async function dailyTracks() {
@@ -434,7 +454,9 @@ export async function playlist({ id: value }) {
 export async function savePlaylist({ id: value, on }) {
   if (isPodcastPlaylist(value) || isPodcastTrack(value)) fail("unsupported", "播客暂不支持此操作");
   requireAccount();
-  await api(`/api/playlist/${on ? "subscribe" : "unsubscribe"}`, { id: id(value) });
+  const playlistId = id(value);
+  await api(`/api/playlist/${on ? "subscribe" : "unsubscribe"}`, { id: playlistId });
+  invalidateCache("library/playlists", `playlist/${playlistId}`);
 }
 
 export async function createPlaylist({ name } = {}) {
@@ -443,6 +465,7 @@ export async function createPlaylist({ name } = {}) {
   if (!title) fail("unavailable", "歌单名称不能为空");
   const r = await api("/api/playlist/create", { name: title, privacy: 0, type: "NORMAL" });
   if (!r.playlist) fail("unavailable", r.message || "歌单没建成");
+  invalidateCache("library/playlists", "profile");
   return { ...model.playlist(r.playlist, user.id), mine: true, saved: false, fixed: false };
 }
 
@@ -451,13 +474,17 @@ export async function renamePlaylist({ id: value, name }) {
   requireAccount();
   const title = String(name || "").trim();
   if (!title) fail("unavailable", "歌单名称不能为空");
-  await api("/api/playlist/update/name", { id: id(value), name: title });
+  const playlistId = id(value);
+  await api("/api/playlist/update/name", { id: playlistId, name: title });
+  invalidateCache("library/playlists", `playlist/${playlistId}`);
 }
 
 export async function deletePlaylist({ id: value }) {
   if (isPodcastPlaylist(value) || isPodcastTrack(value)) fail("unsupported", "播客暂不支持此操作");
   requireAccount();
-  await api("/api/playlist/remove", { ids: `[${id(value)}]` });
+  const playlistId = id(value);
+  await api("/api/playlist/remove", { ids: `[${playlistId}]` });
+  invalidateCache("library/playlists", "profile", `playlist/${playlistId}`);
 }
 
 async function manipulatePlaylist(op, value, trackIds) {
@@ -475,6 +502,7 @@ async function manipulatePlaylist(op, value, trackIds) {
   store.remove("likedIds");
   store.remove("likedAt");
   likedCache = null;
+  invalidateCache(`playlist/${playlistId}`, "library/playlists");
 }
 
 export async function addToPlaylist({ id: value, trackIds = [] } = {}) {
@@ -614,6 +642,7 @@ export async function like({ id: value, on }) {
   store.remove("likedIds");
   store.remove("likedAt");
   likedCache = null;
+  invalidateCache("library/tracks", "library");
 }
 
 export async function savedAlbums({ offset = 0 }) {
@@ -629,7 +658,9 @@ export async function savedAlbums({ offset = 0 }) {
 
 export async function saveAlbum({ id: value, on }) {
   requireAccount();
-  await api(`/api/album/${on ? "sub" : "unsub"}`, { id: id(value) });
+  const albumId = id(value);
+  await api(`/api/album/${on ? "sub" : "unsub"}`, { id: albumId });
+  invalidateCache("library/albums", "library", `album/${albumId}`);
 }
 
 export async function recent() {
@@ -907,7 +938,7 @@ export async function stream({ id: value, quality = "high", deadline, credential
   };
   const formatResult = ({ s, returnedTier, returnedLevel }) => {
     const resultQuality = returnedTier === 'flac' ? 'lossless' : returnedTier === '320k' ? 'high' : 'standard';
-    return {
+    const result = {
       url: s.url.replace(/^http:\/\//i, "https://"),
       type: s.type || (returnedTier === 'flac' ? 'flac' : 'mp3'),
       quality: resultQuality,
@@ -915,6 +946,14 @@ export async function stream({ id: value, quality = "high", deadline, credential
       size: s.size || 0,
       level: returnedLevel,
     };
+    const expi = Number(s.expi);
+    if (Number.isFinite(expi) && expi > 0) result.expiresAt = Date.now() + Math.round(expi * 1000);
+    for (const field of ["gain", "peak"]) {
+      if (s[field] == null) continue;
+      const num = Number(s[field]);
+      if (Number.isFinite(num)) result[field] = num;
+    }
+    return result;
   };
   const fixedTier = normalizeCoreQuality(qualityModeBand(mode));
   const levels = mode === 'auto_best'

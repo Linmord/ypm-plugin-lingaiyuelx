@@ -1,7 +1,8 @@
 import { hash33, sign } from './crypto.js';
-import { scoped, setting } from '../../shared/storage.js';
+import { scoped } from '../../shared/storage.js';
 import { cappedTimeoutMs } from '../../shared/deadline.js';
 import { credGet, credSet, credRemove } from '../../shared/credential-store.js';
+import * as accounts from '../../shared/accounts.js';
 const store = scoped('qq');
 import { t } from './i18n.js';
 
@@ -12,7 +13,11 @@ export function resourceId(value) {
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(s)) fail('unavailable', '无效的 QQ 音乐资源编号');
   return s;
 }
-export function session() { return credGet('p:qq:session') || {}; }
+export function session() {
+  const active = accounts.current('qq');
+  if (active) return active.credential?.musickey ? active.credential : {};
+  return credGet('p:qq:session') || {};
+}
 export function epoch() { return credGet('p:qq:sessionEpoch') || 0; }
 export function clearSession() {
   credSet('p:qq:sessionEpoch', epoch() + 1);
@@ -21,9 +26,35 @@ export function clearSession() {
   store.remove('likedTracks');
 }
 export function requireAccount() {
+  const active = accounts.current('qq');
+  if (active) {
+    if (!active.credential || !active.credential.musickey) fail('signIn', '请先登录QQ音乐');
+    return {
+      id: String(active.id),
+      name: active.name || t('QQ音乐用户'),
+      imageUrl: active.imageUrl || '',
+    };
+  }
   const user = credGet('p:qq:account');
   if (!session().musickey || !user) fail('signIn', '请先登录QQ音乐');
   return user;
+}
+/** 把多账号表里的当前账号同步到旧的单会话槽，避免其他读取 p:qq:session 的路径继续用上一个账号。 */
+export function syncActiveQQSession() {
+  const active = accounts.current('qq');
+  if (!active || !active.credential || !active.credential.musickey) return false;
+  const old = credGet('p:qq:account');
+  if (old?.id && String(old.id) !== String(active.id)) {
+    credSet('p:qq:sessionEpoch', epoch() + 1);
+    store.remove('likedTracks');
+  }
+  credSet('p:qq:session', active.credential);
+  credSet('p:qq:account', {
+    id: String(active.id),
+    name: active.name || t('QQ音乐用户'),
+    imageUrl: active.imageUrl || '',
+  });
+  return true;
 }
 export function guid() {
   let value = store.get('guid');
@@ -55,7 +86,7 @@ export async function cgi(module, method, param = {}, options = {}) {
   }
   const cookie = key ? `uin=${userId}; qqmusic_uin=${userId}; qm_keyst=${key}; qqmusic_key=${key}; guid=${guid()}; tmeLoginType=${credential.loginType || 6}${euin ? `; euin=${euin}` : ''}` : '';
   let response;
-  const timeoutMs = cappedTimeoutMs(Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 15000);
+  const timeoutMs = cappedTimeoutMs(Number.isFinite(options.timeoutMs) ? Math.max(1, options.timeoutMs) : 15000);
   try {
     response = await fetch(`https://u.y.qq.com/cgi-bin/musics.fcg?_=${Date.now()}&sign=${sign(text)}`, {
       method: 'POST', body: text,
@@ -220,12 +251,15 @@ export async function verify(credential = session(), check = () => {}) {
     name: pick(info.nick, info.nickname, info.name) || t('QQ音乐用户'),
     imageUrl: logo ? logo.replace(/^http:/i, 'https:') : '',
   };
-  const old = credGet('p:qq:account');
-  if (old?.id !== user.id) store.remove('likedTracks');
   const enriched = { ...credential };
   if (encryptUin) enriched.encryptUin = encryptUin;
-  credSet('p:qq:session', enriched);
-  credSet('p:qq:account', user);
+  const active = accounts.current('qq');
+  if (active && String(active.id) === String(user.id)) {
+    const old = credGet('p:qq:account');
+    if (old?.id !== user.id) store.remove('likedTracks');
+    credSet('p:qq:session', enriched);
+    credSet('p:qq:account', user);
+  }
   return user;
 }
 

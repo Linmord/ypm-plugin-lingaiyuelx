@@ -6,12 +6,12 @@ export const QUALITY_RANK = {
   '192k': 1,
   '320k': 2,
   flac: 3,
-  flac24bit: 3,
-  hires: 3,
-  atmos: 5,
-  atmos_plus: 6,
-  master: 7,
-  jymaster: 7,
+  flac24bit: 4,
+  hires: 5,
+  atmos: 6,
+  atmos_plus: 7,
+  master: 8,
+  jymaster: 8,
   sky: 7,
   jyeffect: 7,
 };
@@ -20,8 +20,8 @@ export const QUALITY_LABEL = {
   '192k': '192k',
   '320k': '320k',
   flac: '无损',
-  flac24bit: '无损',
-  hires: '无损',
+  flac24bit: '24bit 无损',
+  hires: 'Hi-Res',
   atmos: 'Atmos',
   atmos_plus: 'Atmos+',
   master: 'Master',
@@ -33,10 +33,12 @@ export const QUALITY_LABEL = {
 /** 控制台逐档评估与播放器回落实际会请求的三个核心音质档位（Hi-Res 与 FLAC 统一归纳为无损） */
 export const CORE_QUALITIES = ['128k', '320k', 'flac'];
 /** 音质设置模式：自动档按分组路由回落，其余为固定档位 */
-export const QUALITY_MODES = ['auto_best', 'lossless', 'high', 'standard'];
+export const QUALITY_MODES = ['auto_best', 'master', 'hires', 'lossless', 'high', 'standard'];
 export function normalizeQualityMode(value) {
   const key = String(value ?? '').trim().toLowerCase();
-  if (['auto_best', 'auto', 'best', 'hires', 'auto_available', 'available', 'fallback', 'auto_fallback'].includes(key)) return 'auto_best';
+  if (['auto_best', 'auto', 'best', 'auto_available', 'available', 'fallback', 'auto_fallback'].includes(key)) return 'auto_best';
+  if (['master', 'jymaster', 'srmaster', 'super_master'].includes(key)) return 'master';
+  if (['hires', 'hi-res', 'hi_res'].includes(key)) return 'hires';
   if (['lossless', 'flac', 'flac24bit', 'lossless_flac'].includes(key)) return 'lossless';
   if (['high', '320k', 'exhigh'].includes(key)) return 'high';
   if (['standard', '128k'].includes(key)) return 'standard';
@@ -49,16 +51,25 @@ export function normalizeCoreQuality(value) {
   if (['320k', 'high', 'exhigh'].includes(key)) return '320k';
   if (['128k', 'standard'].includes(key)) return '128k';
   const mode = normalizeQualityMode(key);
-  if (mode === 'auto_best' || mode === 'lossless') return 'flac';
+  if (['auto_best', 'master', 'hires', 'lossless'].includes(mode)) return 'flac';
   if (mode === 'high') return '320k';
   if (mode === 'standard') return '128k';
   return '';
 }
 export function qualityModeBand(mode) {
   const value = normalizeQualityMode(mode) || 'auto_best';
-  if (value === 'auto_best' || value === 'lossless') return 'flac';
+  if (['auto_best', 'master', 'hires', 'lossless'].includes(value)) return 'flac';
   if (value === 'high') return '320k';
   return '128k';
+}
+export function qualityModeFloor(mode) {
+  const value = normalizeQualityMode(mode) || 'auto_best';
+  if (value === 'master') return 'master';
+  if (value === 'hires') return 'hires';
+  if (value === 'lossless') return 'flac';
+  if (value === 'high') return '320k';
+  if (value === 'standard') return '128k';
+  return '';
 }
 export function qualityModeTiers(mode) {
   const value = normalizeQualityMode(mode) || 'auto_best';
@@ -446,6 +457,8 @@ export function actualQualityFromInfo(info) {
   if (!info) return '';
   if (info.container === 'flac' || info.container === 'wav') {
     if (!info.lossless) return '';
+    if (info.bitsPerSample >= 24 && info.sampleRate >= 176400) return 'master';
+    if (info.bitsPerSample >= 24 && info.sampleRate >= 48000) return 'hires';
     if (info.bitsPerSample >= 24 && info.sampleRate >= 44100) return 'flac24bit';
     return 'flac';
   }
