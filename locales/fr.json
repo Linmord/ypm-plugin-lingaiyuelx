@@ -229,5 +229,7 @@
   "打开控制台": "Ouvrir la console",
   "已切换到{other}，重新进入首页或发现页后生效": "Basculé vers {other} ; rouvrez Accueil ou Découvrir",
   "已在浏览器打开控制台": "Console ouverte dans le navigateur",
+  "复制终端命令": "Copier la commande du terminal",
+  "已复制终端命令，粘贴到终端运行即可": "Commande du terminal copiée. Collez-la dans un terminal pour l’exécuter.",
   "已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）": "Basculé vers {other} ; rouvrez Accueil ou Découvrir (l'avatar se met à jour après le rechargement du plugin)"
 }

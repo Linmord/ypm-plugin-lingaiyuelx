@@ -9,7 +9,7 @@ import { normalizeQualityMode, qualityModeBand, normalizeCoreQuality, qualityLab
 import * as accountStore from './shared/accounts.js';
 import { t } from './shared/i18n.js';
 import { isConsoleAlive, setConsoleAlive } from './shared/console-state.js';
-import { HOST_STREAM_BUDGET_MS, HOST_CALL_BUDGET_MS, enterCallBudget, remainingMs } from './shared/deadline.js';
+import { HOST_STREAM_BUDGET_MS, enterCallBudget, remainingMs } from './shared/deadline.js';
 import { credGet } from './shared/credential-store.js';
 import * as luoxue from './shared/luoxue.js';
 import { rankOfficialCandidates } from './shared/official-match.js';
@@ -17,6 +17,7 @@ import {
   currentNoticeMode, noticeSeen, hasPendingNotice, deferNotice,
   showLiveNotice, consumeNoticeStart, sameNoticeTrack,
 } from './shared/notice.js';
+import { buildTerminalLogCommand } from './shared/terminal-command.js';
 // 副作用导入：模块加载时把 Web 控制台拉起来，宿主关插件它就跟着结束
 import './shared/console-launcher.js';
 
@@ -200,17 +201,33 @@ function activeAccountProvider() {
   return effectiveProvider();
 }
 
+function activeAccountStamp() {
+  try {
+    return PROVIDERS.map((name) => name + '=' + String(accountStore.activeId(name) || '')).join('|');
+  } catch (_) {
+    return '';
+  }
+}
+
+let polledProvider = '';
+let polledAccountStamp = '';
+
 function maybeInvalidateOnProviderChange() {
   try {
+    let changed = false;
     const current = effectiveProvider();
-    if (!current) return;
-    const last = String(store.get('activeProviderCache') || '').trim();
-    if (last && last !== current) {
-      if (typeof host !== 'undefined' && host.cache && typeof host.cache.invalidate === 'function') {
-        host.cache.invalidate();
-      }
+    if (current) {
+      const last = String(store.get('activeProviderCache') || '').trim();
+      if (last && last !== current) changed = true;
+      if (current !== last) store.set('activeProviderCache', current);
+      polledProvider = current;
     }
-    if (current !== last) store.set('activeProviderCache', current);
+    const accountsNow = activeAccountStamp();
+    if (accountsNow) {
+      if (polledAccountStamp && accountsNow !== polledAccountStamp) changed = true;
+      if (accountsNow !== polledAccountStamp) polledAccountStamp = accountsNow;
+    }
+    if (changed) invalidateHostCache();
   } catch (_) {}
 }
 
@@ -220,7 +237,6 @@ function maybeInvalidateOnProviderChange() {
  * 发现变化就写入本进程的覆盖值并失效全部缓存，控制台切换无需重载插件即可在
  * 下次进入首页/发现页时生效。头像仍由宿主在启动/设置保存时刷新，不受轮询影响。
  */
-let polledProvider = '';
 const CONSOLE_DEAD_MESSAGE = '控制台未启动：登录与音源管理暂不可用，请在插件设置开启「允许运行本机程序」并重新加载插件';
 
 function toastNotice(message) {
@@ -231,6 +247,33 @@ function toastNotice(message) {
     }
   } catch (_) { /* 老版本宿主没有 ui.toast 时只写日志 */ }
   return false;
+}
+
+function invalidateHostCache() {
+  try {
+    if (typeof host !== 'undefined' && host.cache && typeof host.cache.invalidate === 'function') {
+      host.cache.invalidate();
+    }
+  } catch (_) { /* 缓存失效失败不影响本次切换 */ }
+}
+
+/** 播放器内切平台/切号后同步控制台设置，并更新轮询基线，避免下一次轮询误报成控制台切换。 */
+function activateLocalProvider(name) {
+  if (!PROVIDERS.includes(name)) return;
+  store.set('providerOverride', name);
+  store.set('activeProviderCache', name);
+  polledProvider = name;
+  polledAccountStamp = activeAccountStamp();
+  invalidateHostCache();
+  if (!isConsoleAlive()) return;
+  try {
+    fetch(CONSOLE_URL + '/api/activeProvider', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: name }),
+      signal: AbortSignal.timeout(1500),
+    }).catch(() => {});
+  } catch (_) { /* 控制台不可达时下次轮询/重载会继续对齐 */ }
 }
 
 function scheduleProviderPoll() {
@@ -248,10 +291,18 @@ function scheduleProviderPoll() {
           if (name !== polledProvider) {
             polledProvider = name;
             store.set('providerOverride', name);
-            try {
-              if (host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate();
-            } catch (_) {}
+            store.set('activeProviderCache', name);
+            invalidateHostCache();
             console.warn(`[multisource] 检测到控制台切换平台 → ${name}，已失效全部缓存`);
+          }
+        }
+        const accountsNow = activeAccountStamp();
+        if (accountsNow) {
+          if (!polledAccountStamp) polledAccountStamp = accountsNow;
+          else if (accountsNow !== polledAccountStamp) {
+            polledAccountStamp = accountsNow;
+            invalidateHostCache();
+            console.warn('[multisource] 检测到控制台切换账号，已失效全部缓存');
           }
         }
       }
@@ -260,9 +311,7 @@ function scheduleProviderPoll() {
       // 让宿主以直连地址重渲已缓存页面，而不是继续用死掉的代理地址。
       if (isConsoleAlive()) {
         setConsoleAlive(false);
-        try {
-          if (host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate();
-        } catch (_) {}
+        invalidateHostCache();
         toastNotice('控制台连接中断，登录与音源管理暂不可用，QQ 封面已回落直连');
       }
     }
@@ -385,10 +434,7 @@ export async function signIn() {
   if (!value) return null;
   store.set('shownProvider', name);
   store.set('lastSignInProvider', name);
-  store.set('providerOverride', name);
-  try {
-    if (host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate();
-  } catch (_) { /* 缓存失效失败不影响登录结果 */ }
+  activateLocalProvider(name);
   return { ...value, id: encode(name, value.id), name: value.name };
 }
 
@@ -398,6 +444,8 @@ export function signOut() {
   const name = PROVIDERS.includes(shown) ? shown : (effectiveProvider() || PRIMARY);
   try { registry[name].signOut(); } catch (_) { /* 退出失败不影响界面状态 */ }
   store.remove('shownProvider');
+  polledAccountStamp = activeAccountStamp();
+  invalidateHostCache();
   toastNotice('已退出当前账号，账号仍在账号表；点登录按钮可扫码添加新账号，右键菜单可切换已保存账号');
 }
 
@@ -411,6 +459,8 @@ export function clearSessions() {
     } catch (_) { /* 已登出 */ }
   }
   store.set('hiddenProviders', []);
+  polledAccountStamp = activeAccountStamp();
+  invalidateHostCache();
 }
 
 /** 单个音源的音乐库/搜索入口；id 全部加命名空间 */
@@ -545,22 +595,46 @@ function retagPage(provider, page) {
   return out;
 }
 
+async function browseProvider(name, pageId, allowRootFallback) {
+  const api = registry[name];
+  if (!api || typeof api.browse !== 'function') {
+    throw Object.assign(new Error(t('未知音源')), { code: 'unsupported' });
+  }
+  try {
+    const page = await api.browse({ page: pageId });
+    if (page) return retagPage(name, page);
+  } catch (e) {
+    const unsupported = e?.code === 'unsupported';
+    if (!(allowRootFallback && unsupported && pageId !== '')) throw e;
+    const root = await api.browse({ page: '' });
+    if (root) return retagPage(name, root);
+  }
+  return null;
+}
+
 export async function browse({ page = '' }) {
   enterCallBudget();
   maybeInvalidateOnProviderChange();
-  // 页面名带音源前缀：netease:charts / qq:charts
-  const { provider, id } = decode(page);
-  if (provider) {
-    const api = registry[provider];
-    if (!api) throw Object.assign(new Error(t('未知音源')), { code: 'unsupported' });
-    return retagPage(provider, await api.browse({ page: id }));
+  // 页面名可能带音源前缀（netease:charts / qq:charts）。宿主会记住上次点开的子页，
+  // 切平台后仍可能把旧前缀传回来，这里按当前平台重映射，避免发现页固定在旧平台。
+  const { provider: asked, id } = decode(page);
+  const active = activeAccountProvider();
+  if (asked && active && asked !== active) {
+    const result = await browseProvider(active, id, true);
+    if (result) return result;
+    throw Object.assign(new Error(t('没有可用的音源')), { code: 'setup' });
+  }
+  if (asked) {
+    const result = await browseProvider(asked, id, false);
+    if (result) return result;
+    throw Object.assign(new Error(t('没有可用的音源')), { code: 'setup' });
   }
   // 没指定音源时依次尝试：某个音源要求登录不该让整个发现页空白
   let first = null;
   for (const name of librarySources()) {
     try {
-      const page0 = await registry[name].browse({ page: id });
-      if (page0) return retagPage(name, page0);
+      const result = await browseProvider(name, id, true);
+      if (result) return result;
     } catch (e) {
       if (!first) first = e;
     }
@@ -864,6 +938,8 @@ const OFFICIAL_AUTO_BUDGET_MS = 12000;
 const OFFICIAL_ACCOUNT_FAILURE_TTL_MS = 60 * 1000;
 const OFFICIAL_ACCOUNT_FAILURE_LIMIT = 400;
 const officialAccountFailures = new Map();
+const inFlightStreams = new Map();
+const STREAM_INFLIGHT_LIMIT = 64;
 
 function officialAccountFailureKey(label, params, account) {
   const quality = readQuality(label, params?.quality) || normalizeCoreQuality(params?.quality) ||
@@ -1283,13 +1359,72 @@ async function tryOtherOfficial({ provider, target, id, quality, deadline, notic
   return null;
 }
 
+function cloneStreamResult(result) {
+  return result && typeof result === 'object' ? { ...result } : result;
+}
+
+const recentStreamResults = new Map();
+const RECENT_STREAM_TTL_MS = 5 * 60 * 1000;
+const RECENT_STREAM_LIMIT = 32;
+
+function streamCacheKey(value, quality) {
+  const providerHint = decode(value).provider;
+  const qualityKey = readQuality(providerHint, quality) || normalizeQualityMode(quality) ||
+    normalizeCoreQuality(quality) || String(quality ?? '');
+  return String(value ?? '') + '|' + qualityKey;
+}
+
+function rememberRecentStream(key, result) {
+  if (!result?.url) return;
+  recentStreamResults.delete(key);
+  recentStreamResults.set(key, { result: cloneStreamResult(result), at: Date.now() });
+  while (recentStreamResults.size > RECENT_STREAM_LIMIT) {
+    recentStreamResults.delete(recentStreamResults.keys().next().value);
+  }
+}
+
+function recentStreamResult(key) {
+  const entry = recentStreamResults.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at > RECENT_STREAM_TTL_MS) {
+    recentStreamResults.delete(key);
+    return null;
+  }
+  return cloneStreamResult(entry.result);
+}
+
+export async function stream({ id: value, quality = 'high', reuse = false, silent = false } = {}) {
+  const key = streamCacheKey(value, quality);
+  if (reuse) {
+    const cached = recentStreamResult(key);
+    if (cached) return cached;
+  }
+  const flightKey = key + (silent ? '|silent' : '');
+  const running = inFlightStreams.get(flightKey);
+  if (running) return running.then(cloneStreamResult);
+  let shared;
+  shared = streamOnce({ id: value, quality, silent }).then((result) => {
+    rememberRecentStream(key, result);
+    return result;
+  }).finally(() => {
+    if (inFlightStreams.get(flightKey) === shared) inFlightStreams.delete(flightKey);
+  });
+  inFlightStreams.set(flightKey, shared);
+  while (inFlightStreams.size > STREAM_INFLIGHT_LIMIT) {
+    const oldest = inFlightStreams.keys().next().value;
+    if (oldest === flightKey) break;
+    inFlightStreams.delete(oldest);
+  }
+  return shared.then(cloneStreamResult);
+}
+
 /**
  * 播放：先走官方链路，官方判为 unavailable 时才回落第三方。
  * 回落失败仍然抛原始错误，让用户看到「需要会员」而不是「未知错误」。
  */
-export async function stream({ id: value, quality = 'high' }) {
+async function streamOnce({ id: value, quality = 'high', silent = false }) {
   const { provider, api, id } = target(value);
-  const noticeId = value;
+  const noticeId = silent ? '' : value;
   // 全局截止时间：官方取址与洛雪回落共用同一份墙钟预算，慢网络快速失败而不是久等到宿主的 60 秒调用上限
   const deadline = enterCallBudget(HOST_STREAM_BUDGET_MS);
   const startedAt = deadline - HOST_STREAM_BUDGET_MS;
@@ -1360,7 +1495,7 @@ export async function stream({ id: value, quality = 'high' }) {
 
   /** 用当前平台的官方 ID 直接向洛雪音源要地址 */
   async function tryLuoxueWithId(provider, id, quality, officialError = '', deadline, startedAt) {
-    const notice = { trackId: value };
+    const notice = silent ? { trackId: value, silent: true } : { trackId: value };
     if (!luoxue.listScripts().length) {
       await luoxue.notifyFinalFailure(notice, officialError);
       return null;
@@ -1421,7 +1556,6 @@ export function playback({ track, playing, position } = {}) {
   if (playing === false || playing === 0) return;
   const pos = Number(position);
   if (position != null && Number.isFinite(pos) && pos > 1500) return;
-  luoxue.consumePendingHit(track.id);
   handleTrackStart(track.id);
 }
 
@@ -1535,6 +1669,7 @@ export function trackMenu({ track, playlist } = {}) {
   const extra = [
     { id: 'switch-provider', title: t('切号·{other}·{user}', { other: MENU_TAG[other], user: otherUser }) },
     { id: 'open-console', title: t('打开控制台') },
+    { id: 'copy-terminal-command', title: t('复制终端命令') },
   ];
   if (track?.id) extra.push({ id: 'copy-direct-url', title: t('复制歌曲直链') });
   const switchItems = [];
@@ -1573,12 +1708,9 @@ export async function menuAction(args) {
         : (qq.accounts_ ? qq.accounts_() : []);
       const target = (list || []).find((a) => String(a.id) === String(accountId));
       api.switchAccount(accountId);
-      store.set('providerOverride', provider);
       store.set('shownProvider', provider);
-      try {
-        if (typeof host !== 'undefined' && host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate();
-      } catch (_) { /* 缓存失效失败不影响切换结果 */ }
-      return { toast: t('已切换到{name}账号「{aname}」，重新进入首页或音乐库后生效', { name: PLATFORM_TAG[provider], aname: String(target?.name || accountId) }) };
+      activateLocalProvider(provider);
+      return { toast: t('已切换到{name}账号「{aname}」，请重新进入首页、发现页或音乐库后生效', { name: PLATFORM_TAG[provider], aname: String(target?.name || accountId) }) };
     } catch (e) {
       return { toast: (e && e.message) || t('切换账号失败') };
     }
@@ -1586,20 +1718,7 @@ export async function menuAction(args) {
   if (args?.id === 'switch-provider') {
     const current = effectiveProvider() || PRIMARY;
     const other = PROVIDERS.find((x) => x !== current) || PRIMARY;
-    store.set('providerOverride', other);
-    if (isConsoleAlive()) {
-      try {
-        await fetch(CONSOLE_URL + '/api/activeProvider', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ provider: other }),
-          signal: AbortSignal.timeout(1500),
-        });
-      } catch (_) { /* 控制台不在时只写覆盖值，设置文件下次控制台启动会自动对齐 */ }
-    }
-    try {
-      if (typeof host !== 'undefined' && host.cache && typeof host.cache.invalidate === 'function') host.cache.invalidate();
-    } catch (_) {}
+    activateLocalProvider(other);
     let otherUser = t('未登录');
     try {
       const otherList = other === 'netease'
@@ -1617,9 +1736,14 @@ export async function menuAction(args) {
     } catch (_) {}
     return { toast: t('已在浏览器打开控制台') };
   }
+  if (args?.id === 'copy-terminal-command') {
+    const result = buildTerminalLogCommand();
+    if (!result.ok) return { toast: result.error || '无法生成终端命令' };
+    return { copy: result.command, toast: t('已复制终端命令，粘贴到终端运行即可') };
+  }
   if (args?.id === 'copy-direct-url') {
     try {
-      const { url } = await stream({ id: args?.track?.id });
+      const { url } = await stream({ id: args?.track?.id, reuse: true, silent: true });
       if (!url) return { toast: t('没有可用的直链') };
       return { copy: url };
     } catch (e) {

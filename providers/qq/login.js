@@ -4,12 +4,11 @@
 // 与上游实现的差别：上游只把 uin / qqmusic_key / qrcode_id 三个字段送进 Login 兑换，
 // 微信账号（uin 是 2^60 偏移的编码 ID，tmeLoginType=1）在这条路径上永远返回 1000/10006。
 // 这里改成把 MQTT 推送的全部 cookie 字段都带上，并额外尝试几条不同的兑换路径。
-import { cgi, clearSession, epoch, fail, guid, session, verify } from './client.js';
+import { cgi, clearSession, epoch, fail, session, syncActiveQQSession, verify } from './client.js';
 import { t } from './i18n.js';
 import { createQr, exchange as exchangeWxCode, pollStatus, STATUS as WX_STATUS } from './wxlogin.js';
 import { createQr as createQqQr, exchange as exchangeQqCode, pollStatus as pollQqStatus, STATUS as QQ_STATUS } from './qqlogin.js';
 import * as accounts from '../../shared/accounts.js';
-import { credSet } from '../../shared/credential-store.js';
 
 let attempt = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -176,7 +175,6 @@ async function signInByQq() {
 
 /** 登录收尾：复核凭据、写入多账号表、设为当前账号 */
 async function finish(credential, check) {
-  credSet('p:qq:session', credential);
   const user = await verify(credential, check);
   check();
   // 登录只写入账号表；是否切到它由 switchAccount 决定。
@@ -192,6 +190,7 @@ async function finish(credential, check) {
   }, { keepActive: true });
   // 没有当前账号（首次登录或退出当前账号后新登录）时新账号自动成为当前
   if (!hadActive) accounts.setActive('qq', String(credential.uin));
+  syncActiveQQSession();
   return user;
 }
 
@@ -303,15 +302,19 @@ export async function verifyAccounts() {
       accounts.upsert('qq', { ...saved, invalid: true, invalidAt: Date.now() }, { keepActive: true });
     }
   }
+  syncActiveQQSession();
   return accounts.publicView('qq');
 }
 export function switchAccount(id) {
   const found = accounts.list('qq').find((a) => a.id === String(id));
   if (!found) fail('unavailable', '找不到这个账号');
   accounts.setActive('qq', found.id);
+  syncActiveQQSession();
   return accounts.publicView('qq');
 }
 export function removeAccount(id) {
   accounts.remove('qq', String(id));
+  if (accounts.current('qq')) syncActiveQQSession();
+  else clearSession();
   return accounts.publicView('qq');
 }

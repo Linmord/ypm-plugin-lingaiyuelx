@@ -1,7 +1,7 @@
 {
   "id": "multisource",
   "name": "小林的音源扩展",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "author": "Linmord",
   "repository": "https://github.com/Linmord/ypm-plugin-lingaiyuelx",
   "minAppVersion": "3.2.0",
@@ -100,11 +100,19 @@
       "options": [
         {
           "value": "auto_best",
-          "label": "自动"
+          "label": "自动（最高可用）"
+        },
+        {
+          "value": "master",
+          "label": "母带 / Master"
+        },
+        {
+          "value": "hires",
+          "label": "至少 Hi-Res"
         },
         {
           "value": "lossless",
-          "label": "无损"
+          "label": "至少无损"
         },
         {
           "value": "high",
@@ -115,7 +123,7 @@
           "label": "标准 128k"
         }
       ],
-      "help": "两个平台共用。自动：官方同时请求 128k / 320k / 无损并采用最高可用结果；官方失败后按三档全通组（无损）→两档全通组（320k）→128k 顺序回落。无损（含 FLAC / Hi-Res）、高音质 320k、标准 128k 为固定档位，只请求对应档位的可用音源，全部不可用后结束回落。切换后对之后播放的歌曲立即生效，不用重载插件。"
+      "help": "两个平台共用。自动：官方优先取最高可用档位（母带 → Hi-Res → 无损 → 320k → 128k），洛雪按三档全通组 → 两档全通组 → 128k 回落。母带 / Master：仅接受网易云超清母带或 QQ 臻品母带；至少 Hi-Res：24bit/48kHz 起（QQ RS01 / 网易云 hires），优先母带；至少无损：优先母带 / Hi-Res / 高品质无损，最低 FLAC；高音质 320k、标准 128k 为固定档位，只请求对应档位的可用音源，全部不可用后结束回落。切换后对之后播放的歌曲立即生效，不用重载插件。"
     },
     {
       "key": "searchMode",
@@ -200,6 +208,27 @@
         }
       ],
       "help": "仅在「官方音源」选择「优先指定平台官方」时生效；与首页、音乐库和搜索使用的「使用平台」相互独立。目标平台使用该平台当前登录账号的权限取址。"
+    },
+    {
+      "key": "noticeMode",
+      "label": "提示规则",
+      "type": "select",
+      "default": "unique",
+      "options": [
+        {
+          "value": "every",
+          "label": "每次播放"
+        },
+        {
+          "value": "unique",
+          "label": "首次播放"
+        },
+        {
+          "value": "off",
+          "label": "不提示"
+        }
+      ],
+      "help": "控制命中音源时前台提示的弹出规则。每次播放：每次真正开播都提示，包括重播同一首歌；首次播放：同一首歌在本次运行中只提示一次；不提示：关闭命中与回落失败提示，日志仍会保留。后台预取仍在歌曲真正开播时补发。"
     },
     {
       "key": "fallback",

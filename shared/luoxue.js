@@ -13,9 +13,12 @@ import { findId } from './searchid.js';
 import { cappedTimeoutMs, pushAmbientDeadline, popAmbientDeadline } from './deadline.js';
 import { unmaskText, unwrapMaskedUrl } from './unmask.js';
 import {
+  currentNoticeMode, noticeSeen, clearPendingNotice, deferNotice, showLiveNotice, sameNoticeTrack,
+} from './notice.js';
+import {
   detectTrialUrl, parseAudioDuration, evaluatePlaybackClip,
-  evaluateAudioQuality, qualityRank, qualityLabel, QUALITY_ORDER,
-  normalizeCoreQuality, normalizeQualityMode, CORE_QUALITIES,
+  evaluateAudioQuality, qualityRank, qualityLabel, QUALITY_ORDER, formatAudioSpec,
+  normalizeCoreQuality, normalizeQualityMode, qualityModeFloor, CORE_QUALITIES,
 } from './audio-probe.js';
 
 /** 同时运行的音源上限，避免用户导入太多把内存吃满 */
@@ -34,9 +37,6 @@ const PLAYER_RESOLVE_BUDGET = 10000;
 const PROBE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36';
 /** 宿主 toast 的文本上限 */
 const NOTICE_LIMIT = 120;
-/** 预取歌曲的命中提示最多暂存多久 */
-const PENDING_HIT_TTL = 15 * 60 * 1000;
-const PENDING_HIT_LIMIT = 32;
 const PLATFORM_LABEL = {
   wy: '网易云音乐',
   tx: 'QQ音乐',
@@ -48,10 +48,6 @@ const PLATFORM_LABEL = {
 
 /** 已加载的音源：key 是用户起的名字。脚本原文存 host.files，跨进程每次按磁盘同步 */
 const loaded = new Map();
-const pendingHits = new Map();
-const hitMemory = new Map();
-const HIT_MEMORY_TTL = 2 * 60 * 60 * 1000;
-const HIT_TOAST_DEDUPE_MS = 90 * 1000;
 const store = scoped('luoxue');
 const STORE_FILE = 'luoxue/scripts.json';
 const HEALTH_FILE = 'luoxue/health.json';
@@ -1646,8 +1642,8 @@ export async function probeAudioMeta(url, timeoutMs = 1200) {
   }
 }
 
-function fallbackNoticeEnabled() {
-  return true;
+function noticeToastsEnabled() {
+  return currentNoticeMode() !== 'off';
 }
 
 function platformLabel(source) {
@@ -1656,7 +1652,7 @@ function platformLabel(source) {
 
 function notifyFallback(message) {
   try {
-    if (!fallbackNoticeEnabled()) return;
+    if (!noticeToastsEnabled()) return;
     if (!host.ui || typeof host.ui.toast !== 'function') return;
     const text = clipToastText(message, NOTICE_LIMIT);
     if (!text) return;
@@ -1679,140 +1675,50 @@ async function noticeIsLive(notice) {
   const wanted = notice && notice.trackId != null ? String(notice.trackId) : '';
   if (!wanted) return true;
   const current = await currentTrackId();
-  return !current || sameTrackId(current, wanted);
-}
-
-function pendingIdRaw(value) {
-  const text = String(value ?? '');
-  const match = text.match(/^(netease|qq):([\s\S]+)$/);
-  return match ? match[2] : text;
-}
-
-function sameTrackId(a, b) {
-  if (a == null || b == null) return false;
-  const sa = String(a);
-  const sb = String(b);
-  if (!sa || !sb) return false;
-  return sa === sb || pendingIdRaw(sa) === pendingIdRaw(sb);
-}
-
-function prunePendingHits(now = Date.now()) {
-  for (const [key, item] of pendingHits) {
-    if (!item || now - item.at > PENDING_HIT_TTL) pendingHits.delete(key);
-  }
-  while (pendingHits.size > PENDING_HIT_LIMIT) {
-    const oldest = pendingHits.keys().next().value;
-    if (oldest === undefined) break;
-    pendingHits.delete(oldest);
-  }
-}
-
-function rememberPendingHit(trackId, text) {
-  const key = String(trackId || '');
-  if (!key) return;
-  const now = Date.now();
-  prunePendingHits(now);
-  pendingHits.delete(key);
-  pendingHits.set(key, { text: clipToastText(text, NOTICE_LIMIT), at: now });
-  prunePendingHits(now);
-}
-
-function pruneHitMemory(now = Date.now()) {
-  for (const [key, item] of hitMemory) {
-    if (!item || now - item.at > HIT_MEMORY_TTL) hitMemory.delete(key);
-  }
-  while (hitMemory.size > 64) {
-    const oldest = hitMemory.keys().next().value;
-    if (oldest === undefined) break;
-    hitMemory.delete(oldest);
-  }
-}
-
-function findHitMemoryKey(trackId) {
-  const key = String(trackId || '');
-  if (!key) return null;
-  if (hitMemory.has(key)) return key;
-  for (const candidate of hitMemory.keys()) {
-    if (sameTrackId(candidate, key)) return candidate;
-  }
-  return null;
-}
-
-function rememberHitMemory(trackId, text, shown) {
-  const key = String(trackId || '');
-  if (!key || !text) return;
-  const now = Date.now();
-  pruneHitMemory(now);
-  hitMemory.delete(key);
-  hitMemory.set(key, { text: clipToastText(text, NOTICE_LIMIT), at: now, shownAt: shown ? now : 0 });
-  pruneHitMemory(now);
-}
-
-/** 预取歌曲真正开始播放时，补发它的命中提示。 */
-export function consumePendingHit(trackId) {
-  try {
-    const key = String(trackId || '');
-    if (!key) return false;
-    if (!fallbackNoticeEnabled()) return false;
-    const now = Date.now();
-    let foundKey = pendingHits.has(key) ? key : null;
-    if (!foundKey) {
-      for (const candidate of pendingHits.keys()) {
-        if (sameTrackId(candidate, key)) { foundKey = candidate; break; }
-      }
-    }
-    if (foundKey) {
-      const item = pendingHits.get(foundKey);
-      pendingHits.delete(foundKey);
-      if (item.text && now - item.at <= PENDING_HIT_TTL) {
-        console.warn('[luoxue] 命中提示已补发: ' + item.text + ' (trackId=' + key + ', storedKey=' + foundKey + ')');
-        notifyFallback(item.text);
-        rememberHitMemory(foundKey, item.text, true);
-        return true;
-      }
-    }
-    const memKey = findHitMemoryKey(key);
-    if (!memKey) return false;
-    const mem = hitMemory.get(memKey);
-    if (!mem || !mem.text || now - mem.at > HIT_MEMORY_TTL) return false;
-    if (mem.shownAt && now - mem.shownAt < HIT_TOAST_DEDUPE_MS) return false;
-    console.warn('[luoxue] 命中提示已补发(开播): ' + mem.text + ' (trackId=' + key + ', storedKey=' + memKey + ')');
-    mem.shownAt = now;
-    notifyFallback(mem.text);
-    return true;
-  } catch (_) {
-    return false;
-  }
+  return !current || sameNoticeTrack(current, wanted);
 }
 
 async function notifySourceHit(name, source, notice, qualityInfo = null) {
   if (!name) return;
+  if (notice && notice.silent) return;
   try {
-    if (!fallbackNoticeEnabled()) return;
+    const mode = currentNoticeMode();
+    if (mode === 'off') return;
     const actual = qualityInfo && qualityInfo.actual;
+    const label = qualityLabel(actual) || '';
+    const spec = formatAudioSpec(qualityInfo);
+    const qualityText = spec ? label + '·' + spec : label;
     let text = t('来自{name}:{quality}', {
       name: clipText(name, 24),
-      quality: clipText(qualityLabel(actual) || '', 16),
+      quality: clipText(qualityText, 32),
     });
     text = clipToastText(text, NOTICE_LIMIT);
     if (!text) return;
     const wanted = notice && notice.trackId != null ? String(notice.trackId) : '';
-    const current = wanted ? await currentTrackId() : null;
-    const live = !wanted || !current || sameTrackId(current, wanted);
-    console.warn('[luoxue] 命中提示' + (live ? '已显示' : '已暂存') + ': ' + text + ' (trackId=' + wanted + ', current=' + (current || '') + ')');
-    if (live) {
+    if (!wanted) {
       notifyFallback(text);
-      rememberHitMemory(wanted, text, true);
-    } else if (notice && notice.trackId != null) {
-      rememberPendingHit(notice.trackId, text);
-      rememberHitMemory(wanted, text, false);
+      return;
+    }
+    if (mode === 'unique' && noticeSeen(wanted)) {
+      console.warn('[luoxue] 命中提示已跳过（首次播放）: ' + text + ' (trackId=' + wanted + ')');
+      return;
+    }
+    const current = await currentTrackId();
+    const live = !current || sameNoticeTrack(current, wanted);
+    if (live) {
+      const shown = showLiveNotice(wanted, 'luoxue', text);
+      console.warn('[luoxue] 命中提示' + (shown ? '已显示' : '已跳过') + ': ' + text + ' (trackId=' + wanted + ', current=' + (current || '') + ')');
+    } else {
+      const deferred = deferNotice(wanted, 'luoxue', text);
+      console.warn('[luoxue] 命中提示' + (deferred ? '已暂存' : '已跳过') + ': ' + text + ' (trackId=' + wanted + ', current=' + (current || '') + ')');
     }
   } catch (_) { /* 前台提示失败不影响播放 */ }
 }
 
 async function notifyResolutionFailure(notice, reason) {
   try {
-    if (!fallbackNoticeEnabled()) return;
+    if (notice && notice.silent) return;
+    if (!noticeToastsEnabled()) return;
     if (!(await noticeIsLive(notice))) return;
     const detail = clipToastText(cleanErrorText(reason) || t('未知错误'), 52) || t('未知错误');
     notifyFallback(t('无可用音源，请手动调试\n异常：{reason}', { reason: detail }));
@@ -2329,9 +2235,10 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   resolveActiveUntil = deadline;
   const expectedSec = Number(musicInfo && (musicInfo.duration || musicInfo.interval)) || 0;
   const health = readHealth();
-  const requested = normalizeCoreQuality(quality) || 'flac';
+  const routeTier = normalizeCoreQuality(quality) || 'flac';
   const modeKey = normalizeQualityMode(mode) || 'auto_best';
   const autoMode = modeKey === 'auto_best';
+  const requested = qualityModeFloor(modeKey) || routeTier;
   let lastErrorText = '';
   let attempted = 0;
   let skipped = 0;
@@ -2340,7 +2247,12 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   const finishResolve = async (hit, note = '') => {
     console.warn('[luoxue] 取址完成：使用「' + hit.from + '」(' + qualityLabel(hit.type) + ')' +
       (note ? ' · ' + note : '') + '，总耗时 ' + (Date.now() - resolveStartedAt) + 'ms');
-    await notifySourceHit(hit.from, source, notice, { actual: hit.type });
+    await notifySourceHit(hit.from, source, notice, {
+      actual: hit.type,
+      sampleRate: hit.sampleRate,
+      bitsPerSample: hit.bitsPerSample,
+      avgKbps: hit.avgKbps,
+    });
     return hit;
   };
 
@@ -2405,7 +2317,12 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     const targetRank = qualityRank(targetQuality);
     const satisfies = probe.qualitySatisfied !== false &&
       (targetRank < 0 || (actualRank >= 0 && actualRank >= targetRank));
-    const hit = { url, from: script.name, source, type: actualType };
+    const hit = {
+      url, from: script.name, source, type: actualType,
+      sampleRate: Number(probe.sampleRate) || 0,
+      bitsPerSample: Number(probe.bitsPerSample) || 0,
+      avgKbps: Number(probe.avgKbps) || 0,
+    };
     const actualLabel = probe.actualLabel || qualityLabel(actualType);
     if (satisfies || options.acceptBelow) {
       recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, Date.now() - startedAt, musicInfo);
@@ -2541,7 +2458,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     return null;
   }
 
-  const plan = collectSequentialCandidates(scripts, health, source, requested);
+  const plan = collectSequentialCandidates(scripts, health, source, routeTier);
   skipped = plan.skipped.length;
   for (const item of plan.skipped) {
     console.warn('[luoxue] 路由表跳过「' + item.name + '」(' + source + ' ' + qualityLabel(requested) + '): ' + item.reason);
@@ -2558,7 +2475,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   }
   if (!plan.runnable.length) {
     // 固定档同样不能因路由表为空直接空手：顺序尝试全部音源，但仍按实际档位校验，不降级语义不变
-    const fallbackPlan = collectSequentialCandidates(scripts, null, source, requested);
+    const fallbackPlan = collectSequentialCandidates(scripts, null, source, routeTier);
     if (fallbackPlan.runnable.length) {
       console.warn('[luoxue] 固定档位路由表为空，回落按用户顺序尝试 ' + fallbackPlan.runnable.length +
         ' 个音源（仍校验实际档位）：' + fallbackPlan.runnable.map((entry) => entry.script.name).join(' → '));
@@ -3140,8 +3057,8 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
   kickAutoMaintenance();
   const scripts = await readyScripts(deadline);
   if (!scripts.length) return null;
-  if (notice && notice.trackId != null && await noticeIsLive(notice)) {
-    pendingHits.delete(String(notice.trackId));
+  if (notice && !notice.silent && notice.trackId != null && await noticeIsLive(notice)) {
+    clearPendingNotice(notice.trackId);
   }
   return resolveFromScripts({ scripts, source, quality, mode, musicInfo, notice, officialError, startedAt, deadline });
 }
