@@ -8,10 +8,12 @@ const LIVE_ACK_TTL_MS = 5000;
 const PENDING_LIMIT = 32;
 const MEMORY_LIMIT = 64;
 const SEEN_LIMIT = 512;
+const NOTICE_FILE = 'notice-memory.json';
 
 const pendingNotices = new Map();
 const noticeMemories = new Map();
 const seenTracks = new Map();
+let memoriesLoaded = false;
 
 function normalizeNoticeMode(value) {
   const key = String(value ?? '').trim().toLowerCase();
@@ -80,6 +82,52 @@ function pruneNotices(now = Date.now()) {
   trimLimit(seenTracks, SEEN_LIMIT);
 }
 
+function filesApi() {
+  return typeof host !== 'undefined' && host && host.files &&
+    typeof host.files.readText === 'function' && typeof host.files.write === 'function'
+    ? host.files : null;
+}
+
+function loadNoticeMemories() {
+  if (memoriesLoaded) return;
+  memoriesLoaded = true;
+  try {
+    const files = filesApi();
+    if (!files) return;
+    const text = files.readText(NOTICE_FILE);
+    if (!text) return;
+    const saved = JSON.parse(text);
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return;
+    const now = Date.now();
+    for (const [key, item] of Object.entries(saved)) {
+      if (!key || !item || !item.text) continue;
+      const at = Number(item.at) || now;
+      if (now - at > MEMORY_TTL_MS) continue;
+      noticeMemories.set(key, {
+        kind: item.kind === 'luoxue' ? 'luoxue' : 'official',
+        text: String(item.text),
+        at,
+        liveAckAt: 0,
+        startAt: Number(item.startAt) || 0,
+      });
+    }
+    trimLimit(noticeMemories, MEMORY_LIMIT);
+  } catch (_) { /* 提示记忆读取失败不影响播放 */ }
+}
+
+function persistNoticeMemories() {
+  try {
+    const files = filesApi();
+    if (!files) return;
+    const saved = {};
+    for (const [key, item] of noticeMemories) {
+      if (!item || !item.text) continue;
+      saved[key] = { kind: item.kind, text: item.text, at: item.at, startAt: item.startAt || 0 };
+    }
+    files.write(NOTICE_FILE, JSON.stringify(saved));
+  } catch (_) { /* 提示记忆写入失败不影响播放 */ }
+}
+
 function toastText(text) {
   try {
     if (typeof host === 'undefined' || !host || !host.ui || typeof host.ui.toast !== 'function') return false;
@@ -127,6 +175,7 @@ function rememberNotice(trackId, kind, text, options = {}) {
     liveAckAt: options.liveAck ? now : 0,
     startAt: Object.prototype.hasOwnProperty.call(options, 'startAt') ? options.startAt : (prev?.startAt || 0),
   });
+  persistNoticeMemories();
 }
 
 /** 预取命中：暂存到歌曲真正开播时再提示。 */
@@ -178,7 +227,10 @@ export function consumeNoticeStart(trackId) {
   if (mode === 'off') {
     clearPendingNotice(key);
     const staleKey = findEntryKey(noticeMemories, key);
-    if (staleKey) noticeMemories.delete(staleKey);
+    if (staleKey) {
+      noticeMemories.delete(staleKey);
+      persistNoticeMemories();
+    }
     return null;
   }
   const memKey = findEntryKey(noticeMemories, key);
@@ -187,6 +239,7 @@ export function consumeNoticeStart(trackId) {
     if (now - mem.liveAckAt <= LIVE_ACK_TTL_MS) {
       mem.liveAckAt = 0;
       mem.startAt = now;
+      persistNoticeMemories();
       return { shown: false, ack: true, kind: mem.kind, text: mem.text, trackId: key, storedKey: memKey };
     }
     mem.liveAckAt = 0;
@@ -223,3 +276,5 @@ export function consumeNoticeStart(trackId) {
     storedKey: memKey || key, source: 'memory',
   };
 }
+
+loadNoticeMemories();

@@ -38,6 +38,21 @@ const SEARCH_MAX_ITEMS = 300;
 const MERGE_LIMIT = 40;
 
 const store = scoped('core');
+const NOTICE_CACHE_VERSION = '2';
+
+/** 1.0.4-fix：旧版缓存的播放地址没有可恢复的音质提示，首次加载时清一次 stream 缓存重新取址。 */
+function migrateLegacyStreamCache() {
+  try {
+    if (String(store.get('noticeCacheVersion') || '') === NOTICE_CACHE_VERSION) return;
+    const canInvalidate = typeof host !== 'undefined' && host.cache && typeof host.cache.invalidate === 'function';
+    if (!canInvalidate) return;
+    host.cache.invalidate('stream');
+    store.set('noticeCacheVersion', NOTICE_CACHE_VERSION);
+  } catch (_) { /* 缓存迁移失败不影响播放 */ }
+}
+
+migrateLegacyStreamCache();
+
 /** 设置项 clearSessions 是自毁开关：读到 true 就清凭据，提示用户手动关掉 */
 function honorClear() {
   if (typeof host.setting !== 'function') return;
@@ -1020,6 +1035,7 @@ const OFFICIAL_LEVEL_LABEL = {
   sky: 'Sky',
   master: 'Master',
   jymaster: 'Master',
+  atmos2: '臻品全景声',
   atmos: 'Atmos',
   atmos_plus: 'Atmos+',
   low: '低码率',
@@ -1028,6 +1044,7 @@ const OFFICIAL_STATIC_SPEC = {
   master: '192kHz/24bit',
   jymaster: '192kHz/24bit',
   jyeffect: '96kHz/24bit',
+  atmos2: '44.1kHz/16bit',
   hires: '24bit',
 };
 
