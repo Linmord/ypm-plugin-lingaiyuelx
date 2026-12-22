@@ -1614,6 +1614,7 @@ async function probePlaybackUrl(url, timeoutMs = PREFLIGHT_TIMEOUT, context = {}
       container: actual.container || '',
       bitsPerSample: actual.bitsPerSample || 0,
       sampleRate: actual.sampleRate || 0,
+      channels: actual.channels || 0,
       avgKbps: actual.avgKbps || 0,
     };
   } catch (e) {
@@ -1625,6 +1626,23 @@ async function probePlaybackUrl(url, timeoutMs = PREFLIGHT_TIMEOUT, context = {}
     };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+export async function probeAudioMeta(url, timeoutMs = 1200) {
+  try {
+    const probe = await probePlaybackUrl(url, timeoutMs, {});
+    if (!probe?.ok || !probe.container) return null;
+    return {
+      container: probe.container || '',
+      sampleRate: Number(probe.sampleRate) || 0,
+      bitsPerSample: Number(probe.bitsPerSample) || 0,
+      channels: Number(probe.channels) || 0,
+      avgKbps: Number(probe.avgKbps) || 0,
+      actualType: probe.actualType || '',
+    };
+  } catch (_) {
+    return null;
   }
 }
 

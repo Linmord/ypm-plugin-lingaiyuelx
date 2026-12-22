@@ -5,13 +5,18 @@ import * as netease from './providers/netease/api.js';
 import * as qq from './providers/qq/api.js';
 import { encode, decode, PROVIDERS } from './shared/ids.js';
 import { scoped } from './shared/storage.js';
-import { normalizeQualityMode, qualityModeBand, normalizeCoreQuality, qualityLabel } from './shared/audio-probe.js';
+import { normalizeQualityMode, qualityModeBand, normalizeCoreQuality, qualityLabel, formatAudioSpec } from './shared/audio-probe.js';
 import * as accountStore from './shared/accounts.js';
 import { t } from './shared/i18n.js';
 import { isConsoleAlive, setConsoleAlive } from './shared/console-state.js';
 import { HOST_STREAM_BUDGET_MS, HOST_CALL_BUDGET_MS, enterCallBudget, remainingMs } from './shared/deadline.js';
 import { credGet } from './shared/credential-store.js';
 import * as luoxue from './shared/luoxue.js';
+import { rankOfficialCandidates } from './shared/official-match.js';
+import {
+  currentNoticeMode, noticeSeen, hasPendingNotice, deferNotice,
+  showLiveNotice, consumeNoticeStart, sameNoticeTrack,
+} from './shared/notice.js';
 // 副作用导入：模块加载时把 Web 控制台拉起来，宿主关插件它就跟着结束
 import './shared/console-launcher.js';
 
@@ -55,15 +60,35 @@ const enabled = () => {
   return true;
 };
 
-/** 官方音源开关：开启后才在两个平台的官方账号之间跨平台匹配取址；默认关闭，保持原有行为。 */
-function officialBridgeEnabled() {
+/** 官方音源策略：off 关闭，auto 逐账号尝试，fallback 仅在源平台官方失败时借用，prefer 优先尝试指定平台官方。 */
+function officialBridgeMode() {
   try {
-    if (typeof host === 'undefined' || typeof host.setting !== 'function') return false;
+    if (typeof host === 'undefined' || typeof host.setting !== 'function') return 'off';
     const raw = host.setting('officialBridge');
-    return raw === true || raw === 1 || raw === 'true' || raw === '1' || raw === 'on';
+    if (raw === true || raw === 1) return 'fallback';
+    if (raw === false || raw === 0) return 'off';
+    const value = String(raw ?? '').trim().toLowerCase();
+    if (value === 'auto') return 'auto';
+    if (value === 'fallback' || value === 'true' || value === '1' || value === 'on') return 'fallback';
+    if (value === 'prefer') return 'prefer';
+    return 'off';
   } catch (_) {
-    return false;
+    return 'off';
   }
+}
+
+function officialBridgeProvider() {
+  try {
+    if (typeof host !== 'undefined' && typeof host.setting === 'function') {
+      const raw = String(host.setting('officialBridgeProvider') || '').trim().toLowerCase();
+      if (PROVIDERS.includes(raw)) return raw;
+    }
+  } catch (_) {}
+  return PRIMARY;
+}
+
+function otherProvider(provider) {
+  return PROVIDERS.find((name) => name !== provider) || '';
 }
 
 function readQuality(provider, fallback = '') {
@@ -832,111 +857,430 @@ export async function dislike({ id: value, station: stationId } = {}) {
 // 只缓存跨平台歌曲编号，不缓存会过期的播放地址；最多保留 300 首。
 const officialMatches = new Map();
 const OFFICIAL_MATCH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const OFFICIAL_MATCH_LIMIT = 300;
+const OFFICIAL_BRIDGE_DEADLINE_MS = 1500;
+const OFFICIAL_ACCOUNT_ATTEMPT_MS = 4000;
+const OFFICIAL_AUTO_BUDGET_MS = 12000;
+const OFFICIAL_ACCOUNT_FAILURE_TTL_MS = 60 * 1000;
+const OFFICIAL_ACCOUNT_FAILURE_LIMIT = 400;
+const officialAccountFailures = new Map();
 
-function normalizeMatchText(value) {
-  return String(value || '').toLowerCase()
-    .replace(/[（(\[【][^）)\]】]*[）)\]】]/g, ' ')
-    .replace(/(?:\blive\b|\bremix\b|\bacoustic\b|\bdemo\b|\bcover\b|\binstrumental\b|\bkaraoke\b|\bdj\b)/g, ' ')
-    .replace(/(?:现场版?|演唱会|混音版?|原声版?|伴奏|纯音乐|翻唱)/g, ' ')
-    .replace(/[^a-z0-9\u3400-\u9fff]+/g, '');
+function officialAccountFailureKey(label, params, account) {
+  const quality = readQuality(label, params?.quality) || normalizeCoreQuality(params?.quality) ||
+    String(params?.quality || '').toLowerCase();
+  const stamp = Number(account?.updatedAt) || 0;
+  return [label, String(params?.id ?? ''), quality, String(account?.id || 'guest'), stamp].join('|');
 }
 
-function versionKinds(title) {
-  const text = String(title || '').toLowerCase();
-  const kinds = new Set();
-  const patterns = [
-    ['live', /(live|现场|演唱會|演唱会)/],
-    ['remix', /(remix|混音)/],
-    ['acoustic', /(acoustic|unplugged|不插电|原声版)/],
-    ['demo', /\bdemo\b/],
-    ['cover', /(cover|翻唱)/],
-    ['instrumental', /(instrumental|karaoke|off\s*vocal|伴奏|纯音乐|純音樂)/],
-    ['dj', /(?:^|[^a-z])dj(?:[^a-z]|$)/],
-  ];
-  for (const [kind, pattern] of patterns) if (pattern.test(text)) kinds.add(kind);
-  return kinds;
-}
-
-function sameVersion(a, b) {
-  const left = versionKinds(a);
-  const right = versionKinds(b);
-  return left.size === right.size && [...left].every((kind) => right.has(kind));
-}
-
-function artistMatches(artist, track) {
-  const names = String(artist || '').split(/\s*[/、,，&]\s*/).map(normalizeMatchText).filter(Boolean);
-  const candidates = (track?.artists || []).map((item) => normalizeMatchText(item?.name)).filter(Boolean);
-  return names.some((a) => candidates.some((b) => a === b ||
-    (a.length >= 2 && b.length >= 2 && (a.includes(b) || b.includes(a)))));
-}
-
-/** 只接受歌名、歌手、版本和时长都足够一致的候选，避免播成翻唱或现场版。 */
-function scoreOfficialCandidate(detail, track) {
-  if (!track?.id || !sameVersion(detail.title, track.name) || !artistMatches(detail.artist, track)) return -1;
-  const title = normalizeMatchText(detail.title);
-  const candidateTitle = normalizeMatchText(track.name);
-  if (!title || title !== candidateTitle) return -1;
-
-  let score = 80; // 歌名与歌手均已匹配
-  const duration = Number(detail.duration) || 0;
-  const candidateDuration = (Number(track.duration) || 0) / 1000;
-  if (duration > 10 && candidateDuration > 10) {
-    const gap = Math.abs(duration - candidateDuration);
-    if (gap > Math.max(5, duration * 0.03)) return -1;
-    score += gap <= 5 ? 20 : 12;
-  } else {
-    // 缺少可靠时长时只保留高置信度歌名/歌手匹配，不额外放行近似标题。
-    score += 10;
+function recentOfficialAccountFailure(key, now = Date.now()) {
+  const item = officialAccountFailures.get(key);
+  if (!item) return null;
+  if (now - item.at >= OFFICIAL_ACCOUNT_FAILURE_TTL_MS) {
+    officialAccountFailures.delete(key);
+    return null;
   }
-  return score;
+  return item;
 }
 
-async function findOfficialMatch(source, detail, deadline) {
-  const target = source === 'qq' ? 'netease' : 'qq';
+function rememberOfficialAccountFailure(key, error) {
+  if (!['unavailable', 'signIn'].includes(error?.code)) return;
+  if (!officialAccountFailures.has(key) && officialAccountFailures.size >= OFFICIAL_ACCOUNT_FAILURE_LIMIT) {
+    officialAccountFailures.delete(officialAccountFailures.keys().next().value);
+  }
+  officialAccountFailures.set(key, {
+    code: error.code,
+    message: String(error?.message || '').slice(0, 200),
+    at: Date.now(),
+  });
+}
+
+function officialAccountSkipError(item) {
+  const error = new Error(item?.message || '当前账号刚取址失败，稍后会自动重试');
+  error.code = item?.code || 'unavailable';
+  return error;
+}
+
+function officialMatchKey(provider, target, id) {
+  return provider + '>' + target + ':' + id;
+}
+
+function queryArtist(value) {
+  return String(value || '')
+    .split(/\s*[/、,，&＆]\s*/)[0]
+    .split(/\s+(?:feat\.?|ft\.?|featuring)\s+/i)[0]
+    .trim();
+}
+
+async function findOfficialMatches(target, detail, deadline) {
   const api = registry[target];
-  if (typeof api?.search !== 'function') return null;
-  const firstArtist = String(detail.artist || '').split(/\s*[/、,，&]\s*/)[0] || '';
+  if (typeof api?.search !== 'function') return [];
   const result = await api.search({
-    query: [detail.title, firstArtist].filter(Boolean).join(' '),
+    query: [detail.title, queryArtist(detail.artist)].filter(Boolean).join(' '),
     kind: 'tracks', offset: 0, deadline,
   });
-  let best = null;
-  for (const track of result?.tracks || []) {
-    const score = scoreOfficialCandidate(detail, track);
-    if (score >= 70 && (!best || score > best.score)) best = { id: String(track.id), score };
-  }
-  return best;
+  return rankOfficialCandidates(detail, result?.tracks || []);
 }
 
-/** 用歌曲原平台的元数据匹配另一平台，再走该平台现有的会员取址与音质校验。 */
-async function tryOtherOfficial({ provider, id, quality, deadline }) {
-  if (remainingMs(deadline) < 2500) return null;
-  const target = provider === 'qq' ? 'netease' : 'qq';
+function definitiveBridgeError(error) {
+  return ['unavailable', 'signIn', 'unsupported'].includes(error?.code);
+}
+
+const officialNoticeProbes = new Map();
+const OFFICIAL_NOTICE_PROBE_MS = 1200;
+const OFFICIAL_PLATFORM_LABEL = { netease: '网易云音乐', qq: 'QQ音乐' };
+const OFFICIAL_LEVEL_LABEL = {
+  '128k': '128k',
+  '192k': '192k',
+  '320k': '320k',
+  standard: '128k',
+  higher: '192k',
+  exhigh: '320k',
+  high: '320k',
+  flac: '无损',
+  flac24bit: 'Hi-Res',
+  lossless: '无损',
+  hires: 'Hi-Res',
+  jyeffect: '音效',
+  sky: 'Sky',
+  master: 'Master',
+  jymaster: 'Master',
+  atmos: 'Atmos',
+  atmos_plus: 'Atmos+',
+  low: '低码率',
+};
+const OFFICIAL_STATIC_SPEC = {
+  master: '192kHz/24bit',
+  jymaster: '192kHz/24bit',
+  jyeffect: '96kHz/24bit',
+  hires: '24bit',
+};
+
+function cleanNoticePart(value, max) {
+  return String(value ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, max);
+}
+
+function officialQualityText(result, audioInfo) {
+  const level = cleanNoticePart(result?.level, 24).toLowerCase();
+  const core = normalizeCoreQuality(result?.quality);
+  const label = (level && OFFICIAL_LEVEL_LABEL[level]) || (core && qualityLabel(core)) ||
+    cleanNoticePart(result?.quality || '', 12) || '官方音质';
+  let spec = formatAudioSpec(audioInfo);
+  if (!spec && level && OFFICIAL_STATIC_SPEC[level]) spec = OFFICIAL_STATIC_SPEC[level];
+  return spec ? label + '·' + spec : label;
+}
+
+async function currentHostTrackId() {
+  try {
+    if (typeof host === 'undefined' || !host.player || typeof host.player.current !== 'function') return null;
+    const state = await host.player.current();
+    const id = state && state.track && state.track.id;
+    return id != null ? String(id) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function officialNoticeText(provider, account, result, audioInfo) {
+  const platform = cleanNoticePart(OFFICIAL_PLATFORM_LABEL[provider] || LABEL[provider] || provider, 12) || '官方平台';
+  const accountName = cleanNoticePart(account?.name || accountStore.current(provider)?.name || '当前账号', 24) || '当前账号';
+  const quality = cleanNoticePart(officialQualityText(result, audioInfo), 32) || '官方音质';
+  return ('来自官方音源·' + platform + '·' + accountName + '·' + quality).slice(0, 120);
+}
+
+async function showOfficialNotice(wanted, text) {
+  try {
+    if (!wanted || !text) return;
+    const mode = currentNoticeMode();
+    if (mode === 'off' || (mode === 'unique' && noticeSeen(wanted))) return;
+    const current = await currentHostTrackId();
+    const live = !current || sameNoticeTrack(current, wanted);
+    if (live) {
+      if (showLiveNotice(wanted, 'official', text)) console.warn('[official-bridge] 提示：' + text);
+      return;
+    }
+    deferNotice(wanted, 'official', text);
+  } catch (_) {}
+}
+
+async function finishOfficialNotice(wanted, provider, account, result) {
+  try {
+    const audioInfo = await luoxue.probeAudioMeta(result?.url, OFFICIAL_NOTICE_PROBE_MS);
+    const text = officialNoticeText(provider, account, result, audioInfo);
+    await showOfficialNotice(wanted, text);
+  } catch (_) {
+  } finally {
+    officialNoticeProbes.delete(wanted);
+  }
+}
+
+async function notifyOfficialBridge(noticeId, provider, account, result) {
+  try {
+    const wanted = String(noticeId || '');
+    if (!wanted) return;
+    const mode = currentNoticeMode();
+    if (mode === 'off') return;
+    if (mode === 'unique' && noticeSeen(wanted)) return;
+    const now = Date.now();
+    for (const [key, at] of officialNoticeProbes) {
+      if (!at || now - at > OFFICIAL_NOTICE_PROBE_MS + 2000) officialNoticeProbes.delete(key);
+    }
+    if (hasPendingNotice(wanted) || officialNoticeProbes.has(wanted)) return;
+    officialNoticeProbes.set(wanted, now);
+    finishOfficialNotice(wanted, provider, account, result);
+  } catch (_) {
+    officialNoticeProbes.delete(String(noticeId || ''));
+  }
+}
+
+function handleTrackStart(trackId) {
+  try {
+    const result = consumeNoticeStart(trackId);
+    if (!result || !result.shown) return;
+    if (result.kind === 'official') {
+      console.warn('[official-bridge] 提示已补发' + (result.source === 'memory' ? '(开播)' : '') + '：' + result.text);
+    } else {
+      console.warn('[luoxue] 命中提示已补发' + (result.source === 'memory' ? '(开播)' : '') + ': ' + result.text +
+        ' (trackId=' + result.trackId + ', storedKey=' + result.storedKey + ')');
+    }
+  } catch (_) { /* 提示失败不影响播放 */ }
+}
+
+function rememberOfficialMatch(key, targetId, accountId = '') {
+  if (!officialMatches.has(key) && officialMatches.size >= OFFICIAL_MATCH_LIMIT) {
+    officialMatches.delete(officialMatches.keys().next().value);
+  }
+  officialMatches.set(key, { targetId, accountId, at: Date.now() });
+}
+
+function accountsForProvider(provider) {
+  const activeId = accountStore.activeId(provider);
+  if (!activeId) return [];
+  return [...accountStore.list(provider)]
+    .filter((account) => account?.id && account.credential && !account.invalid)
+    .sort((a, b) => Number(b.id === activeId) - Number(a.id === activeId)
+      || (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+}
+
+function orderedTryAccounts(accounts, preferredId) {
+  if (!preferredId) return accounts;
+  const at = accounts.findIndex((account) => account?.id === preferredId);
+  if (at <= 0) return accounts;
+  return [accounts[at], ...accounts.slice(0, at), ...accounts.slice(at + 1)];
+}
+
+async function tryStreamAccounts(api, params, accounts, deadline, preferredId = '', label = '') {
+  const ordered = orderedTryAccounts(accounts, preferredId);
+  let firstError = null;
+  let unavailableError = null;
+  let attempts = 0;
+  for (let index = 0; index < ordered.length; index++) {
+    const account = ordered[index];
+    if (remainingMs(deadline) < OFFICIAL_BRIDGE_DEADLINE_MS) break;
+    const failureKey = officialAccountFailureKey(label, params, account);
+    const recentFailure = recentOfficialAccountFailure(failureKey);
+    if (recentFailure) {
+      const skipped = officialAccountSkipError(recentFailure);
+      if (!firstError) firstError = skipped;
+      if (!unavailableError && skipped.code === 'unavailable') unavailableError = skipped;
+      console.warn('[official-bridge] auto ' + label + ' 跳过刚失败的账号：第 ' + (index + 1) + '/' + ordered.length +
+        ' 个（' + skipped.code + '）');
+      continue;
+    }
+    attempts++;
+    const attemptDeadline = Math.min(deadline, Date.now() + OFFICIAL_ACCOUNT_ATTEMPT_MS);
+    try {
+      const payload = account?.credential
+        ? { ...params, deadline: attemptDeadline, credential: account.credential }
+        : { ...params, deadline: attemptDeadline };
+      const result = await api.stream(payload);
+      return { result, account, position: index + 1, attempts, error: null, unavailableError };
+    } catch (e) {
+      rememberOfficialAccountFailure(failureKey, e);
+      if (!firstError) firstError = e;
+      if (!unavailableError && e?.code === 'unavailable') unavailableError = e;
+      console.warn('[official-bridge] auto ' + label + ' 第 ' + (index + 1) + '/' + ordered.length + ' 个账号失败：' + (e?.code || 'failed'));
+      if (e?.code !== 'unavailable' && e?.code !== 'signIn') break;
+    }
+  }
+  return { result: null, account: null, position: 0, attempts, error: firstError, unavailableError };
+}
+
+async function tryAutoOfficial({ provider, id, quality, deadline, noticeId }) {
+  const target = otherProvider(provider);
+  const reserve = enabled() ? Math.min(deadline, Date.now() + OFFICIAL_AUTO_BUDGET_MS) : deadline;
+  let firstError = null;
+  let unavailableError = null;
+
+  const sourceAccounts = accountsForProvider(provider);
+  const sourceTry = await tryStreamAccounts(
+    registry[provider],
+    { id, quality },
+    sourceAccounts.length ? sourceAccounts : [null],
+    reserve,
+    '',
+    provider,
+  );
+  if (sourceTry.result) {
+    const usedAlternateAccount = sourceTry.account
+      && (sourceTry.position > 1 || sourceTry.account.id !== accountStore.activeId(provider));
+    if (usedAlternateAccount) {
+      console.warn('[official-bridge] auto ' + provider + ' 第 ' + sourceTry.position + ' 个账号取址成功');
+      await notifyOfficialBridge(noticeId, provider, sourceTry.account, sourceTry.result);
+    }
+    return { result: sourceTry.result };
+  }
+  firstError = sourceTry.error || firstError;
+  unavailableError = sourceTry.unavailableError || unavailableError;
+  if (!target || remainingMs(reserve) < OFFICIAL_BRIDGE_DEADLINE_MS) {
+    return { result: null, error: firstError, unavailableError };
+  }
+
   const targetApi = registry[target];
+  if (typeof targetApi?.stream !== 'function') return { result: null, error: firstError, unavailableError };
+  const targetHasSaved = accountStore.list(target).length > 0;
+  let targetAccounts = accountsForProvider(target);
+  if (!targetAccounts.length) {
+    if (targetHasSaved || (typeof targetApi.preparePlayback === 'function' && !targetApi.preparePlayback())) {
+      return { result: null, error: firstError, unavailableError };
+    }
+    targetAccounts = [null];
+  }
+
+  const cacheKey = officialMatchKey(provider, target, id);
+  let skipTargetId = '';
+  const cached = officialMatches.get(cacheKey);
+  if (cached) {
+    if (Date.now() - cached.at >= OFFICIAL_MATCH_TTL_MS) {
+      officialMatches.delete(cacheKey);
+    } else {
+      const cachedTry = await tryStreamAccounts(
+        targetApi,
+        { id: cached.targetId, quality },
+        targetAccounts,
+        reserve,
+        cached.accountId,
+        target,
+      );
+      if (cachedTry.result) {
+        rememberOfficialMatch(cacheKey, cached.targetId, cachedTry.account?.id || '');
+        console.warn('[official-bridge] 使用缓存匹配：' + cacheKey + ' → ' + target + ':' + cached.targetId);
+        await notifyOfficialBridge(noticeId, target, cachedTry.account || accountStore.current(target), cachedTry.result);
+        return { result: cachedTry.result };
+      }
+      skipTargetId = cached.targetId;
+      firstError = firstError || cachedTry.error;
+      unavailableError = unavailableError || cachedTry.unavailableError;
+      if (cachedTry.unavailableError || ['signIn', 'unsupported'].includes(cachedTry.error?.code)) {
+        officialMatches.delete(cacheKey);
+        console.warn('[official-bridge] 缓存匹配失效，已淘汰：' + cacheKey + ' → ' + target + ':' + cached.targetId);
+      }
+    }
+  }
+
+  if (remainingMs(reserve) < OFFICIAL_BRIDGE_DEADLINE_MS) {
+    return { result: null, error: firstError, unavailableError };
+  }
+  const detail = await describe(provider, id, reserve).catch(() => null);
+  if (!detail?.title) return { result: null, error: firstError, unavailableError };
+  if (remainingMs(reserve) < OFFICIAL_BRIDGE_DEADLINE_MS) {
+    return { result: null, error: firstError, unavailableError };
+  }
+
+  console.warn('[official-bridge] auto 跨平台检索：' + provider + ':' + id + ' → ' + target);
+  let matches = [];
+  try {
+    matches = await findOfficialMatches(target, detail, reserve);
+  } catch (e) {
+    firstError = firstError || e;
+    if (!unavailableError && e?.code === 'unavailable') unavailableError = e;
+    return { result: null, error: firstError, unavailableError };
+  }
+  if (skipTargetId) matches = matches.filter((match) => match.id !== skipTargetId);
+  if (!matches.length) {
+    console.warn('[official-bridge] 未找到高置信度匹配：' + detail.title + ' / ' + detail.artist);
+    return { result: null, error: firstError, unavailableError };
+  }
+
+  for (const match of matches) {
+    if (remainingMs(reserve) < OFFICIAL_BRIDGE_DEADLINE_MS) break;
+    const targetTry = await tryStreamAccounts(
+      targetApi,
+      { id: match.id, quality },
+      targetAccounts,
+      reserve,
+      '',
+      target,
+    );
+    if (targetTry.result) {
+      rememberOfficialMatch(cacheKey, match.id, targetTry.account?.id || '');
+      const accountNote = targetTry.account ? '，第 ' + targetTry.position + ' 个账号' : '';
+      console.warn('[official-bridge] ' + detail.title + '：' + cacheKey + ' → ' + target + ':' + match.id +
+        '（匹配分 ' + match.score + accountNote + '）');
+      await notifyOfficialBridge(noticeId, target, targetTry.account || accountStore.current(target), targetTry.result);
+      return { result: targetTry.result };
+    }
+    firstError = firstError || targetTry.error;
+    unavailableError = unavailableError || targetTry.unavailableError;
+    if (targetTry.error?.code === 'signIn' || targetTry.error?.code === 'unsupported') break;
+  }
+  return { result: null, error: firstError, unavailableError };
+}
+
+/** 用歌曲原平台的元数据匹配目标平台，再走该平台现有的会员取址与音质校验。 */
+async function tryOtherOfficial({ provider, target, id, quality, deadline, noticeId }) {
+  if (remainingMs(deadline) < 2500) return null;
+  if (!PROVIDERS.includes(target) || target === provider) return null;
+  const targetApi = registry[target];
+  if (typeof targetApi?.stream !== 'function') return null;
   if (typeof targetApi.preparePlayback === 'function' && !targetApi.preparePlayback()) return null;
 
-  const cacheKey = provider + ':' + id;
+  const cacheKey = officialMatchKey(provider, target, id);
   const cached = officialMatches.get(cacheKey);
-  if (cached && Date.now() - cached.at < OFFICIAL_MATCH_TTL_MS) {
-    console.warn('[official-bridge] 使用缓存匹配：' + cacheKey + ' → ' + target + ':' + cached.targetId);
-    return targetApi.stream({ id: cached.targetId, quality, deadline });
+  if (cached) {
+    if (Date.now() - cached.at >= OFFICIAL_MATCH_TTL_MS) {
+      officialMatches.delete(cacheKey);
+    } else {
+      try {
+        console.warn('[official-bridge] 使用缓存匹配：' + cacheKey + ' → ' + target + ':' + cached.targetId);
+        const result = await targetApi.stream({ id: cached.targetId, quality, deadline });
+        await notifyOfficialBridge(noticeId, target, accountStore.current(target), result);
+        return result;
+      } catch (e) {
+        if (!definitiveBridgeError(e)) throw e;
+        officialMatches.delete(cacheKey);
+        console.warn('[official-bridge] 缓存匹配失效，已淘汰：' + cacheKey + ' → ' + target + ':' + cached.targetId + '（' + (e?.message || e) + '）');
+        if (e?.code !== 'unavailable') throw e;
+      }
+    }
   }
-  if (cached) officialMatches.delete(cacheKey);
 
+  if (remainingMs(deadline) < OFFICIAL_BRIDGE_DEADLINE_MS) return null;
   const detail = await describe(provider, id, deadline);
   if (!detail?.title) return null;
-  const match = await findOfficialMatch(provider, detail, deadline);
-  if (!match) {
+  if (remainingMs(deadline) < OFFICIAL_BRIDGE_DEADLINE_MS) return null;
+  const matches = await findOfficialMatches(target, detail, deadline);
+  if (!matches.length) {
     console.warn('[official-bridge] 未找到高置信度匹配：' + detail.title + ' / ' + detail.artist);
     return null;
   }
-  const result = await targetApi.stream({ id: match.id, quality, deadline });
-  // 只有成功取址才缓存；无版权/会员限制不应把失败结果固定七天。
-  if (officialMatches.size >= 300) officialMatches.delete(officialMatches.keys().next().value);
-  officialMatches.set(cacheKey, { targetId: match.id, at: Date.now() });
-  console.warn('[official-bridge] ' + detail.title + '：' + cacheKey + ' → ' + target + ':' + match.id +
-    '（匹配分 ' + match.score + '）');
-  return result;
+
+  let lastError = null;
+  for (const match of matches) {
+    if (remainingMs(deadline) < OFFICIAL_BRIDGE_DEADLINE_MS) break;
+    try {
+      const result = await targetApi.stream({ id: match.id, quality, deadline });
+      rememberOfficialMatch(cacheKey, match.id, accountStore.activeId(target) || '');
+      console.warn('[official-bridge] ' + detail.title + '：' + cacheKey + ' → ' + target + ':' + match.id +
+        '（匹配分 ' + match.score + '）');
+      await notifyOfficialBridge(noticeId, target, accountStore.current(target), result);
+      return result;
+    } catch (e) {
+      lastError = e;
+      if (e?.code !== 'unavailable') break;
+    }
+  }
+  if (lastError) throw lastError;
+  return null;
 }
 
 /**
@@ -945,25 +1289,43 @@ async function tryOtherOfficial({ provider, id, quality, deadline }) {
  */
 export async function stream({ id: value, quality = 'high' }) {
   const { provider, api, id } = target(value);
+  const noticeId = value;
   // 全局截止时间：官方取址与洛雪回落共用同一份墙钟预算，慢网络快速失败而不是久等到宿主的 60 秒调用上限
   const deadline = enterCallBudget(HOST_STREAM_BUDGET_MS);
   const startedAt = deadline - HOST_STREAM_BUDGET_MS;
-  // 「使用平台」决定官方取址优先级；歌曲 id 仍保留原平台身份。
-  const bridgeOn = officialBridgeEnabled();
-  const preferred = bridgeOn ? (effectiveProvider() || provider) : provider;
-  const tryBridge = async (budget) => {
-    if (!bridgeOn) return null;
+  // 歌曲 id 保留原平台身份；官方音源策略决定是否跨平台借用音频。
+  const bridgeMode = officialBridgeMode();
+  if (bridgeMode === 'auto' && !String(id).startsWith('podcast-program:')) {
+    const auto = await tryAutoOfficial({ provider, id, quality, deadline, noticeId }).catch((e) => ({
+      result: null, error: e, unavailableError: null,
+    }));
+    if (auto?.result) return { ...auto.result, url: auto.result.url };
+    const failure = auto?.unavailableError || auto?.error;
+    if (!failure) throw Object.assign(new Error(t('无法从官方音源取址')), { code: 'unavailable' });
+    if (!enabled() || failure.code !== 'unavailable') throw failure;
+    const officialError = failure.message || '';
+    const direct = await tryLuoxueWithId(provider, id, quality, officialError, deadline, startedAt).catch(async (err) => {
+      await luoxue.notifyFinalFailure({ trackId: value }, (err && err.message) || officialError);
+      return null;
+    });
+    if (direct) return direct;
+    throw failure;
+  }
+  const bridgeProvider = officialBridgeProvider();
+  const fallbackTarget = otherProvider(provider);
+  const preferPlatformFirst = bridgeMode === 'prefer' && bridgeProvider !== provider;
+  const tryBridge = async (budget, target) => {
+    if (bridgeMode === 'off' || !target) return null;
     try {
-      return await tryOtherOfficial({ provider, id, quality, deadline: budget });
+      return await tryOtherOfficial({ provider, target, id, quality, deadline: budget, noticeId });
     } catch (e) {
-      console.warn('[official-bridge] 另一平台官方取址失败：' + (e?.message || e));
+      console.warn('[official-bridge] ' + target + ' 官方取址失败：' + (e?.message || e));
       return null;
     }
   };
 
-  // 主平台不是歌曲来源时，先匹配到主平台，并给原平台官方链路留出剩余时间。
-  if (preferred !== provider) {
-    const bridged = await tryBridge(Math.min(deadline, Date.now() + 8000));
+  if (preferPlatformFirst) {
+    const bridged = await tryBridge(Math.min(deadline, Date.now() + 8000), bridgeProvider);
     if (bridged) return { ...bridged, url: bridged.url };
   }
 
@@ -973,8 +1335,10 @@ export async function stream({ id: value, quality = 'high' }) {
   } catch (e) {
     // 播客节目没有可替代的第三方音源，失败直接返回。
     if (String(id).startsWith('podcast-program:')) throw e;
-    if (preferred === provider && (e?.code === 'unavailable' || e?.code === 'signIn')) {
-      const bridged = await tryBridge(deadline);
+    const bridgeOnSourceFailure = bridgeMode === 'fallback'
+      || (bridgeMode === 'prefer' && !preferPlatformFirst);
+    if (bridgeOnSourceFailure && (e?.code === 'unavailable' || e?.code === 'signIn')) {
+      const bridged = await tryBridge(deadline, fallbackTarget);
       if (bridged) return { ...bridged, url: bridged.url };
     }
     if (!enabled() || e?.code !== 'unavailable') throw e;
@@ -1051,10 +1415,14 @@ export async function stream({ id: value, quality = 'high' }) {
   }
 }
 
-/** 预取歌曲真正开始播放时补发命中提示；前台取址不依赖这里。 */
-export function playback({ track } = {}) {
+/** 预取歌曲真正开始播放时补发命中提示；暂停、恢复与拖动进度不算新开播。 */
+export function playback({ track, playing, position } = {}) {
   if (!track || track.id == null) return;
+  if (playing === false || playing === 0) return;
+  const pos = Number(position);
+  if (position != null && Number.isFinite(pos) && pos > 1500) return;
   luoxue.consumePendingHit(track.id);
+  handleTrackStart(track.id);
 }
 
 function eventTarget(track) {
@@ -1066,6 +1434,7 @@ function eventTarget(track) {
 }
 
 export async function nowPlaying({ track } = {}) {
+  if (track && track.id != null) handleTrackStart(track.id);
   enterCallBudget();
   const target = eventTarget(track);
   if (!target || typeof target.api.nowPlaying !== "function") return;
