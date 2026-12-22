@@ -9,7 +9,7 @@ import { normalizeQualityMode, qualityModeBand, normalizeCoreQuality, qualityLab
 import * as accountStore from './shared/accounts.js';
 import { t } from './shared/i18n.js';
 import { isConsoleAlive, setConsoleAlive } from './shared/console-state.js';
-import { HOST_STREAM_BUDGET_MS, HOST_CALL_BUDGET_MS, enterCallBudget } from './shared/deadline.js';
+import { HOST_STREAM_BUDGET_MS, HOST_CALL_BUDGET_MS, enterCallBudget, remainingMs } from './shared/deadline.js';
 import { credGet } from './shared/credential-store.js';
 import * as luoxue from './shared/luoxue.js';
 // 副作用导入：模块加载时把 Web 控制台拉起来，宿主关插件它就跟着结束
@@ -54,6 +54,17 @@ const enabled = () => {
   if (raw === false || raw === 0 || raw === 'false' || raw === '0') return false;
   return true;
 };
+
+/** 官方音源开关：开启后才在两个平台的官方账号之间跨平台匹配取址；默认关闭，保持原有行为。 */
+function officialBridgeEnabled() {
+  try {
+    if (typeof host === 'undefined' || typeof host.setting !== 'function') return false;
+    const raw = host.setting('officialBridge');
+    return raw === true || raw === 1 || raw === 'true' || raw === '1' || raw === 'on';
+  } catch (_) {
+    return false;
+  }
+}
 
 function readQuality(provider, fallback = '') {
   try {
@@ -818,6 +829,116 @@ export async function dislike({ id: value, station: stationId } = {}) {
   return api.dislike({ id, station: stationId });
 }
 
+// 只缓存跨平台歌曲编号，不缓存会过期的播放地址；最多保留 300 首。
+const officialMatches = new Map();
+const OFFICIAL_MATCH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function normalizeMatchText(value) {
+  return String(value || '').toLowerCase()
+    .replace(/[（(\[【][^）)\]】]*[）)\]】]/g, ' ')
+    .replace(/(?:\blive\b|\bremix\b|\bacoustic\b|\bdemo\b|\bcover\b|\binstrumental\b|\bkaraoke\b|\bdj\b)/g, ' ')
+    .replace(/(?:现场版?|演唱会|混音版?|原声版?|伴奏|纯音乐|翻唱)/g, ' ')
+    .replace(/[^a-z0-9\u3400-\u9fff]+/g, '');
+}
+
+function versionKinds(title) {
+  const text = String(title || '').toLowerCase();
+  const kinds = new Set();
+  const patterns = [
+    ['live', /(live|现场|演唱會|演唱会)/],
+    ['remix', /(remix|混音)/],
+    ['acoustic', /(acoustic|unplugged|不插电|原声版)/],
+    ['demo', /\bdemo\b/],
+    ['cover', /(cover|翻唱)/],
+    ['instrumental', /(instrumental|karaoke|off\s*vocal|伴奏|纯音乐|純音樂)/],
+    ['dj', /(?:^|[^a-z])dj(?:[^a-z]|$)/],
+  ];
+  for (const [kind, pattern] of patterns) if (pattern.test(text)) kinds.add(kind);
+  return kinds;
+}
+
+function sameVersion(a, b) {
+  const left = versionKinds(a);
+  const right = versionKinds(b);
+  return left.size === right.size && [...left].every((kind) => right.has(kind));
+}
+
+function artistMatches(artist, track) {
+  const names = String(artist || '').split(/\s*[/、,，&]\s*/).map(normalizeMatchText).filter(Boolean);
+  const candidates = (track?.artists || []).map((item) => normalizeMatchText(item?.name)).filter(Boolean);
+  return names.some((a) => candidates.some((b) => a === b ||
+    (a.length >= 2 && b.length >= 2 && (a.includes(b) || b.includes(a)))));
+}
+
+/** 只接受歌名、歌手、版本和时长都足够一致的候选，避免播成翻唱或现场版。 */
+function scoreOfficialCandidate(detail, track) {
+  if (!track?.id || !sameVersion(detail.title, track.name) || !artistMatches(detail.artist, track)) return -1;
+  const title = normalizeMatchText(detail.title);
+  const candidateTitle = normalizeMatchText(track.name);
+  if (!title || title !== candidateTitle) return -1;
+
+  let score = 80; // 歌名与歌手均已匹配
+  const duration = Number(detail.duration) || 0;
+  const candidateDuration = (Number(track.duration) || 0) / 1000;
+  if (duration > 10 && candidateDuration > 10) {
+    const gap = Math.abs(duration - candidateDuration);
+    if (gap > Math.max(5, duration * 0.03)) return -1;
+    score += gap <= 5 ? 20 : 12;
+  } else {
+    // 缺少可靠时长时只保留高置信度歌名/歌手匹配，不额外放行近似标题。
+    score += 10;
+  }
+  return score;
+}
+
+async function findOfficialMatch(source, detail, deadline) {
+  const target = source === 'qq' ? 'netease' : 'qq';
+  const api = registry[target];
+  if (typeof api?.search !== 'function') return null;
+  const firstArtist = String(detail.artist || '').split(/\s*[/、,，&]\s*/)[0] || '';
+  const result = await api.search({
+    query: [detail.title, firstArtist].filter(Boolean).join(' '),
+    kind: 'tracks', offset: 0, deadline,
+  });
+  let best = null;
+  for (const track of result?.tracks || []) {
+    const score = scoreOfficialCandidate(detail, track);
+    if (score >= 70 && (!best || score > best.score)) best = { id: String(track.id), score };
+  }
+  return best;
+}
+
+/** 用歌曲原平台的元数据匹配另一平台，再走该平台现有的会员取址与音质校验。 */
+async function tryOtherOfficial({ provider, id, quality, deadline }) {
+  if (remainingMs(deadline) < 2500) return null;
+  const target = provider === 'qq' ? 'netease' : 'qq';
+  const targetApi = registry[target];
+  if (typeof targetApi.preparePlayback === 'function' && !targetApi.preparePlayback()) return null;
+
+  const cacheKey = provider + ':' + id;
+  const cached = officialMatches.get(cacheKey);
+  if (cached && Date.now() - cached.at < OFFICIAL_MATCH_TTL_MS) {
+    console.warn('[official-bridge] 使用缓存匹配：' + cacheKey + ' → ' + target + ':' + cached.targetId);
+    return targetApi.stream({ id: cached.targetId, quality, deadline });
+  }
+  if (cached) officialMatches.delete(cacheKey);
+
+  const detail = await describe(provider, id, deadline);
+  if (!detail?.title) return null;
+  const match = await findOfficialMatch(provider, detail, deadline);
+  if (!match) {
+    console.warn('[official-bridge] 未找到高置信度匹配：' + detail.title + ' / ' + detail.artist);
+    return null;
+  }
+  const result = await targetApi.stream({ id: match.id, quality, deadline });
+  // 只有成功取址才缓存；无版权/会员限制不应把失败结果固定七天。
+  if (officialMatches.size >= 300) officialMatches.delete(officialMatches.keys().next().value);
+  officialMatches.set(cacheKey, { targetId: match.id, at: Date.now() });
+  console.warn('[official-bridge] ' + detail.title + '：' + cacheKey + ' → ' + target + ':' + match.id +
+    '（匹配分 ' + match.score + '）');
+  return result;
+}
+
 /**
  * 播放：先走官方链路，官方判为 unavailable 时才回落第三方。
  * 回落失败仍然抛原始错误，让用户看到「需要会员」而不是「未知错误」。
@@ -827,12 +948,35 @@ export async function stream({ id: value, quality = 'high' }) {
   // 全局截止时间：官方取址与洛雪回落共用同一份墙钟预算，慢网络快速失败而不是久等到宿主的 60 秒调用上限
   const deadline = enterCallBudget(HOST_STREAM_BUDGET_MS);
   const startedAt = deadline - HOST_STREAM_BUDGET_MS;
+  // 「使用平台」决定官方取址优先级；歌曲 id 仍保留原平台身份。
+  const bridgeOn = officialBridgeEnabled();
+  const preferred = bridgeOn ? (effectiveProvider() || provider) : provider;
+  const tryBridge = async (budget) => {
+    if (!bridgeOn) return null;
+    try {
+      return await tryOtherOfficial({ provider, id, quality, deadline: budget });
+    } catch (e) {
+      console.warn('[official-bridge] 另一平台官方取址失败：' + (e?.message || e));
+      return null;
+    }
+  };
+
+  // 主平台不是歌曲来源时，先匹配到主平台，并给原平台官方链路留出剩余时间。
+  if (preferred !== provider) {
+    const bridged = await tryBridge(Math.min(deadline, Date.now() + 8000));
+    if (bridged) return { ...bridged, url: bridged.url };
+  }
+
   try {
     const result = await api.stream({ id, quality, deadline });
     return { ...result, url: result.url };
   } catch (e) {
     // 播客节目没有可替代的第三方音源，失败直接返回。
     if (String(id).startsWith('podcast-program:')) throw e;
+    if (preferred === provider && (e?.code === 'unavailable' || e?.code === 'signIn')) {
+      const bridged = await tryBridge(deadline);
+      if (bridged) return { ...bridged, url: bridged.url };
+    }
     if (!enabled() || e?.code !== 'unavailable') throw e;
 
     // 先用官方 ID 问第三方音源：当前平台有这首歌的 ID，

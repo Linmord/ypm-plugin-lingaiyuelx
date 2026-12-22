@@ -1324,6 +1324,11 @@ function settingsBlock(settings) {
     '<select data-set="quality">' +
       [['auto_best', '自动'], ['lossless', '无损'], ['high', '高音质 320k'], ['standard', '标准 128k']].map(([value, label]) =>
         '<option value="' + value + '"' + (quality === value ? ' selected' : '') + '>' + label + '</option>').join('') + '</select>');
+  const officialOn = settings.officialBridge === true || settings.officialBridge === 1 || settings.officialBridge === 'true' || settings.officialBridge === '1' || settings.officialBridge === 'on';
+  html += settingRow('官方音源', '开启后，歌曲优先用「使用平台」的音源，拿不到音频时，匹配其他官方平台音源。官方音源与登录账号一致，开启后优先级大于洛雪音源',
+    '<select data-set="officialBridge">' +
+      '<option value="false"' + (!officialOn ? ' selected' : '') + '>关闭</option>' +
+      '<option value="true"' + (officialOn ? ' selected' : '') + '>开启</option></select>');
   const fallbackOn = settings.fallback !== false && settings.fallback !== 'false' && settings.fallback !== '0';
   html += settingRow('洛雪音源', '官方拿不到音频时，用导入的洛雪音源取址',
     '<select data-set="fallback">' +

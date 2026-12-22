@@ -70,12 +70,12 @@ function searchItems(body, kind) {
   return [];
 }
 
-async function searchOnce({ query = '', kind = 'tracks', offset = 0 }) {
+async function searchOnce({ query = '', kind = 'tracks', offset = 0, deadline }) {
   const types = { tracks: 0, artists: 1, albums: 2, playlists: 3 };
   if (!(kind in types)) fail('unsupported', '不支持这种搜索类型');
   if (!query.trim()) return { [kind]: [], more: false };
   const start = offsetOf(offset);
-  const data = await cgi('music.search.SearchCgiService', 'DoSearchForQQMusicMobile', { query: query.trim(), search_type: types[kind], num_per_page: PAGE, page_num: Math.floor(start / PAGE) + 1, search_id: String(Date.now()) + '0', highlight: 0 }, { platform: 'desktop' });
+  const data = await cgi('music.search.SearchCgiService', 'DoSearchForQQMusicMobile', { query: query.trim(), search_type: types[kind], num_per_page: PAGE, page_num: Math.floor(start / PAGE) + 1, search_id: String(Date.now()) + '0', highlight: 0 }, { platform: 'desktop', timeoutMs: remainingMs(deadline) });
   const body = data.body || data;
   const items = searchItems(body, kind);
   const map = { tracks: mapTracks, albums: mapAlbums, artists: mapArtists, playlists: mapPlaylists }[kind];
@@ -84,10 +84,10 @@ async function searchOnce({ query = '', kind = 'tracks', offset = 0 }) {
   return { [kind]: mapped, total, more: start + mapped.length < total && mapped.length > 0 };
 }
 
-export async function search({ query = '', kind = 'tracks', offset = 0 } = {}) {
+export async function search({ query = '', kind = 'tracks', offset = 0, deadline } = {}) {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await searchOnce({ query, kind, offset });
+      return await searchOnce({ query, kind, offset, deadline });
     } catch (error) {
       if (attempt >= 4 || error?.businessCode !== 2001) throw error;
       await sleep(300);
