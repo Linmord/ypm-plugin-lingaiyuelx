@@ -1308,6 +1308,12 @@ function settingRow(label, help, control) {
   return '<div class="setting"><div class="label"><div>' + esc(label) + '</div>' + (help ? '<div class="help">' + esc(help) + '</div>' : '') + '</div>' + control + '</div>';
 }
 
+function settingEnabled(value, defaultValue = true) {
+  if (value === undefined || value === null) return defaultValue;
+  if (value === false || value === 0) return false;
+  return !['', '0', 'false', 'off', 'no'].includes(String(value).trim().toLowerCase());
+}
+
 function settingsBlock(settings) {
   let html = '';
   const platform = settings.activeProvider === 'qq' ? 'qq' : 'netease';
@@ -1347,7 +1353,7 @@ function settingsBlock(settings) {
     '<select data-set="noticeMode">' +
         [['every', '每次播放'], ['unique', '首次播放'], ['off', '不提示']].map(([value, label]) =>
         '<option value="' + value + '"' + (noticeMode === value ? ' selected' : '') + '>' + label + '</option>').join('') + '</select>');
-  const fallbackOn = settings.fallback !== false && settings.fallback !== 'false' && settings.fallback !== '0';
+  const fallbackOn = settingEnabled(settings.fallback);
   html += settingRow('洛雪音源', '官方拿不到音频时，用导入的洛雪音源取址',
     '<select data-set="fallback">' +
       '<option value="false"' + (!fallbackOn ? ' selected' : '') + '>关闭</option>' +

@@ -13,6 +13,7 @@ import { HOST_STREAM_BUDGET_MS, enterCallBudget, remainingMs } from './shared/de
 import { credGet } from './shared/credential-store.js';
 import * as luoxue from './shared/luoxue.js';
 import { rankOfficialCandidates } from './shared/official-match.js';
+import { fallbackEnabled } from './shared/policy.js';
 import {
   currentNoticeMode, noticeSeen, hasPendingNotice, deferNotice,
   showLiveNotice, consumeNoticeStart, sameNoticeTrack,
@@ -69,12 +70,7 @@ function honorClear() {
   store.set('shownProvider', '');
   console.warn('[multisource] 已清除全部登录凭据，请手动关闭「清除全部登录」开关');
 }
-const enabled = () => {
-  if (typeof host === 'undefined' || typeof host.setting !== 'function') return true;
-  const raw = host.setting('fallback');
-  if (raw === false || raw === 0 || raw === 'false' || raw === '0') return false;
-  return true;
-};
+const enabled = fallbackEnabled;
 
 /** 官方音源策略：off 关闭，auto 逐账号尝试，fallback 仅在源平台官方失败时借用，prefer 优先尝试指定平台官方。 */
 function officialBridgeMode() {
