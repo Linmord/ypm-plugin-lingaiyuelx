@@ -263,12 +263,13 @@ function invalidatePlaylistData(rawId) {
   invalidateCache('library/playlists', `playlist/${rawId}`);
 }
 
-// 从 GetPlaylistByUin 结果中按 tid 精确匹配，找不到再按 dirid 兜底，绝不把两个命名空间混在一个 OR 里。
-function findCreatedPlaylist(created, raw) {
+// 从 GetPlaylistByUin 结果中按 tid 精确匹配；读路径可再按 dirid 兜底，
+// 写路径（tidOnly）严禁按 dirid 匹配，避免外部传入的陈旧 tid 撞上另一歌单的 dirid。
+function findCreatedPlaylist(created, raw, { tidOnly = false } = {}) {
   const rawId = String(raw ?? '');
   const byTid = created.find((item) => [item.tid, item.disstid, item.dissid]
     .some((candidate) => String(candidate ?? '') === rawId));
-  if (byTid) return byTid;
+  if (byTid || tidOnly) return byTid || null;
   return created.find((item) => String(item.dirid ?? item.dirId ?? '') === rawId) || null;
 }
 // 打开歌单时记下远端曲目 MID 顺序，排序前据此校验顺序是否被别处改动。
@@ -584,18 +585,16 @@ export async function playlist({ id }) {
   // 因此以当前账号的 GetPlaylistByUin 自建列表为 mine 的主要依据，避免宿主 ownPlaylist
   // 误判为 false 而隐藏拖拽/编辑入口。
   let createdMatch = null;
-  let createdError = null;
   if (signedIn()) {
     try {
       createdMatch = findCreatedPlaylist(await fetchCreatedPlaylists(currentCredential()), raw);
-    } catch (e) {
-      createdError = e;
+    } catch (_) {
+      // 自建列表拉取失败时保守判非自建，写入口还有 GetPlaylistByUin 二次白名单。
     }
   }
   const createdDirId = createdMatch ? Number(createdMatch.dirid ?? createdMatch.dirId) : NaN;
   const effectiveDirId = Number(info.dirid) || createdDirId || 0;
-  const mine = Boolean(createdMatch) || effectiveDirId === 201 ||
-    Boolean(createdError && Number(info.owndir) === 1);
+  const mine = Boolean(createdMatch) || effectiveDirId === 201;
   const fixed = specialDir(effectiveDirId);
   const displayId = createdMatch?.tid && String(createdMatch.tid) !== String(playlistId)
     ? String(createdMatch.tid) : String(playlistId);
@@ -615,7 +614,8 @@ export async function playlist({ id }) {
 async function resolveOwnedPlaylist(value, credential, { allowLiked = false, unsupportedMessage = '这个歌单不支持这个操作' } = {}) {
   const rawId = String(numeric(value));
   const created = await fetchCreatedPlaylists(credential, { cache: false });
-  const match = findCreatedPlaylist(created, rawId);
+  // 五个写入口对外 id 统一是 tid，严格只按 tid 匹配，禁止 dirid 回退。
+  const match = findCreatedPlaylist(created, rawId, { tidOnly: true });
   if (!match && allowLiked && rawId === '201') {
     return { rawId, dirId: 201, tid: 0, liked: true };
   }
@@ -674,7 +674,11 @@ export async function movePlaylistTrack({ id: value, from, to } = {}) {
       const detail = data?.cdlist?.[0] || data || {};
       // P1-2：核对返回体归属，避免 dirid/disstid 解析落到别的歌单时把曲目顺序写到目标目录。
       const dirinfo = detail.dirinfo || {};
-      if (dirinfo.dirid !== undefined && Number(dirinfo.dirid) !== dirId) {
+      // fail-closed：归属标识全无时视为归属不明，拒绝提交全量顺序。
+      const hasDirId = dirinfo.dirid !== undefined;
+      const hasTid = dirinfo.id !== undefined || detail.disstid !== undefined;
+      if (!page && !hasDirId && !hasTid) fail('unavailable', 'QQ 音乐返回的歌单与目标不一致');
+      if (hasDirId && Number(dirinfo.dirid) !== dirId) {
         fail('unavailable', 'QQ 音乐返回的歌单与目标不一致');
       }
       const returnedTid = dirinfo.id ?? detail.disstid;
@@ -773,25 +777,18 @@ export async function renamePlaylist({ id: value, name } = {}) {
     const credential = currentCredential();
     const { dirId } = await resolveOwnedPlaylist(rawId, credential);
     if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
-    // EditPlaylist 是整包覆盖资料：必须读到原资料并核对 dirid，避免清空封面/简介。
+    // EditPlaylist 只改名字（mask:1，真机实测 retCode:0）：不提交封面/简介/标签/公开状态，
+    // 避免字段名不匹配或 dir_show=0 被吞成公开；仍先读详情核对归属防止写错歌单。
     const detail = await cgi('music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', {
       dirid: dirId, optype: 3, tag: 1, userinfo: 0, pic_dpi: 300,
     }, { session: credential });
     if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
     const dirinfo = detail?.dirinfo || detail;
     if (!dirinfo || Number(dirinfo.dirid) !== dirId) fail('unavailable', 'QQ 音乐未返回这个歌单');
-    const tags = model.list(dirinfo.tag)
-      .map((tag) => Number(tag?.id ?? tag))
-      .filter((tagId) => Number.isSafeInteger(tagId) && tagId > 0);
     await playlistWriteCgi('music.musicasset.PlaylistBaseWrite', 'EditPlaylist', {
       dirId,
-      mask: 95,
+      mask: 1,
       dirNewName: title,
-      dirNewDesc: dirinfo.desc || '',
-      dirNewPicUrl: dirinfo.picurl || '',
-      dirNewPicUrl2: dirinfo.picurl2 || '',
-      dirNewtaglist: tags.join(','),
-      dirShow: Number(dirinfo.dir_show) || 1,
     }, credential);
     if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
     invalidatePlaylistData(rawId);

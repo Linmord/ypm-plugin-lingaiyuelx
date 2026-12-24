@@ -191,6 +191,7 @@ await runCase('CgiGetDiss 首页 dirinfo.dirid / id / disstid 与目标不符 �
     { dirinfo: { id: TID, dirid: 99999 } },
     { dirinfo: { id: 888888, dirid: DIR_ID } },
     { disstid: '888888', dirinfo: { id: TID, dirid: DIR_ID } },
+    { dirinfo: {} }, // 归属标识全无 → fail-closed
   ]) {
     reset(OWNER);
     handler = async (call) => {
@@ -252,7 +253,7 @@ await runCase('createPlaylist：空名拒绝、成功返回干净名字与裸 ti
   await assert.rejects(() => createPlaylist({ name: '不存在歌单' }), (e) => e.code === 'unavailable' && /没建成/.test(e.message));
 });
 
-await runCase('renamePlaylist：非自建/201 拒绝、读不到原资料中止、正常发 mask:95 整包资料', async () => {
+await runCase('renamePlaylist：非自建/201 拒绝、读不到原资料中止、只发 mask:1 改名不动资料', async () => {
   reset(OWNER);
   let dirinfo = null;
   handler = async (call) => {
@@ -276,24 +277,41 @@ await runCase('renamePlaylist：非自建/201 拒绝、读不到原资料中止�
   );
   assert.equal(writes().length, 0, '读不到原 dirinfo 时禁止 EditPlaylist 覆盖资料');
 
+  // dir_show:0（私密）时只发名字 mask:1，绝不携带 dirShow 把私密改成公开，也不动封面/简介/标签。
   dirinfo = {
     dirid: DIR_ID, title: '旧名', desc: '原简介', picurl: 'https://y.qq.com/old.jpg',
-    picurl2: 'https://y.qq.com/old2.jpg', dir_show: 2, tag: [{ id: 3 }, { id: 0 }],
+    picurl2: 'https://y.qq.com/old2.jpg', dir_show: 0, tag: [{ id: 3 }, { id: 0 }],
   };
   await renamePlaylist({ id: String(TID), name: '新名' });
   const edit = writesOf('EditPlaylist');
   assert.equal(edit.length, 1);
   assert.deepEqual(edit[0].param, {
     dirId: DIR_ID,
-    mask: 95,
+    mask: 1,
     dirNewName: '新名',
-    dirNewDesc: '原简介',
-    dirNewPicUrl: 'https://y.qq.com/old.jpg',
-    dirNewPicUrl2: 'https://y.qq.com/old2.jpg',
-    dirNewtaglist: '3',
-    dirShow: 2,
   });
   assert.ok(invalidated.some((x) => x.includes('library/playlists')));
+});
+
+await runCase('写路径严格只按 tid 匹配：等于另一歌单 dirid 的陈旧 id 必须拒绝且零写请求（P1-1b）', async () => {
+  reset(OWNER);
+  handler = async (call) => {
+    if (call.channel === 'cgi' && call.method === 'GetPlaylistByUin') {
+      return cgiResult({ v_playlist: createdPlaylists() });
+    }
+    if (call.channel === 'cgi' && call.method === 'uniform_get_Dissinfo') {
+      return cgiResult({ dirinfo: { dirid: DIR_ID } });
+    }
+    if (call.channel === 'write') return writeResult();
+    return cgiResult({});
+  };
+  // DIR_ID=1 是自建歌单的 dirid，但不是任何歌单的 tid。
+  await assert.rejects(() => deletePlaylist({ id: String(DIR_ID) }), (e) => e.code === 'unsupported');
+  await assert.rejects(() => renamePlaylist({ id: String(DIR_ID), name: '新名' }), (e) => e.code === 'unsupported');
+  await assert.rejects(() => movePlaylistTrack({ id: String(DIR_ID), from: 0, to: 1 }), (e) => e.code === 'unsupported');
+  await assert.rejects(() => addToPlaylist({ id: String(DIR_ID), trackIds: ['nA'] }), (e) => e.code === 'unsupported');
+  await assert.rejects(() => removeFromPlaylist({ id: String(DIR_ID), trackIds: ['nA'] }), (e) => e.code === 'unsupported');
+  assert.equal(writes().length, 0, '按 dirid 撞号不得发出任何写请求');
 });
 
 await runCase('deletePlaylist：201 与收藏歌单拒绝零写，自建发送 DelPlaylist { dirId }', async () => {

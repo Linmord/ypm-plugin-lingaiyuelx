@@ -135,8 +135,12 @@ function installRoutes({ rows, created = createdPlaylists(), total = rows.length
       const begin = Number(call.param?.song_begin || 0);
       const size = Number(call.param?.song_num || 300);
       if (begin === 0) state.songBeginCalls++;
+      const requestedTid = Number(call.param?.disstid);
+      const matched = state.created.find((item) => Number(item.tid) === requestedTid);
       return cgiResult({
         cdlist: [{
+          disstid: String(requestedTid),
+          dirinfo: { id: requestedTid, dirid: Number(matched?.dirid ?? matched?.dirId ?? DIR_ID) },
           total_song_num: state.total,
           songlist: state.rows.slice(begin, begin + size),
         }],
@@ -309,7 +313,12 @@ await runCase('并发两次 movePlaylistTrack 串行执行，第二次读取发�
     if (call.channel === 'cgi' && call.method === 'CgiGetDiss') {
       if (writesDone > 0) dissAfterWrite++;
       const begin = Number(call.param?.song_begin || 0);
-      return cgiResult({ cdlist: [{ total_song_num: state.length, songlist: state.slice(begin, begin + 300) }] });
+      return cgiResult({ cdlist: [{
+        disstid: PLAYLIST_ID,
+        dirinfo: { id: TID, dirid: DIR_ID },
+        total_song_num: state.length,
+        songlist: state.slice(begin, begin + 300),
+      }] });
     }
     if (call.channel === 'write' && call.method === 'SeqSonglist') {
       writeStarted = true;
@@ -359,7 +368,12 @@ await runCase('超过 300 首被截断的歌单与分页读取不全均拒绝写
     }
     if (call.channel === 'cgi' && call.method === 'CgiGetDiss') {
       const begin = Number(call.param?.song_begin || 0);
-      return cgiResult({ cdlist: [{ total_song_num: 6, songlist: makeRows(['mA', 'mB', 'mC']).slice(begin, begin + 3) }] });
+      return cgiResult({ cdlist: [{
+        disstid: String(call.param?.disstid),
+        dirinfo: { id: Number(call.param?.disstid), dirid: 50003 },
+        total_song_num: 6,
+        songlist: makeRows(['mA', 'mB', 'mC']).slice(begin, begin + 3),
+      }] });
     }
     if (call.channel === 'write') return writeResult();
     return cgiResult({});
