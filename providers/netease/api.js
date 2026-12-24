@@ -62,6 +62,8 @@ let likedRevision = 0;
 // 打开歌单时记下远端曲目顺序，拖拽排序前据此校验顺序是否被别处改动。
 // 键带 sessionKey，切号后不会把上一个账号的顺序拿来比对。
 const playlistOrders = new Map();
+// 同一歌单的拖拽串行队列（键为 orderKey），防止并发拖拽基于同一旧顺序互相覆盖。
+const moveQueues = new Map();
 
 export async function account() {
   applyActiveNeteaseSession();
@@ -520,6 +522,7 @@ async function manipulatePlaylist(op, value, trackIds) {
   }
   requireAccount();
   const playlistId = id(value);
+  const key = sessionKey(currentId());
   const ids = [...new Set((Array.isArray(trackIds) ? trackIds : []).map((x) => id(x)))];
   if (!ids.length) return;
   await api("/api/playlist/manipulate/tracks", {
@@ -530,7 +533,22 @@ async function manipulatePlaylist(op, value, trackIds) {
   store.remove("likedIds");
   store.remove("likedAt");
   likedCache = null;
+  // 增删改变了远端曲目顺序/集合，按当前会话的 orderKey 失效顺序基线，
+  // 避免插件内增删后立即拖拽被误判为「顺序已变化」。
+  playlistOrders.delete(`${key}:${playlistId}`);
   invalidateCache(`playlist/${playlistId}`, "library/playlists");
+}
+
+// 前一次任务无论成功或抛错，队列链都继续，后续拖拽不会被卡死。
+function serializeMove(orderKey, task) {
+  const prev = moveQueues.get(orderKey) || Promise.resolve();
+  const run = prev.then(task, task);
+  const tail = run.catch(() => {});
+  moveQueues.set(orderKey, tail);
+  tail.finally(() => {
+    if (moveQueues.get(orderKey) === tail) moveQueues.delete(orderKey);
+  });
+  return run;
 }
 
 /** YesPlayMusic 3.2.0 歌单曲目拖拽排序：to 是移除 from 后的最终位置。 */
@@ -541,33 +559,37 @@ export async function movePlaylistTrack({ id: value, from, to } = {}) {
   const key = sessionKey(user.id);
   const sameSession = () => sessionKey(currentId()) === key;
   const orderKey = `${key}:${playlistId}`;
-  const expected = playlistOrders.get(orderKey);
-  const r = await api("/api/v6/playlist/detail", { id: playlistId, n: 0, s: 8 });
-  if (!sameSession()) fail("signIn", "网易云账号已切换，请重新打开歌单后再排序");
-  const p = r.playlist;
-  if (!p) fail("unavailable", "找不到这个歌单");
-  const info = model.playlist(p, user.id);
-  if (!info.mine || info.fixed) fail("unsupported", "这个歌单不支持排序");
-  const ids = (p.trackIds || []).map((x) => String(x.id));
-  // 远端顺序与打开歌单时不一致（别的客户端改过），拒绝覆盖，避免误排序。
-  if (expected && (ids.length !== expected.length || ids.some((itemId, idx) => itemId !== expected[idx]))) {
-    playlistOrders.delete(orderKey);
-    invalidateCache(`playlist/${playlistId}`);
-    fail("failed", "歌单顺序已变化，请重新打开后再排序");
-  }
-  if (![from, to].every((pos) => Number.isInteger(pos) && pos >= 0 && pos < ids.length)) {
-    fail("failed", "歌单曲目位置无效");
-  }
-  if (from === to) return;
-  const [moved] = ids.splice(from, 1);
-  ids.splice(to, 0, moved);
-  await api("/api/playlist/manipulate/tracks", { pid: playlistId, trackIds: JSON.stringify(ids), op: "update" });
-  // 关键 await 之后复查会话，切号时不写新账号的顺序记录。
-  if (sameSession()) {
+  // 按 orderKey 串行化；进入队列后再取最新顺序基线，两次连续拖拽按前一次写回的顺序计算。
+  return serializeMove(orderKey, async () => {
+    if (!sameSession()) fail("signIn", "网易云账号已切换，请重新打开歌单后再排序");
+    const expected = playlistOrders.get(orderKey);
+    const r = await api("/api/v6/playlist/detail", { id: playlistId, n: 0, s: 8 });
+    if (!sameSession()) fail("signIn", "网易云账号已切换，请重新打开歌单后再排序");
+    const p = r.playlist;
+    if (!p) fail("unavailable", "找不到这个歌单");
+    const info = model.playlist(p, user.id);
+    if (!info.mine || info.fixed) fail("unsupported", "这个歌单不支持排序");
+    const ids = (p.trackIds || []).map((x) => String(x.id));
+    // 远端顺序与打开歌单时（或队列中前一次拖拽后）不一致（别的客户端改过），拒绝覆盖。
+    if (expected && (ids.length !== expected.length || ids.some((itemId, idx) => itemId !== expected[idx]))) {
+      playlistOrders.delete(orderKey);
+      invalidateCache(`playlist/${playlistId}`);
+      fail("failed", "歌单顺序已变化，请重新打开后再排序");
+    }
+    if (![from, to].every((pos) => Number.isInteger(pos) && pos >= 0 && pos < ids.length)) {
+      fail("failed", "歌单曲目位置无效");
+    }
+    if (from === to) return;
+    const [moved] = ids.splice(from, 1);
+    ids.splice(to, 0, moved);
+    await api("/api/playlist/manipulate/tracks", { pid: playlistId, trackIds: JSON.stringify(ids), op: "update" });
+    // 远端写请求已带旧账号身份发出、无法撤回；此时若已切号则抛错并停止写缓存，
+    // 避免把上一账号的排序结果报成新账号成功。
+    if (!sameSession()) fail("signIn", "网易云账号已切换，请重新打开歌单后再排序");
     if (playlistOrders.size > 100) playlistOrders.clear();
     playlistOrders.set(orderKey, ids);
-  }
-  invalidateCache(`playlist/${playlistId}`, "library/playlists");
+    invalidateCache(`playlist/${playlistId}`, "library/playlists");
+  });
 }
 
 export async function addToPlaylist({ id: value, trackIds = [] } = {}) {

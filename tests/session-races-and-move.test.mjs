@@ -3,7 +3,7 @@
 // mock host.crypto.aesEcbEncrypt 为可逆编码，使 fetch stub 能直接读出 eapi 路径与参数。
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { credGet } from '../shared/credential-store.js';
+import { credSet } from '../shared/credential-store.js';
 import * as accounts from '../shared/accounts.js';
 import { applyActiveNeteaseSession } from '../providers/netease/client.js';
 import { switchAccount, home, liked, like, playlist } from '../providers/netease/api.js';
@@ -84,13 +84,15 @@ const seedAccount = (userId) => {
   accounts.upsert('netease', { ...account, credential: { cookies, account } });
   applyActiveNeteaseSession();
 };
+let epochSeq = 1000;
 const reset = (userId = '100') => {
   storage.clear();
   files.clear();
   invalidated.length = 0;
   calls.length = 0;
   accounts.clear('netease');
-  credGet('p:netease:sessionEpoch');
+  // 每个用例使用递增的 sessionEpoch，避免模块级 likedPlaylistCache 跨用例复用。
+  credSet('p:netease:sessionEpoch', ++epochSeq);
   seedAccount('100');
   seedAccount('200');
   switchAccount(userId);
@@ -302,6 +304,126 @@ await runCase('movePlaylistTrack：详情在途时切号，拒绝写回新会话
   gate.resolve();
   await assert.rejects(movePromise, (e) => e.code === 'signIn');
   assert.equal(calls.some((c) => c.path === '/api/playlist/manipulate/tracks'), false);
+});
+
+await runCase('movePlaylistTrack：manipulate 在途切号抛 signIn 且不写顺序缓存/不报成功', async () => {
+  reset('100');
+  const gate = deferred();
+  let remoteIds = [1, 2, 3, 4];
+  let manipulateStarted = false;
+  handler = async ({ path, data }) => {
+    if (path === '/api/v6/playlist/detail') {
+      return { playlist: { id: 222, creator: { userId: 100 }, specialType: 0, trackIds: remoteIds.map((id) => ({ id })) } };
+    }
+    if (path === '/api/playlist/manipulate/tracks') {
+      manipulateStarted = true;
+      await gate.promise;
+      return { code: 200 };
+    }
+    return { code: 200 };
+  };
+  await root.playlist({ id: 'netease:222' });
+  invalidated.length = 0;
+  const movePromise = root.movePlaylistTrack({ id: 'netease:222', from: 0, to: 2 });
+  await waitFor(() => manipulateStarted, 'movePlaylistTrack 曲目调整请求');
+  switchAccount('200');
+  invalidated.length = 0;
+  gate.resolve();
+  await assert.rejects(movePromise, (e) => e.code === 'signIn' && /账号已切换/.test(e.message));
+  assert.equal(calls.filter((c) => c.path === '/api/playlist/manipulate/tracks').length, 1);
+  assert.equal(invalidated.length, 0, '切号后不得再写顺序缓存或触发缓存失效');
+});
+
+await runCase('home()：A→B→A 切回同一账号（sessionEpoch 变化）旧 home 结果仍丢弃', async () => {
+  reset('100');
+  const gate = deferred();
+  let likedRequested = false;
+  const routes = baseHome({
+    '/api/user/playlist': async () => {
+      likedRequested = true;
+      await gate.promise;
+      return likedListResponse(100);
+    },
+    '/api/v6/playlist/detail': likedDetailResponse(),
+  });
+  handler = async ({ path }) => (typeof routes[path] === 'function' ? routes[path]() : routes[path] || { code: 200 });
+  const homePromise = home();
+  await waitFor(() => likedRequested, 'likedPlaylistId 请求');
+  switchAccount('200');
+  switchAccount('100');
+  gate.resolve();
+  const result = await homePromise;
+  const text = JSON.stringify(result);
+  assert.equal(text.includes('111'), false, 'A→B→A 后不能复用旧 listId');
+  assert.equal(text.includes('https://a.example'), false, '不能出现旧封面/曲目');
+  assert.equal(text.includes('A推荐'), false, '不能出现旧推荐歌单');
+  assert.equal(text.includes('A新歌'), false, '不能出现旧新歌');
+});
+
+await runCase('movePlaylistTrack：并发两次拖拽串行执行，不基于同一旧顺序互相覆盖', async () => {
+  reset('100');
+  const gate = deferred();
+  let remoteIds = [1, 2, 3, 4];
+  let detailCalls = 0;
+  let manipulateCalls = 0;
+  handler = async ({ path, data }) => {
+    if (path === '/api/v6/playlist/detail') {
+      detailCalls++;
+      return { playlist: { id: 222, creator: { userId: 100 }, specialType: 0, trackIds: remoteIds.map((id) => ({ id })) } };
+    }
+    if (path === '/api/playlist/manipulate/tracks') {
+      manipulateCalls++;
+      if (manipulateCalls === 1) await gate.promise;
+      remoteIds = JSON.parse(data.trackIds).map(Number);
+      return { code: 200 };
+    }
+    return { code: 200 };
+  };
+  await root.playlist({ id: 'netease:222' });
+  calls.length = 0;
+  detailCalls = 0;
+  const first = root.movePlaylistTrack({ id: 'netease:222', from: 0, to: 3 });
+  await waitFor(() => manipulateCalls === 1, '第一次拖拽的曲目调整请求');
+  const second = root.movePlaylistTrack({ id: 'netease:222', from: 3, to: 0 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(detailCalls, 1, '第二次拖拽必须等待前一次完成后才重新取顺序');
+  gate.resolve();
+  await Promise.all([first, second]);
+  const moves = calls.filter((c) => c.path === '/api/playlist/manipulate/tracks');
+  assert.equal(moves.length, 2);
+  assert.equal(moves[0].data.trackIds, JSON.stringify(['2', '3', '4', '1']));
+  assert.equal(moves[1].data.trackIds, JSON.stringify(['1', '2', '3', '4']));
+  assert.deepEqual(calls.map((c) => c.path), [
+    '/api/v6/playlist/detail',
+    '/api/playlist/manipulate/tracks',
+    '/api/v6/playlist/detail',
+    '/api/playlist/manipulate/tracks',
+  ]);
+});
+
+await runCase('manipulatePlaylist：增删曲目后顺序基线失效，随后拖拽不被误判顺序变化', async () => {
+  reset('100');
+  let remoteIds = [1, 2, 3, 4];
+  handler = async ({ path, data }) => {
+    if (path === '/api/v6/playlist/detail') {
+      return { playlist: { id: 222, creator: { userId: 100 }, specialType: 0, trackIds: remoteIds.map((id) => ({ id })) } };
+    }
+    if (path === '/api/playlist/manipulate/tracks') {
+      const ids = JSON.parse(data.trackIds);
+      if (data.op === 'add') remoteIds = [...remoteIds, ...ids.map(Number)];
+      else if (data.op === 'del') remoteIds = remoteIds.filter((x) => !ids.includes(String(x)));
+      else if (data.op === 'update') remoteIds = ids.map(Number);
+      return { code: 200 };
+    }
+    return { code: 200 };
+  };
+  await root.playlist({ id: 'netease:222' });
+  await root.addToPlaylist({ id: 'netease:222', trackIds: ['5'] });
+  assert.deepEqual(remoteIds, [1, 2, 3, 4, 5]);
+  await root.movePlaylistTrack({ id: 'netease:222', from: 0, to: 2 });
+  const moves = calls.filter((c) => c.path === '/api/playlist/manipulate/tracks' && c.data.op === 'update');
+  assert.equal(moves.length, 1);
+  assert.equal(moves[0].data.trackIds, JSON.stringify(['2', '3', '1', '4', '5']));
 });
 
 after(() => {
