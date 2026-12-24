@@ -95,7 +95,9 @@ function officialBridgeProvider() {
       const raw = String(host.setting('officialBridgeProvider') || '').trim().toLowerCase();
       if (PROVIDERS.includes(raw)) return raw;
     }
-  } catch (_) {}
+  } catch (e) {
+    console.warn('[multisource] 读取官方音源平台设置失败，使用默认平台：' + (e && e.message ? e.message : e));
+  }
   return PRIMARY;
 }
 
@@ -239,7 +241,9 @@ function maybeInvalidateOnProviderChange() {
       if (accountsNow !== polledAccountStamp) polledAccountStamp = accountsNow;
     }
     if (changed) invalidateHostCache();
-  } catch (_) {}
+  } catch (e) {
+    console.warn('[multisource] 轮询平台/账号状态失败：' + (e && e.message ? e.message : e));
+  }
 }
 
 /**
@@ -283,7 +287,9 @@ function activateLocalProvider(name) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ provider: name }),
       signal: AbortSignal.timeout(1500),
-    }).catch(() => {});
+    }).catch((e) => {
+      console.warn('[multisource] 同步平台到控制台失败：' + (e && e.message ? e.message : e));
+    });
   } catch (_) { /* 控制台不可达时下次轮询/重载会继续对齐 */ }
 }
 
@@ -295,7 +301,10 @@ function scheduleProviderPoll() {
       const resp = await fetch(CONSOLE_URL + '/api/provider', { signal: AbortSignal.timeout(1500) });
       setConsoleAlive(true);
       if (resp.ok) {
-        const data = await resp.json().catch(() => null);
+        const data = await resp.json().catch((e) => {
+          console.warn('[multisource] 解析控制台平台响应失败：' + (e && e.message ? e.message : e));
+          return null;
+        });
         const name = String(data?.provider || '').trim();
         if (PROVIDERS.includes(name)) {
           if (!polledProvider) polledProvider = effectiveProvider() || name;
@@ -317,7 +326,8 @@ function scheduleProviderPoll() {
           }
         }
       }
-    } catch (_) {
+    } catch (e) {
+      console.warn('[multisource] 控制台轮询失败：' + (e && e.message ? e.message : e));
       // 控制台连不上：依赖本机代理的地址（如 QQ 封面）改走直连；状态刚翻假时失效缓存，
       // 让宿主以直连地址重渲已缓存页面，而不是继续用死掉的代理地址。
       if (isConsoleAlive()) {
@@ -410,7 +420,10 @@ export async function profile() {
         : result?.topArtists,
     };
   }
-  const acct = await api.account().catch(() => null);
+  const acct = await api.account().catch((e) => {
+    console.warn('[multisource] 读取当前账号失败：' + (e && e.message ? e.message : e));
+    return null;
+  });
   if (!acct) {
     const message = name === "netease" ? t("请先登录网易云音乐") : t("请先登录QQ音乐");
     throw Object.assign(new Error(message), { code: "signIn" });
@@ -546,7 +559,10 @@ export async function hotSearches() {
   const name = activeAccountProvider() || PRIMARY;
   const api = registry[name];
   if (!api || typeof api.hotSearches !== 'function') return [];
-  try { return await api.hotSearches(); } catch (_) { return []; }
+  try { return await api.hotSearches(); } catch (e) {
+    console.warn('[multisource] 读取热门搜索失败：' + (e && e.message ? e.message : e));
+    return [];
+  }
 }
 
 export async function home() {
@@ -1064,7 +1080,8 @@ async function currentHostTrackId() {
     const state = await host.player.current();
     const id = state && state.track && state.track.id;
     return id != null ? String(id) : null;
-  } catch (_) {
+  } catch (e) {
+    console.warn('[multisource] 读取宿主当前曲目失败：' + (e && e.message ? e.message : e));
     return null;
   }
 }
@@ -1088,7 +1105,9 @@ async function showOfficialNotice(wanted, text) {
       return;
     }
     deferNotice(wanted, 'official', text);
-  } catch (_) {}
+  } catch (e) {
+    console.warn('[official-bridge] 显示官方音源提示失败：' + (e && e.message ? e.message : e));
+  }
 }
 
 async function finishOfficialNotice(wanted, provider, account, result) {
@@ -1096,7 +1115,8 @@ async function finishOfficialNotice(wanted, provider, account, result) {
     const audioInfo = await luoxue.probeAudioMeta(result?.url, OFFICIAL_NOTICE_PROBE_MS);
     const text = officialNoticeText(provider, account, result, audioInfo);
     await showOfficialNotice(wanted, text);
-  } catch (_) {
+  } catch (e) {
+    console.warn('[official-bridge] 探测并补发提示失败：' + (e && e.message ? e.message : e));
   } finally {
     officialNoticeProbes.delete(wanted);
   }
@@ -1116,7 +1136,8 @@ async function notifyOfficialBridge(noticeId, provider, account, result) {
     if (hasPendingNotice(wanted) || officialNoticeProbes.has(wanted)) return;
     officialNoticeProbes.set(wanted, now);
     finishOfficialNotice(wanted, provider, account, result);
-  } catch (_) {
+  } catch (e) {
+    console.warn('[official-bridge] 安排官方音源提示失败：' + (e && e.message ? e.message : e));
     officialNoticeProbes.delete(String(noticeId || ''));
   }
 }
@@ -1269,7 +1290,10 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId }) {
   if (remainingMs(reserve) < OFFICIAL_BRIDGE_DEADLINE_MS) {
     return { result: null, error: firstError, unavailableError };
   }
-  const detail = await describe(provider, id, reserve).catch(() => null);
+  const detail = await describe(provider, id, reserve).catch((e) => {
+    console.warn('[official-bridge] 读取歌曲详情失败：' + (e && e.message ? e.message : e));
+    return null;
+  });
   if (!detail?.title) return { result: null, error: firstError, unavailableError };
   if (remainingMs(reserve) < OFFICIAL_BRIDGE_DEADLINE_MS) {
     return { result: null, error: firstError, unavailableError };
@@ -1513,7 +1537,10 @@ async function streamOnce({ id: value, quality = 'high', silent = false }) {
       await luoxue.notifyFinalFailure(notice, officialError);
       return null;
     }
-    const detail = await describe(provider, id, deadline).catch(() => null);
+    const detail = await describe(provider, id, deadline).catch((e) => {
+      console.warn('[luoxue] 读取歌曲详情失败：' + (e && e.message ? e.message : e));
+      return null;
+    });
     if (!detail) {
       await luoxue.notifyFinalFailure(notice, officialError);
       return null;
@@ -1744,9 +1771,16 @@ export async function menuAction(args) {
   }
   if (args?.id === 'open-console') {
     if (!isConsoleAlive()) return { toast: t(CONSOLE_DEAD_MESSAGE) };
+    if (typeof host === 'undefined' || typeof host.openURL !== 'function') {
+      console.warn('[multisource] 宿主不支持 host.openURL，无法自动打开控制台，请手动访问 ' + CONSOLE_URL);
+      return { toast: t('无法自动打开浏览器，请手动访问 {url}', { url: CONSOLE_URL }) };
+    }
     try {
-      if (typeof host !== 'undefined' && typeof host.openURL === 'function') host.openURL(CONSOLE_URL);
-    } catch (_) {}
+      host.openURL(CONSOLE_URL);
+    } catch (e) {
+      console.warn('[multisource] 自动打开控制台失败：' + (e?.message || e) + '，请手动访问 ' + CONSOLE_URL);
+      return { toast: t('无法自动打开浏览器，请手动访问 {url}', { url: CONSOLE_URL }) };
+    }
     return { toast: t('已在浏览器打开控制台') };
   }
   if (args?.id === 'copy-terminal-command') {

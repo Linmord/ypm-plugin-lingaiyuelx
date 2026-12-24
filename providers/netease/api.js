@@ -225,6 +225,8 @@ export async function verifyAccounts() {
     } catch (e) {
       if (e && e.code === 'signIn') {
         accounts.upsert('netease', { ...saved, invalid: true, invalidAt: Date.now() }, { keepActive: true });
+      } else {
+        console.warn('[netease] 检查账号「' + (saved.name || saved.id) + '」登录态失败：' + (e && e.message ? e.message : e));
       }
     }
   }
@@ -240,9 +242,18 @@ export async function profile() {
   const uid = id(user.id);
   const [detail, week, albums, ownLists] = await Promise.all([
     api(`/api/v1/user/detail/${uid}`),
-    api("/api/v1/play/record", { uid, type: 1 }).catch(() => null),
-    api("/api/album/sublist", { limit: 1, offset: 0, total: true }).catch(() => null),
-    playlists().catch(() => []),
+    api("/api/v1/play/record", { uid, type: 1 }).catch((e) => {
+      console.warn('[netease] 读取听歌排行失败：' + (e && e.message ? e.message : e));
+      return null;
+    }),
+    api("/api/album/sublist", { limit: 1, offset: 0, total: true }).catch((e) => {
+      console.warn('[netease] 读取收藏专辑概览失败：' + (e && e.message ? e.message : e));
+      return null;
+    }),
+    playlists().catch((e) => {
+      console.warn('[netease] 读取个人歌单失败：' + (e && e.message ? e.message : e));
+      return [];
+    }),
   ]);
   const p = detail.profile || {};
   const weekData = week?.weekData || [];
@@ -361,12 +372,18 @@ export async function album({ id: value }) {
 
 export async function artist({ id: value }) {
   const artistId = id(value);
-  const albumsAt = (offset) => api(`/api/artist/albums/${artistId}`, { limit: 50, offset, total: true }, { timeoutMs: 8000 }).catch(() => ({}));
+  const albumsAt = (offset) => api(`/api/artist/albums/${artistId}`, { limit: 50, offset, total: true }, { timeoutMs: 8000 }).catch((e) => {
+    console.warn('[netease] 读取歌手专辑失败：' + (e && e.message ? e.message : e));
+    return {};
+  });
   const [j, first, second, similarArtists] = await Promise.all([
     api(`/api/v1/artist/${artistId}`),
     albumsAt(0),
     albumsAt(50),
-    api("/api/discovery/simiArtist", { artistid: artistId }, { timeoutMs: 5000 }).catch(() => ({})),
+    api("/api/discovery/simiArtist", { artistid: artistId }, { timeoutMs: 5000 }).catch((e) => {
+      console.warn('[netease] 读取相似歌手失败：' + (e && e.message ? e.message : e));
+      return {};
+    }),
   ]);
   const albums = [];
   const seen = new Set();
@@ -728,8 +745,14 @@ export async function dislike({ id: value } = {}) {
 export async function home() {
   const [j, chartList, fresh] = await Promise.all([
     api("/api/personalized/playlist", { limit: 24, total: true, n: 1000 }),
-    api("/api/toplist").catch(() => null),
-    api("/api/personalized/newsong", { type: "recommend", limit: 12, areaId: 0 }).catch(() => null),
+    api("/api/toplist").catch((e) => {
+      console.warn('[netease] 读取榜单列表失败：' + (e && e.message ? e.message : e));
+      return null;
+    }),
+    api("/api/personalized/newsong", { type: "recommend", limit: 12, areaId: 0 }).catch((e) => {
+      console.warn('[netease] 读取推荐新歌失败：' + (e && e.message ? e.message : e));
+      return null;
+    }),
   ]);
   const chartRequest = Promise.all((chartList?.list || [])
     .filter((x) => x?.id)
@@ -740,7 +763,10 @@ export async function home() {
       imageUrl: coverUrl(item.coverImgUrl || item.coverUrl),
       description: item.updateFrequency || "",
       trackCount: item.trackCount ?? item.playCount ?? 0,
-    }))).catch(() => []);
+    }))).catch((e) => {
+      console.warn('[netease] 读取榜单歌曲失败：' + (e && e.message ? e.message : e));
+      return [];
+    });
   const sections = [];
   if (hasSession()) {
     // 宿主把 modes 画成首页大卡/小行。心动模式放第一个，后面跟我喜欢的音乐和最近播放。
@@ -1203,7 +1229,10 @@ async function songInfo(value) {
   if (!s) fail("unavailable", "找不到这首歌的信息");
   const albumId = s.al?.id != null ? String(s.al.id) : "";
   const albumDetail = albumId
-    ? await api(`/api/v1/album/${albumId}`, {}, { timeoutMs: 6000 }).catch(() => null)
+    ? await api(`/api/v1/album/${albumId}`, {}, { timeoutMs: 6000 }).catch(() => {
+      /* 专辑详情只补充发行公司，取不到不影响歌曲信息 */
+      return null;
+    })
     : null;
   const company = albumDetail?.album?.company || "";
   const version = versionOf(s);

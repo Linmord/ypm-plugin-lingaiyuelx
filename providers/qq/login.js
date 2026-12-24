@@ -298,7 +298,8 @@ export async function verifyAccounts() {
     try {
       const user = await verify(saved.credential, () => {});
       accounts.upsert('qq', { ...saved, name: user.name || saved.name, imageUrl: user.imageUrl || saved.imageUrl || '', invalid: false, invalidAt: 0 }, { keepActive: true });
-    } catch (_) {
+    } catch (e) {
+      console.warn('[qq] 检查账号「' + (saved.name || saved.id) + '」登录态失败：' + (e && e.message ? e.message : e));
       accounts.upsert('qq', { ...saved, invalid: true, invalidAt: Date.now() }, { keepActive: true });
     }
   }

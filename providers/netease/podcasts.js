@@ -98,7 +98,10 @@ export function createPodcasts({ api, trackOf, playlistOf, t, openURL, sessionRe
       api(categoryId ? "/api/djradio/hot" : "/api/djradio/hot/v1", {
         ...(categoryId ? { cateId: categoryId } : {}), limit: PAGE_SIZE, offset,
       }),
-      api("/api/djradio/category/get").catch(() => null),
+      api("/api/djradio/category/get").catch((e) => {
+        console.warn('[netease] 读取播客分类失败：' + (e && e.message ? e.message : e));
+        return null;
+      }),
     ]);
     const radios = rowsOf(body.djRadios);
     const hot = { title: t("热门电台"), page: PODCASTS_PAGE, selected: !categoryId };

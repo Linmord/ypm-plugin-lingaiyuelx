@@ -158,12 +158,16 @@ function writeSettings(next) {
     if (name !== prevProvider && ['netease', 'qq'].includes(name) && typeof hostBridge !== 'undefined') {
       hostBridge.storage.set('p:core:providerOverride', name);
     }
-  } catch (_) {}
+  } catch (e) {
+    console.warn('[console] 同步平台覆盖值到插件存储失败：' + (e && e.message ? e.message : e));
+  }
 }
 function forceProviderOverride(name) {
   try {
     if (['netease', 'qq'].includes(name) && typeof hostBridge !== 'undefined') hostBridge.storage.set('p:core:providerOverride', name);
-  } catch (_) {}
+  } catch (e) {
+    console.warn('[console] 写入平台覆盖值失败：' + (e && e.message ? e.message : e));
+  }
 }
 function migrateLegacySettings() {
   const current = readSettings();
@@ -258,7 +262,10 @@ let qqModelPromise = null;
 function loadQqModels() {
   if (!qqModelPromise) {
     qqModelPromise = import(pathToFileURL(path.join(PLUGIN_DIR, 'providers', 'qq', 'models.js')).href)
-      .catch(() => null);
+      .catch((e) => {
+        console.warn('[console] 加载 QQ 模型失败：' + (e && e.message ? e.message : e));
+        return null;
+      });
   }
   return qqModelPromise;
 }
@@ -361,7 +368,10 @@ const mask = (v) => {
 async function status() {
   const out = [];
   for (const name of PROVIDERS) {
-    const mod = await provider(name).catch(() => null);
+    const mod = await provider(name).catch((e) => {
+      console.warn('[console] 加载音源「' + name + '」失败：' + (e && e.message ? e.message : e));
+      return null;
+    });
     let account = null, error = '';
     if (mod) {
       try { account = await mod.account(); }
@@ -477,6 +487,7 @@ const server = http.createServer(async (req, res) => {
           signal: AbortSignal.timeout(12000),
         });
       } catch (e) {
+        console.warn('[console] 代理 QQ 图片失败：' + (e && e.message ? e.message : e));
         return json(res, 502, { error: '图片获取失败' });
       }
       if (!upstream.ok || !qqImageTarget(upstream.url)) {
@@ -917,7 +928,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (url.pathname === '/api/accounts/verify' && req.method === 'POST') {
-      const body = await readBody(req).catch(() => ({}));
+      const body = await readBody(req).catch((e) => {
+        console.warn('[console] 读取账号校验请求体失败：' + (e && e.message ? e.message : e));
+        return {};
+      });
       const pname = body.provider || url.searchParams.get('provider') || 'qq';
       if (!PROVIDERS.includes(pname)) return json(res, 400, { error: '未知音源' });
       const mod = await provider(pname);

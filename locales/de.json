@@ -231,5 +231,6 @@
   "已在浏览器打开控制台": "Konsole im Browser geöffnet",
   "复制终端命令": "Terminalbefehl kopieren",
   "已复制终端命令，粘贴到终端运行即可": "Terminalbefehl kopiert. Zum Ausführen in ein Terminal einfügen.",
-  "已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）": "Zu {other} gewechselt; Home oder Entdecken erneut öffnen (Avatar wird nach dem Neuladen aktualisiert)"
+  "已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）": "Zu {other} gewechselt; Home oder Entdecken erneut öffnen (Avatar wird nach dem Neuladen aktualisiert)",
+  "无法自动打开浏览器，请手动访问 {url}": "Der Browser konnte nicht automatisch geöffnet werden. Bitte öffne {url} manuell"
 }

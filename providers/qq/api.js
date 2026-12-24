@@ -198,7 +198,9 @@ export async function artist({ id }) {
       const st = await cgi('Concern.ConcernSystemServer', 'cgi_qry_concern_status', { vec_userinfo: [{ usertype: 1, userid: id }], opertype: 5, encrypt_singerid: 1 }, { session: credential, comm: { ct: 20, cv: 2276, platform: 'wk_v17', g_tk: gTk, g_tk_new_20200303: gTk, needNewCode: 1, notice: 0 } });
       const v = st?.map_singer_status?.[id];
       if (typeof v === 'number') info.following = v === 1;
-    } catch (_) {}
+    } catch (e) {
+      console.warn('[qq] 读取歌手关注状态失败：' + (e && e.message ? e.message : e));
+    }
   }
   const artistAlbums = mapAlbums(albums.albumList || albums.list).map((album) =>
     album.artists?.length ? album : { ...album, artists: [{ id: info.id, name: info.name, imageUrl: info.imageUrl }] });
@@ -328,7 +330,7 @@ function radioCgi(param, credential) {
     param,
     { session: credential },
   ));
-  radioQueue = request.catch(() => {});
+  radioQueue = request.catch(() => { /* 队列只负责保序；错误仍由返回的 request 抛给调用方 */ });
   return request;
 }
 
@@ -566,7 +568,7 @@ export async function saveAlbum({ id: value, on } = {}) {
   let albumId = null;
   let detailError = null;
   if (/^\d+$/.test(rawId)) {
-    try { albumId = numeric(rawId); } catch (_) {}
+    try { albumId = numeric(rawId); } catch (_) { /* 数字 ID 转换失败时继续按专辑 MID 查详情 */ }
   }
   if (albumId == null) {
     try {
@@ -636,9 +638,14 @@ export async function followArtist({ id: value, on } = {}) {
   }
   if (/^\d+$/.test(mid)) {
     try {
-      const info = await cgi('music.UnifiedHomepage.UnifiedHomepageSrv', 'GetHomepageHeader', { SingerMid: mid }, { session: credential, platform: 'android' }).catch(() => null);
+      const info = await cgi('music.UnifiedHomepage.UnifiedHomepageSrv', 'GetHomepageHeader', { SingerMid: mid }, { session: credential, platform: 'android' }).catch((e) => {
+        console.warn('[qq] 查询歌手 MID 失败，使用原始 ID：' + (e && e.message ? e.message : e));
+        return null;
+      });
       if (info?.SingerMid) mid = String(info.SingerMid);
-    } catch (_) {}
+    } catch (e) {
+      console.warn('[qq] 处理歌手 MID 失败：' + (e && e.message ? e.message : e));
+    }
   }
   mid = String(mid).trim();
   if (!mid) fail('unavailable', '无法识别歌手ID');
@@ -1000,14 +1007,19 @@ async function reportQQPlay(midValue) {
     if (lastQQReport.mid === mid && now - lastQQReport.at < 60000) return;
     let numId = qqNumericIdCache.get(mid);
     if (!numId) {
-      const song = await songDetail(mid).catch(() => null);
+      const song = await songDetail(mid).catch((e) => {
+        console.warn('[qq] 播放上报查询歌曲 ID 失败：' + (e && e.message ? e.message : e));
+        return null;
+      });
       numId = Number(song?.id);
       if (!Number.isSafeInteger(numId) || numId <= 0) return;
       qqNumericIdCache.set(mid, numId);
     }
     lastQQReport = { mid, at: now };
     await cgi('music.musicasset.PlayRecentlyWrite', 'ReportPlayRecentlyInfo', { data: [{ id: String(numId), type: 2, lastTime: Math.floor(now / 1000), listenCnt: 1, auxillaryID: mid }] }, { session: credential });
-  } catch (_) {}
+  } catch (e) {
+    console.warn('[qq] 播放上报失败：' + (e && e.message ? e.message : e));
+  }
 }
 
 export async function nowPlaying({ track } = {}) {
@@ -1032,7 +1044,10 @@ export async function profile() {
   if (!saved || !credential?.musickey) fail('signIn', '请先登录QQ音乐');
   const user = { id: String(saved.id || credential.uin), name: saved.name || t('QQ音乐用户'), imageUrl: saved.imageUrl || '' };
   const euin = String(credential.encryptUin || credential.euin || '');
-  const safe = (promise) => Promise.resolve(promise).then((value) => value || null).catch(() => null);
+  const safe = (promise) => Promise.resolve(promise).then((value) => value || null).catch((e) => {
+    console.warn('[qq] 个人资料分段读取失败：' + (e && e.message ? e.message : e));
+    return null;
+  });
   const [homepage, loginInfo, vip, power, gene, created, albums, recentTracks] = await Promise.all([
     euin ? safe(cgi('music.UnifiedHomepage.UnifiedHomepageSrv', 'GetHomepageHeader', { uin: euin, IsQueryTabDetail: 1 }, { session: credential, platform: 'android' })) : null,
     safe(cgi('music.UserInfo.userInfoServer', 'GetLoginUserInfo', {}, { session: credential })),

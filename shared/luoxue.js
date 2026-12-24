@@ -3068,7 +3068,10 @@ export async function resolveUrl({ title, artist, duration, quality = '320k' }) 
   if (!scripts.length) return null;
   // 脚本的 musicUrl 要的是平台自己的歌曲 ID，不是歌名。
   // 所以先按歌名去各平台搜出最匹配的 ID，再按「脚本支持哪个平台」逐个试。
-  const found = await findId({ title, artist, duration, sources: ['kw', 'kg', 'tx'] }).catch(() => null);
+  const found = await findId({ title, artist, duration, sources: ['kw', 'kg', 'tx'] }).catch((e) => {
+    console.warn('[luoxue] 按歌名搜索歌曲 ID 失败：' + cleanErrorText(e));
+    return null;
+  });
   if (!found) {
     console.warn('[luoxue] 没搜到匹配的歌曲 ID，跳过: ' + title);
     return null;
