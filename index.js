@@ -432,15 +432,6 @@ export async function profile() {
   return { name: acct.name, imageUrl: acct.imageUrl, badges: [LABEL[name]] };
 }
 
-function openConsole() {
-  if (!isConsoleAlive()) return false;
-  if (typeof host !== 'undefined' && typeof host.openURL === 'function') {
-    host.openURL(CONSOLE_URL);
-    return true;
-  }
-  return false;
-}
-
 /** 播放器原生扫码登录：按面板「登录平台」设置（缺省当前平台）扫码，成功后账号入账号表并成为当前平台。加新账号走面板退出→选平台→登录，不从菜单进。 */
 export async function signIn() {
   honorClear();
