@@ -492,7 +492,7 @@ async function requestSource(entry, source, quality, info) {
   const tracked = task.finally(() => {
     if (pendingSourceRuns.get(entry) === tracked) pendingSourceRuns.delete(entry);
   });
-  tracked.catch(() => {});
+  tracked.catch(() => { /* 预挂拒绝处理避免未处理拒绝告警；错误仍由返回的 tracked 抛给调用方 */ });
   pendingSourceRuns.set(entry, tracked);
   return withTimeout(tracked, SOURCE_TIMEOUT, '音源取址超时');
 }
@@ -1719,7 +1719,9 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
         logf('[evaluate] 评测异常：' + job.error);
       }
     };
-    setTimeout(() => { run().catch(() => {}); }, 0);
+    setTimeout(() => {
+      run().catch((e) => logf('[sources] 评测任务异常退出：' + sanitizeMessage(e)));
+    }, 0);
     return { started: true, job: evaluationSnapshot(job) };
   }
 
@@ -2579,9 +2581,13 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
   }
 
   function startScheduler() {
-    autoStart = setTimeout(() => { tick('startup').catch(() => {}); }, 1200);
+    autoStart = setTimeout(() => {
+      tick('startup').catch((e) => logf('[sources] 启动自动同步异常：' + sanitizeMessage(e)));
+    }, 1200);
     if (autoStart.unref) autoStart.unref();
-    autoTimer = setInterval(() => { tick('interval').catch(() => {}); }, 10 * 60 * 1000);
+    autoTimer = setInterval(() => {
+      tick('interval').catch((e) => logf('[sources] 定时自动同步异常：' + sanitizeMessage(e)));
+    }, 10 * 60 * 1000);
     if (autoTimer.unref) autoTimer.unref();
   }
 

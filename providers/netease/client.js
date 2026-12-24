@@ -156,7 +156,10 @@ export async function report(logs) {
         signal: AbortSignal.timeout(cappedTimeoutMs(2500)),
       });
       if (bridge.ok) {
-        const data = await bridge.json().catch(() => null);
+        const data = await bridge.json().catch((e) => {
+          console.warn('[netease] 解析控制台上报响应失败，回落直连：' + (e && e.message ? e.message : e));
+          return null;
+        });
         if (data?.ok) return true;
       }
     } catch (_) { /* 控制台不在时回落直连 */ }
