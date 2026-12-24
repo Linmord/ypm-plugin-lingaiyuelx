@@ -249,6 +249,7 @@ function maybeInvalidateOnProviderChange() {
  * 下次进入首页/发现页时生效。头像仍由宿主在启动/设置保存时刷新，不受轮询影响。
  */
 const CONSOLE_DEAD_MESSAGE = '控制台未启动：登录与音源管理暂不可用，请在插件设置开启「允许运行本机程序」并重新加载插件';
+const CONSOLE_OPEN_FAILED_MESSAGE = '无法自动打开浏览器，请手动访问 {url}';
 
 function toastNotice(message) {
   try {
@@ -420,11 +421,15 @@ export async function profile() {
 
 function openConsole() {
   if (!isConsoleAlive()) return false;
-  if (typeof host !== 'undefined' && typeof host.openURL === 'function') {
+  if (typeof host === 'undefined' || typeof host.openURL !== 'function') return false;
+  try {
     host.openURL(CONSOLE_URL);
     return true;
+  } catch (e) {
+    // 宿主缺少浏览器打开能力或系统拦截时，调用方需要如实提示失败
+    console.warn('[console] 打开控制台失败：' + (e && e.message ? e.message : e));
+    return false;
   }
-  return false;
 }
 
 /** 播放器原生扫码登录：按面板「登录平台」设置（缺省当前平台）扫码，成功后账号入账号表并成为当前平台。加新账号走面板退出→选平台→登录，不从菜单进。 */
@@ -1744,9 +1749,7 @@ export async function menuAction(args) {
   }
   if (args?.id === 'open-console') {
     if (!isConsoleAlive()) return { toast: t(CONSOLE_DEAD_MESSAGE) };
-    try {
-      if (typeof host !== 'undefined' && typeof host.openURL === 'function') host.openURL(CONSOLE_URL);
-    } catch (_) {}
+    if (!openConsole()) return { toast: t(CONSOLE_OPEN_FAILED_MESSAGE, { url: CONSOLE_URL }) };
     return { toast: t('已在浏览器打开控制台') };
   }
   if (args?.id === 'copy-terminal-command') {

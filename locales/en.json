@@ -231,5 +231,6 @@
   "已在浏览器打开控制台": "Console opened in your browser",
   "复制终端命令": "Copy terminal command",
   "已复制终端命令，粘贴到终端运行即可": "Terminal command copied. Paste it into a terminal to run.",
-  "已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）": "Switched to {other}; re-enter Home or Discover (avatar updates after plugin reload)"
+  "已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）": "Switched to {other}; re-enter Home or Discover (avatar updates after plugin reload)",
+  "无法自动打开浏览器，请手动访问 {url}": "Could not open the browser automatically. Please visit {url} manually."
 }
