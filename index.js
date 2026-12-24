@@ -1,6 +1,7 @@
 // 多音源播放器插件：网易云 + QQ 音乐共用一个入口，id 用「provider:原始id」区分。
 // 宿主只把 id 原样回传，所以命名空间是唯一能区分来源的办法。
 import { markDiagnostic } from './shared/diag-log.js';
+import { cleanErrorText } from './shared/error-text.js';
 import * as netease from './providers/netease/api.js';
 import * as qq from './providers/qq/api.js';
 import { encode, decode, PROVIDERS } from './shared/ids.js';
@@ -96,7 +97,7 @@ function officialBridgeProvider() {
       if (PROVIDERS.includes(raw)) return raw;
     }
   } catch (e) {
-    console.warn('[multisource] 读取官方音源平台设置失败，使用默认平台：' + (e && e.message ? e.message : e));
+    console.warn('[multisource] 读取官方音源平台设置失败，使用默认平台：' + cleanErrorText(e));
   }
   return PRIMARY;
 }
@@ -242,7 +243,7 @@ function maybeInvalidateOnProviderChange() {
     }
     if (changed) invalidateHostCache();
   } catch (e) {
-    console.warn('[multisource] 轮询平台/账号状态失败：' + (e && e.message ? e.message : e));
+    console.warn('[multisource] 轮询平台/账号状态失败：' + cleanErrorText(e));
   }
 }
 
@@ -288,7 +289,7 @@ function activateLocalProvider(name) {
       body: JSON.stringify({ provider: name }),
       signal: AbortSignal.timeout(1500),
     }).catch((e) => {
-      console.warn('[multisource] 同步平台到控制台失败：' + (e && e.message ? e.message : e));
+      console.warn('[multisource] 同步平台到控制台失败：' + cleanErrorText(e));
     });
   } catch (_) { /* 控制台不可达时下次轮询/重载会继续对齐 */ }
 }
@@ -302,7 +303,7 @@ function scheduleProviderPoll() {
       setConsoleAlive(true);
       if (resp.ok) {
         const data = await resp.json().catch((e) => {
-          console.warn('[multisource] 解析控制台平台响应失败：' + (e && e.message ? e.message : e));
+          console.warn('[multisource] 解析控制台平台响应失败：' + cleanErrorText(e));
           return null;
         });
         const name = String(data?.provider || '').trim();
@@ -327,10 +328,10 @@ function scheduleProviderPoll() {
         }
       }
     } catch (e) {
-      console.warn('[multisource] 控制台轮询失败：' + (e && e.message ? e.message : e));
-      // 控制台连不上：依赖本机代理的地址（如 QQ 封面）改走直连；状态刚翻假时失效缓存，
-      // 让宿主以直连地址重渲已缓存页面，而不是继续用死掉的代理地址。
+      // 控制台连不上：依赖本机代理的地址（如 QQ 封面）改走直连；只在状态由真翻假时提示一次，
+      // 常态不可达期间保持静默，避免每 2 秒一条 warn 写满 256KB 环形诊断日志。
       if (isConsoleAlive()) {
+        console.warn('[multisource] 控制台轮询失败：' + cleanErrorText(e));
         setConsoleAlive(false);
         invalidateHostCache();
         toastNotice('控制台连接中断，登录与音源管理暂不可用，QQ 封面已回落直连');
@@ -421,7 +422,7 @@ export async function profile() {
     };
   }
   const acct = await api.account().catch((e) => {
-    console.warn('[multisource] 读取当前账号失败：' + (e && e.message ? e.message : e));
+    console.warn('[multisource] 读取当前账号失败：' + cleanErrorText(e));
     return null;
   });
   if (!acct) {
@@ -560,7 +561,7 @@ export async function hotSearches() {
   const api = registry[name];
   if (!api || typeof api.hotSearches !== 'function') return [];
   try { return await api.hotSearches(); } catch (e) {
-    console.warn('[multisource] 读取热门搜索失败：' + (e && e.message ? e.message : e));
+    console.warn('[multisource] 读取热门搜索失败：' + cleanErrorText(e));
     return [];
   }
 }
@@ -1081,7 +1082,7 @@ async function currentHostTrackId() {
     const id = state && state.track && state.track.id;
     return id != null ? String(id) : null;
   } catch (e) {
-    console.warn('[multisource] 读取宿主当前曲目失败：' + (e && e.message ? e.message : e));
+    console.warn('[multisource] 读取宿主当前曲目失败：' + cleanErrorText(e));
     return null;
   }
 }
@@ -1106,7 +1107,7 @@ async function showOfficialNotice(wanted, text) {
     }
     deferNotice(wanted, 'official', text);
   } catch (e) {
-    console.warn('[official-bridge] 显示官方音源提示失败：' + (e && e.message ? e.message : e));
+    console.warn('[official-bridge] 显示官方音源提示失败：' + cleanErrorText(e));
   }
 }
 
@@ -1116,7 +1117,7 @@ async function finishOfficialNotice(wanted, provider, account, result) {
     const text = officialNoticeText(provider, account, result, audioInfo);
     await showOfficialNotice(wanted, text);
   } catch (e) {
-    console.warn('[official-bridge] 探测并补发提示失败：' + (e && e.message ? e.message : e));
+    console.warn('[official-bridge] 探测并补发提示失败：' + cleanErrorText(e));
   } finally {
     officialNoticeProbes.delete(wanted);
   }
@@ -1137,7 +1138,7 @@ async function notifyOfficialBridge(noticeId, provider, account, result) {
     officialNoticeProbes.set(wanted, now);
     finishOfficialNotice(wanted, provider, account, result);
   } catch (e) {
-    console.warn('[official-bridge] 安排官方音源提示失败：' + (e && e.message ? e.message : e));
+    console.warn('[official-bridge] 安排官方音源提示失败：' + cleanErrorText(e));
     officialNoticeProbes.delete(String(noticeId || ''));
   }
 }
@@ -1291,7 +1292,7 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId }) {
     return { result: null, error: firstError, unavailableError };
   }
   const detail = await describe(provider, id, reserve).catch((e) => {
-    console.warn('[official-bridge] 读取歌曲详情失败：' + (e && e.message ? e.message : e));
+    console.warn('[official-bridge] 读取歌曲详情失败：' + cleanErrorText(e));
     return null;
   });
   if (!detail?.title) return { result: null, error: firstError, unavailableError };
@@ -1538,7 +1539,7 @@ async function streamOnce({ id: value, quality = 'high', silent = false }) {
       return null;
     }
     const detail = await describe(provider, id, deadline).catch((e) => {
-      console.warn('[luoxue] 读取歌曲详情失败：' + (e && e.message ? e.message : e));
+      console.warn('[luoxue] 读取歌曲详情失败：' + cleanErrorText(e));
       return null;
     });
     if (!detail) {
@@ -1778,7 +1779,7 @@ export async function menuAction(args) {
     try {
       host.openURL(CONSOLE_URL);
     } catch (e) {
-      console.warn('[multisource] 自动打开控制台失败：' + (e?.message || e) + '，请手动访问 ' + CONSOLE_URL);
+      console.warn('[multisource] 自动打开控制台失败：' + cleanErrorText(e) + '，请手动访问 ' + CONSOLE_URL);
       return { toast: t('无法自动打开浏览器，请手动访问 {url}', { url: CONSOLE_URL }) };
     }
     return { toast: t('已在浏览器打开控制台') };

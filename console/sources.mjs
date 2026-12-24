@@ -12,6 +12,7 @@ import {
   normalizeCoreQuality, normalizeQualityMode, qualityModeBand,
 } from '../shared/audio-probe.js';
 import { unmaskText, unwrapMaskedUrl } from '../shared/unmask.js';
+import { cleanErrorText } from '../shared/error-text.js';
 
 const SUBSCRIPTION_REPOS = [
   {
@@ -1720,7 +1721,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
       }
     };
     setTimeout(() => {
-      run().catch((e) => logf('[sources] 评测任务异常退出：' + sanitizeMessage(e)));
+      run().catch((e) => logf('[sources] 评测任务异常退出：' + cleanErrorText(e)));
     }, 0);
     return { started: true, job: evaluationSnapshot(job) };
   }
@@ -2582,11 +2583,11 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
 
   function startScheduler() {
     autoStart = setTimeout(() => {
-      tick('startup').catch((e) => logf('[sources] 启动自动同步异常：' + sanitizeMessage(e)));
+      tick('startup').catch((e) => logf('[sources] 启动自动同步异常：' + cleanErrorText(e)));
     }, 1200);
     if (autoStart.unref) autoStart.unref();
     autoTimer = setInterval(() => {
-      tick('interval').catch((e) => logf('[sources] 定时自动同步异常：' + sanitizeMessage(e)));
+      tick('interval').catch((e) => logf('[sources] 定时自动同步异常：' + cleanErrorText(e)));
     }, 10 * 60 * 1000);
     if (autoTimer.unref) autoTimer.unref();
   }

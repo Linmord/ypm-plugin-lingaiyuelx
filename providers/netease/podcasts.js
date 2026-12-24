@@ -2,6 +2,7 @@
 // 接口与 ID 结构来自 EricStoneChina/ypm-plugin-neteasecloudmusic v0.4.0（MIT，见 LICENSE-ERICSTONE），
 // 原始参考：hubandad/mygo-music-netease 与 NeteaseCloudMusicApiEnhanced/api-enhanced v4.42.0（MIT）。
 import { remainingMs } from "../../shared/deadline.js";
+import { cleanErrorText } from "../../shared/error-text.js";
 
 export const PODCASTS_PAGE = "podcasts";
 const RADIO_PREFIX = "podcast-radio:";
@@ -99,7 +100,7 @@ export function createPodcasts({ api, trackOf, playlistOf, t, openURL, sessionRe
         ...(categoryId ? { cateId: categoryId } : {}), limit: PAGE_SIZE, offset,
       }),
       api("/api/djradio/category/get").catch((e) => {
-        console.warn('[netease] 读取播客分类失败：' + (e && e.message ? e.message : e));
+        console.warn('[netease] 读取播客分类失败：' + cleanErrorText(e));
         return null;
       }),
     ]);

@@ -3,6 +3,7 @@ import { t } from "./i18n.js";
 import { scoped, setting } from '../../shared/storage.js';
 import { isConsoleAlive } from '../../shared/console-state.js';
 import { cappedTimeoutMs } from '../../shared/deadline.js';
+import { cleanErrorText } from '../../shared/error-text.js';
 import { credGet, credSet, credRemove } from '../../shared/credential-store.js';
 import * as accounts from '../../shared/accounts.js';
 const store = scoped('netease');
@@ -157,7 +158,7 @@ export async function report(logs) {
       });
       if (bridge.ok) {
         const data = await bridge.json().catch((e) => {
-          console.warn('[netease] 解析控制台上报响应失败，回落直连：' + (e && e.message ? e.message : e));
+          console.warn('[netease] 解析控制台上报响应失败，回落直连：' + cleanErrorText(e));
           return null;
         });
         if (data?.ok) return true;

@@ -8,6 +8,7 @@ import { lyricText } from './lyrics.js';
 import { hash33 } from './crypto.js';
 import { detectTrialUrl } from '../../shared/audio-probe.js';
 import { remainingMs } from '../../shared/deadline.js';
+import { cleanErrorText } from '../../shared/error-text.js';
 import { credGet } from '../../shared/credential-store.js';
 // 显式导出，便于宿主安装前静态识别能力。
 export { account, signIn, signOut, clearAll, accounts_, switchAccount, removeAccount, verifyAccounts } from './login.js';
@@ -199,7 +200,7 @@ export async function artist({ id }) {
       const v = st?.map_singer_status?.[id];
       if (typeof v === 'number') info.following = v === 1;
     } catch (e) {
-      console.warn('[qq] 读取歌手关注状态失败：' + (e && e.message ? e.message : e));
+      console.warn('[qq] 读取歌手关注状态失败：' + cleanErrorText(e));
     }
   }
   const artistAlbums = mapAlbums(albums.albumList || albums.list).map((album) =>
@@ -639,12 +640,12 @@ export async function followArtist({ id: value, on } = {}) {
   if (/^\d+$/.test(mid)) {
     try {
       const info = await cgi('music.UnifiedHomepage.UnifiedHomepageSrv', 'GetHomepageHeader', { SingerMid: mid }, { session: credential, platform: 'android' }).catch((e) => {
-        console.warn('[qq] 查询歌手 MID 失败，使用原始 ID：' + (e && e.message ? e.message : e));
+        console.warn('[qq] 查询歌手 MID 失败，使用原始 ID：' + cleanErrorText(e));
         return null;
       });
       if (info?.SingerMid) mid = String(info.SingerMid);
     } catch (e) {
-      console.warn('[qq] 处理歌手 MID 失败：' + (e && e.message ? e.message : e));
+      console.warn('[qq] 处理歌手 MID 失败：' + cleanErrorText(e));
     }
   }
   mid = String(mid).trim();
@@ -1008,7 +1009,7 @@ async function reportQQPlay(midValue) {
     let numId = qqNumericIdCache.get(mid);
     if (!numId) {
       const song = await songDetail(mid).catch((e) => {
-        console.warn('[qq] 播放上报查询歌曲 ID 失败：' + (e && e.message ? e.message : e));
+        console.warn('[qq] 播放上报查询歌曲 ID 失败：' + cleanErrorText(e));
         return null;
       });
       numId = Number(song?.id);
@@ -1018,7 +1019,7 @@ async function reportQQPlay(midValue) {
     lastQQReport = { mid, at: now };
     await cgi('music.musicasset.PlayRecentlyWrite', 'ReportPlayRecentlyInfo', { data: [{ id: String(numId), type: 2, lastTime: Math.floor(now / 1000), listenCnt: 1, auxillaryID: mid }] }, { session: credential });
   } catch (e) {
-    console.warn('[qq] 播放上报失败：' + (e && e.message ? e.message : e));
+    console.warn('[qq] 播放上报失败：' + cleanErrorText(e));
   }
 }
 
@@ -1045,7 +1046,7 @@ export async function profile() {
   const user = { id: String(saved.id || credential.uin), name: saved.name || t('QQ音乐用户'), imageUrl: saved.imageUrl || '' };
   const euin = String(credential.encryptUin || credential.euin || '');
   const safe = (promise) => Promise.resolve(promise).then((value) => value || null).catch((e) => {
-    console.warn('[qq] 个人资料分段读取失败：' + (e && e.message ? e.message : e));
+    console.warn('[qq] 个人资料分段读取失败：' + cleanErrorText(e));
     return null;
   });
   const [homepage, loginInfo, vip, power, gene, created, albums, recentTracks] = await Promise.all([

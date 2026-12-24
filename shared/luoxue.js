@@ -12,6 +12,7 @@ import { scoped } from './storage.js';
 import { findId } from './searchid.js';
 import { cappedTimeoutMs, pushAmbientDeadline, popAmbientDeadline } from './deadline.js';
 import { unmaskText, unwrapMaskedUrl } from './unmask.js';
+import { cleanErrorText } from './error-text.js';
 import {
   currentNoticeMode, noticeSeen, clearPendingNotice, deferNotice, showLiveNotice, sameNoticeTrack,
 } from './notice.js';
@@ -1386,16 +1387,6 @@ function effectiveSourceType(type, url) {
   if (suffix === 'mp3' && (rank < 0 || rank >= qualityRank('flac'))) return '320k';
   if (suffix === 'flac' && rank >= 0 && rank < qualityRank('flac')) return 'flac';
   return type;
-}
-
-function cleanErrorText(value) {
-  let text = value && value.message ? value.message : String(value ?? '');
-  text = unmaskText(text);
-  text = text.replace(/https?:\/\/[^\s"'<>]+/g, (url) => {
-    try { return new URL(url).host; } catch (_) { return '[链接]'; }
-  });
-  text = text.replace(/\s+/g, ' ').trim();
-  return text.length > 180 ? text.slice(0, 177) + '…' : text;
 }
 
 function clipText(value, max) {

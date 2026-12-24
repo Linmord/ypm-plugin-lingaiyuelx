@@ -9,6 +9,7 @@ import { t } from './i18n.js';
 import { createQr, exchange as exchangeWxCode, pollStatus, STATUS as WX_STATUS } from './wxlogin.js';
 import { createQr as createQqQr, exchange as exchangeQqCode, pollStatus as pollQqStatus, STATUS as QQ_STATUS } from './qqlogin.js';
 import * as accounts from '../../shared/accounts.js';
+import { cleanErrorText } from '../../shared/error-text.js';
 
 let attempt = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -286,7 +287,7 @@ export function accounts_() {
   return accounts.publicView('qq');
 }
 
-/** 逐个检查账号登录态，更新「已失效」标记（控制台的「检查登录状态」用） */
+/** 逐个检查账号登录态，更新「已失效」标记（控制台的「检查登录状态」用）；只有确实过期才标记失效，网络错误不动标记 */
 export async function verifyAccounts() {
   const generation = epoch();
   for (const saved of accounts.list('qq')) {
@@ -299,8 +300,11 @@ export async function verifyAccounts() {
       const user = await verify(saved.credential, () => {});
       accounts.upsert('qq', { ...saved, name: user.name || saved.name, imageUrl: user.imageUrl || saved.imageUrl || '', invalid: false, invalidAt: 0 }, { keepActive: true });
     } catch (e) {
-      console.warn('[qq] 检查账号「' + (saved.name || saved.id) + '」登录态失败：' + (e && e.message ? e.message : e));
-      accounts.upsert('qq', { ...saved, invalid: true, invalidAt: Date.now() }, { keepActive: true });
+      if (e && e.code === 'signIn') {
+        accounts.upsert('qq', { ...saved, invalid: true, invalidAt: Date.now() }, { keepActive: true });
+      } else {
+        console.warn('[qq] 检查账号「' + (saved.name || saved.id) + '」登录态失败：' + cleanErrorText(e));
+      }
     }
   }
   syncActiveQQSession();
