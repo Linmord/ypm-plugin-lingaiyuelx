@@ -95,7 +95,7 @@ function officialBridgeProvider() {
       const raw = String(host.setting('officialBridgeProvider') || '').trim().toLowerCase();
       if (PROVIDERS.includes(raw)) return raw;
     }
-  } catch (_) {}
+  } catch (_) { /* 宿主未提供 setting 时按默认平台 */ }
   return PRIMARY;
 }
 
@@ -239,7 +239,7 @@ function maybeInvalidateOnProviderChange() {
       if (accountsNow !== polledAccountStamp) polledAccountStamp = accountsNow;
     }
     if (changed) invalidateHostCache();
-  } catch (_) {}
+  } catch (_) { /* 轮询失败静默：控制台未启动是常态，下个 2 秒周期继续 */ }
 }
 
 /**
@@ -1093,7 +1093,10 @@ async function showOfficialNotice(wanted, text) {
       return;
     }
     deferNotice(wanted, 'official', text);
-  } catch (_) {}
+  } catch (e) {
+    // 提示规则（每次播放/首次播放）失效时用户只会看到“没有提示”，必须留下线索
+    console.warn('[official-bridge] 命中提示发送失败：' + (e && e.message ? e.message : e));
+  }
 }
 
 async function finishOfficialNotice(wanted, provider, account, result) {
@@ -1101,7 +1104,9 @@ async function finishOfficialNotice(wanted, provider, account, result) {
     const audioInfo = await luoxue.probeAudioMeta(result?.url, OFFICIAL_NOTICE_PROBE_MS);
     const text = officialNoticeText(provider, account, result, audioInfo);
     await showOfficialNotice(wanted, text);
-  } catch (_) {
+  } catch (e) {
+    // 探测失败时提示仍会退回接口档位，这里只记录原因不打断播放
+    console.warn('[official-bridge] 音质探测失败，改用接口档位：' + (e && e.message ? e.message : e));
   } finally {
     officialNoticeProbes.delete(wanted);
   }

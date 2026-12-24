@@ -158,12 +158,12 @@ function writeSettings(next) {
     if (name !== prevProvider && ['netease', 'qq'].includes(name) && typeof hostBridge !== 'undefined') {
       hostBridge.storage.set('p:core:providerOverride', name);
     }
-  } catch (_) {}
+  } catch (e) { log('[settings] 同步 providerOverride 失败：' + (e && e.message ? e.message : e)); }
 }
 function forceProviderOverride(name) {
   try {
     if (['netease', 'qq'].includes(name) && typeof hostBridge !== 'undefined') hostBridge.storage.set('p:core:providerOverride', name);
-  } catch (_) {}
+  } catch (e) { log('[settings] 写入 providerOverride 失败：' + (e && e.message ? e.message : e)); }
 }
 function migrateLegacySettings() {
   const current = readSettings();

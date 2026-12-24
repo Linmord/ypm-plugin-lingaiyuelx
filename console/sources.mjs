@@ -1719,7 +1719,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
         logf('[evaluate] 评测异常：' + job.error);
       }
     };
-    setTimeout(() => { run().catch(() => {}); }, 0);
+    setTimeout(() => { run().catch((e) => logf('[evaluate] 评测任务启动失败：' + (e && e.message ? e.message : e))); }, 0);
     return { started: true, job: evaluationSnapshot(job) };
   }
 
@@ -2579,9 +2579,9 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
   }
 
   function startScheduler() {
-    autoStart = setTimeout(() => { tick('startup').catch(() => {}); }, 1200);
+    autoStart = setTimeout(() => { tick('startup').catch((e) => logf('[sources] 启动同步失败：' + (e && e.message ? e.message : e))); }, 1200);
     if (autoStart.unref) autoStart.unref();
-    autoTimer = setInterval(() => { tick('interval').catch(() => {}); }, 10 * 60 * 1000);
+    autoTimer = setInterval(() => { tick('interval').catch((e) => logf('[sources] 定时同步失败：' + (e && e.message ? e.message : e))); }, 10 * 60 * 1000);
     if (autoTimer.unref) autoTimer.unref();
   }
 

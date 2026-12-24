@@ -198,7 +198,7 @@ export async function artist({ id }) {
       const st = await cgi('Concern.ConcernSystemServer', 'cgi_qry_concern_status', { vec_userinfo: [{ usertype: 1, userid: id }], opertype: 5, encrypt_singerid: 1 }, { session: credential, comm: { ct: 20, cv: 2276, platform: 'wk_v17', g_tk: gTk, g_tk_new_20200303: gTk, needNewCode: 1, notice: 0 } });
       const v = st?.map_singer_status?.[id];
       if (typeof v === 'number') info.following = v === 1;
-    } catch (_) {}
+    } catch (_) { /* 关注状态取不到时保持默认，不影响歌手页主体 */ }
   }
   const artistAlbums = mapAlbums(albums.albumList || albums.list).map((album) =>
     album.artists?.length ? album : { ...album, artists: [{ id: info.id, name: info.name, imageUrl: info.imageUrl }] });
@@ -565,8 +565,8 @@ export async function saveAlbum({ id: value, on } = {}) {
   const rawId = resourceId(value);
   let albumId = null;
   let detailError = null;
-  if (/^\d+$/.test(rawId)) {
-    try { albumId = numeric(rawId); } catch (_) {}
+  if (/^\d+$/.test(rawId) && Number.isSafeInteger(Number(rawId))) {
+    albumId = Number(rawId);
   }
   if (albumId == null) {
     try {
@@ -635,10 +635,9 @@ export async function followArtist({ id: value, on } = {}) {
     fail('unavailable', '该歌手缺少可识别的ID，无法关注');
   }
   if (/^\d+$/.test(mid)) {
-    try {
-      const info = await cgi('music.UnifiedHomepage.UnifiedHomepageSrv', 'GetHomepageHeader', { SingerMid: mid }, { session: credential, platform: 'android' }).catch(() => null);
-      if (info?.SingerMid) mid = String(info.SingerMid);
-    } catch (_) {}
+    // 请求已经把失败转成 null，无需再套一层 try/catch
+    const info = await cgi('music.UnifiedHomepage.UnifiedHomepageSrv', 'GetHomepageHeader', { SingerMid: mid }, { session: credential, platform: 'android' }).catch(() => null);
+    if (info?.SingerMid) mid = String(info.SingerMid);
   }
   mid = String(mid).trim();
   if (!mid) fail('unavailable', '无法识别歌手ID');
@@ -1007,7 +1006,10 @@ async function reportQQPlay(midValue) {
     }
     lastQQReport = { mid, at: now };
     await cgi('music.musicasset.PlayRecentlyWrite', 'ReportPlayRecentlyInfo', { data: [{ id: String(numId), type: 2, lastTime: Math.floor(now / 1000), listenCnt: 1, auxillaryID: mid }] }, { session: credential });
-  } catch (_) {}
+  } catch (e) {
+    // 上报是后台行为，失败只记日志，不影响播放
+    console.warn('[qq] 播放上报失败：' + (e && e.message ? e.message : e));
+  }
 }
 
 export async function nowPlaying({ track } = {}) {
