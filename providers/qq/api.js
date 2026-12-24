@@ -1,5 +1,5 @@
 import * as accountStore from '../../shared/accounts.js';
-import { cgi, webGet, fail, guid, requireAccount, resourceId, playlistWriteCgi, session } from './client.js';
+import { cgi, webGet, fail, guid, requireAccount, resourceId, playlistWriteCgi, session, epoch } from './client.js';
 import { scoped, qualityOf } from '../../shared/storage.js';
 const store = scoped('qq');
 import { t } from './i18n.js';
@@ -216,6 +216,7 @@ export async function artist({ id }) {
 /** 歌单内容缓存：同一个歌单 5 分钟内重复打开不再请求服务端 */
 const PLAYLIST_TTL = 5 * 60 * 1000;
 const playlistCache = new Map();
+const playlistCacheKey = (raw) => 'pl:' + (accountStore.activeId('qq') || '-') + ':' + raw;
 const DISSINFO_COOLDOWN = 2 * 60 * 1000;
 let dissInfoBlockedUntil = 0;
 
@@ -231,6 +232,66 @@ function cacheSet(key, value) {
   if (playlistCache.size > 30) playlistCache.delete(playlistCache.keys().next().value);
   playlistCache.set(key, { at: Date.now(), value });
 }
+
+function invalidateCache(...paths) {
+  try {
+    const fn = typeof host !== 'undefined' && host.cache && host.cache.invalidate;
+    if (typeof fn !== 'function') return;
+    if (!paths.length) fn();
+    else fn(paths.length === 1 ? paths[0] : paths);
+  } catch (_) { /* 老宿主没有缓存失效接口时忽略 */ }
+}
+
+// 会话键带账号与 epoch，A→B→A 也能识别旧一代在途请求。
+const sessionKey = () => `${accountStore.activeId('qq') || '-'}:${epoch()}`;
+// 打开歌单时记下远端曲目 MID 顺序，排序前据此校验顺序是否被别处改动。
+const playlistOrders = new Map();
+// 同一歌单的拖拽串行队列（键为 orderKey），防止并发拖拽基于同一旧顺序互相覆盖。
+const moveQueues = new Map();
+
+function rememberPlaylistOrder(orderKey, ids) {
+  playlistOrders.delete(orderKey);
+  // 超上限只淘汰最旧基线（Map 保持插入序），不连带清掉其它歌单刚更新的基线。
+  if (playlistOrders.size >= 100) {
+    const oldest = playlistOrders.keys().next().value;
+    playlistOrders.delete(oldest);
+  }
+  playlistOrders.set(orderKey, ids);
+}
+
+function recordPlaylistOrder(raw, info) {
+  if (!info || info.fixed || info.truncated) return;
+  const ids = (info.tracks || []).map((track) => String(track?.id || ''));
+  if (!ids.length || ids.some((id) => !id)) return;
+  rememberPlaylistOrder(`${sessionKey()}:${raw}`, ids);
+}
+
+// 前一次任务无论成功或抛错，队列链都继续，后续拖拽不会被卡死。
+function serializeMove(orderKey, task) {
+  const prev = moveQueues.get(orderKey) || Promise.resolve();
+  const run = prev.then(task, task);
+  const tail = run.catch(() => {});
+  moveQueues.set(orderKey, tail);
+  tail.finally(() => {
+    if (moveQueues.get(orderKey) === tail) moveQueues.delete(orderKey);
+  });
+  return run;
+}
+
+// 原始歌曲行可能是裸 song 对象，也可能被 songInfo/musicData 包裹。
+const songRow = (row) => row?.songInfo || row?.song_info || row?.musicData || row?.track || row || {};
+// 与 models.track 的 id 取值顺序保持一致，基线比对用的是 MID 而非数字 songId。
+const rowTrackId = (row) => {
+  const song = songRow(row);
+  return String(song.mid || song.songmid || song.songMid || song.song_mid || song.id || song.songid || song.songId || '');
+};
+// QQMusicApi to_songlist_write_type：0/1 → 0，5/111/112/113 → 原值，其它 → 1。
+const toSonglistType = (value) => {
+  const type = Number(value);
+  if (type === 0 || type === 1) return 0;
+  if (type === 5 || type === 111 || type === 112 || type === 113) return type;
+  return 1;
+};
 
 const dissRejected = (e) => Boolean(e && e.code === 'failed' && /500003|500020/.test(String(e.message || '')));
 
@@ -459,9 +520,12 @@ export async function playlist({ id }) {
     if (!detail.tracks.length) fail('unavailable', '这个排行榜暂时没有歌曲');
     return topPagePlaylist(raw, detail.info, detail.tracks);
   }
-  const cacheKey = 'pl:' + (accountStore.activeId('qq') || '-') + ':' + raw;
+  const cacheKey = playlistCacheKey(raw);
   const cached = cacheGet(cacheKey);
-  if (cached) return cached;
+  if (cached) {
+    recordPlaylistOrder(raw, cached);
+    return cached;
+  }
 
   const playlistId = numeric(raw);
   let page = null;
@@ -498,7 +562,105 @@ export async function playlist({ id }) {
   });
   const result = { ...base, tracks: mapTracks(capped), trackCount: total || capped.length, truncated: total > capped.length };
   cacheSet(cacheKey, result);
+  recordPlaylistOrder(raw, result);
   return result;
+}
+
+/** 拖拽排序：to 是移除 from 后的最终插入位置，与网易云版语义一致。 */
+export async function movePlaylistTrack({ id: value, from, to } = {}) {
+  // 整数/非负基本校验与恒等短路放在入队前，省一次无效排队和远端请求。
+  if (![from, to].every((pos) => Number.isInteger(pos) && pos >= 0)) {
+    fail('failed', '歌单曲目位置无效');
+  }
+  if (from === to) return;
+  requireAccount();
+  const playlistId = numeric(value);
+  const rawId = String(playlistId);
+  const key = sessionKey();
+  const sameSession = () => sessionKey() === key;
+  const orderKey = `${key}:${rawId}`;
+  const cacheKey = playlistCacheKey(rawId);
+
+  return serializeMove(orderKey, async () => {
+    if (!sameSession()) fail('signIn', 'QQ 音乐账号已切换，请重新打开歌单后再排序');
+    // 打开时已被截断（超过 PLAYLIST_MAX）的歌单直接拒绝：
+    // 只提交部分曲目会让服务端打乱未提交曲目的顺序，宁可不支持也不冒丢序风险。
+    const opened = cacheGet(cacheKey);
+    if (opened?.truncated) fail('unsupported', '这个歌单超过 300 首，暂不支持拖拽排序');
+    const credential = currentCredential();
+    if (!credential.musickey) fail('signIn', '请先登录 QQ 音乐');
+    const created = await fetchCreatedPlaylists(credential);
+    if (!sameSession()) fail('signIn', 'QQ 音乐账号已切换，请重新打开歌单后再排序');
+    // 只允许当前账号自建歌单：收藏别人的公开歌单不在 GetPlaylistByUin 结果里。
+    const match = created.find((item) => [item.tid, item.disstid, item.dissid, item.dirid, item.dirId, item.id]
+      .some((candidate) => String(candidate ?? '') === rawId));
+    if (!match) fail('unsupported', '这个歌单不支持排序');
+    const dirId = Number(match.dirid ?? match.dirId);
+    const tid = Number(match.tid ?? match.disstid ?? match.dissid ?? rawId);
+    if (!Number.isSafeInteger(dirId) || dirId <= 0 || !Number.isSafeInteger(tid) || tid <= 0) {
+      fail('unavailable', 'QQ 音乐没有返回有效的歌单目录编号，无法排序');
+    }
+    const info = model.playlist(match, { mine: true });
+    if (specialDir(dirId) || info.fixed) fail('unsupported', '这个歌单不支持排序');
+
+    // SeqSonglist 必须提交歌单内全部曲目：拉取完整原始行数组，绝不拿 300 首上限的缓存凑数。
+    const rows = [];
+    let offset = 0;
+    let total = 0;
+    for (let page = 0; ; page++) {
+      if (page > 10) fail('unavailable', 'QQ 音乐没有返回完整的歌单曲目，无法排序');
+      const data = await cgi('music.srfDissInfo.DissInfo', 'CgiGetDiss', {
+        disstid: tid, dirid: 0, tag: 1, userinfo: 1, orderlist: 1,
+        song_begin: offset, song_num: 300,
+      }, { session: credential });
+      if (!sameSession()) fail('signIn', 'QQ 音乐账号已切换，请重新打开歌单后再排序');
+      const detail = data?.cdlist?.[0] || data || {};
+      const batch = model.list(detail.songlist);
+      if (!page) {
+        total = Number(detail.total_song_num ?? detail.songnum ?? detail.total_num ?? 0) || 0;
+        if (!Number.isSafeInteger(total) || total <= 0) fail('unavailable', 'QQ 音乐没有返回完整的歌单曲目，无法排序');
+        if (total > PLAYLIST_MAX) fail('unsupported', '这个歌单超过 300 首，暂不支持拖拽排序');
+      }
+      if (!batch.length || rows.length + batch.length > total) {
+        fail('unavailable', 'QQ 音乐没有返回完整的歌单曲目，无法排序');
+      }
+      rows.push(...batch);
+      if (rows.length >= total) break;
+      offset += batch.length;
+    }
+    if (rows.length !== total) fail('unavailable', 'QQ 音乐没有返回完整的歌单曲目，无法排序');
+
+    const ids = rows.map(rowTrackId);
+    if (ids.some((id) => !id)) fail('unavailable', 'QQ 音乐没有返回完整的歌单曲目，无法排序');
+    const expected = playlistOrders.get(orderKey);
+    if (expected && (ids.length !== expected.length || ids.some((itemId, idx) => itemId !== expected[idx]))) {
+      playlistOrders.delete(orderKey);
+      playlistCache.delete(cacheKey);
+      invalidateCache(`playlist/${rawId}`, 'library/playlists');
+      fail('failed', '歌单顺序已变化，请重新打开后再排序');
+    }
+    if (![from, to].every((pos) => Number.isInteger(pos) && pos >= 0 && pos < ids.length)) {
+      fail('failed', '歌单曲目位置无效');
+    }
+    const reordered = rows.slice();
+    const [moved] = reordered.splice(from, 1);
+    reordered.splice(to, 0, moved);
+    // 按位置映射，不按 mid 去重：歌单内可能包含重复歌曲，漏掉任何一首都会打乱远端顺序。
+    const v_songPair = reordered.map((row) => {
+      const song = songRow(row);
+      const songId = Number(song.id ?? song.songid ?? song.songId);
+      if (!Number.isSafeInteger(songId) || songId <= 0) {
+        fail('unavailable', 'QQ 音乐没有返回完整的歌曲编号，无法排序');
+      }
+      return { songId, songType: toSonglistType(song.type ?? song.songtype ?? song.songType) };
+    });
+    await playlistWriteCgi('music.musicasset.PlaylistDetailWrite', 'SeqSonglist', { dirId, tid, v_songPair }, credential);
+    // 远端写请求已带旧账号身份发出；此时若已切号则抛错并停止写缓存。
+    if (!sameSession()) fail('signIn', 'QQ 音乐账号已切换，请重新打开歌单后再排序');
+    rememberPlaylistOrder(orderKey, reordered.map(rowTrackId));
+    playlistCache.delete(cacheKey);
+    invalidateCache(`playlist/${rawId}`, 'library/playlists');
+  });
 }
 
 async function fetchCreatedPlaylists(credential = currentCredential()) {

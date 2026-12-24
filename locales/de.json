@@ -232,5 +232,15 @@
   "复制终端命令": "Terminalbefehl kopieren",
   "已复制终端命令，粘贴到终端运行即可": "Terminalbefehl kopiert. Zum Ausführen in ein Terminal einfügen.",
   "已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）": "Zu {other} gewechselt; Home oder Entdecken erneut öffnen (Avatar wird nach dem Neuladen aktualisiert)",
-  "无法自动打开浏览器，请手动访问 {url}": "Der Browser konnte nicht automatisch geöffnet werden. Bitte öffne {url} manuell"
+  "无法自动打开浏览器，请手动访问 {url}": "Der Browser konnte nicht automatisch geöffnet werden. Bitte öffne {url} manuell",
+  "歌单曲目位置无效": "Ungültige Titelposition in der Wiedergabeliste",
+  "这个歌单不支持排序": "Diese Wiedergabeliste kann nicht neu sortiert werden",
+  "歌单顺序已变化，请重新打开后再排序": "Die Reihenfolge der Wiedergabeliste hat sich geändert. Bitte erneut öffnen",
+  "QQ 音乐账号已切换，请重新打开歌单后再排序": "QQ-Music-Konto gewechselt. Bitte Wiedergabeliste erneut öffnen",
+  "网易云账号已切换，请重新打开歌单后再排序": "NetEase-Cloud-Music-Konto gewechselt. Bitte Wiedergabeliste erneut öffnen",
+  "这个歌单超过 300 首，暂不支持拖拽排序": "Diese Wiedergabeliste hat mehr als 300 Titel und kann nicht neu sortiert werden",
+  "QQ 音乐没有返回有效的歌单目录编号，无法排序": "QQ Music hat keine gültige Wiedergabelisten-ID zurückgegeben",
+  "QQ 音乐没有返回完整的歌单曲目，无法排序": "QQ Music hat nicht die vollständige Titelliste zurückgegeben",
+  "QQ 音乐没有返回完整的歌曲编号，无法排序": "QQ Music hat nicht für alle Titel eine gültige Nummer zurückgegeben",
+  "请先登录 QQ 音乐": "Bitte zuerst bei QQ Music anmelden"
 }

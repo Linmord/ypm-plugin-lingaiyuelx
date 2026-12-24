@@ -232,5 +232,15 @@
   "复制终端命令": "Copiar comando de terminal",
   "已复制终端命令，粘贴到终端运行即可": "Comando de terminal copiado. Pégalo en una terminal para ejecutarlo.",
   "已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）": "Cambiado a {other}; vuelve a Inicio o Descubrir (el avatar se actualiza al recargar el plugin)",
-  "无法自动打开浏览器，请手动访问 {url}": "No se pudo abrir el navegador automáticamente. Abre {url} manualmente"
+  "无法自动打开浏览器，请手动访问 {url}": "No se pudo abrir el navegador automáticamente. Abre {url} manualmente",
+  "歌单曲目位置无效": "Posición de canción no válida en la lista de reproducción",
+  "这个歌单不支持排序": "Esta lista de reproducción no admite reordenación",
+  "歌单顺序已变化，请重新打开后再排序": "El orden de la lista ha cambiado. Vuelve a abrirla antes de reordenar",
+  "QQ 音乐账号已切换，请重新打开歌单后再排序": "Se cambió la cuenta de QQ Music. Vuelve a abrir la lista antes de reordenar",
+  "网易云账号已切换，请重新打开歌单后再排序": "Se cambió la cuenta de NetEase Cloud Music. Vuelve a abrir la lista antes de reordenar",
+  "这个歌单超过 300 首，暂不支持拖拽排序": "Esta lista supera las 300 canciones y no admite reordenación",
+  "QQ 音乐没有返回有效的歌单目录编号，无法排序": "QQ Music no devolvió un ID de carpeta válido; no se puede reordenar",
+  "QQ 音乐没有返回完整的歌单曲目，无法排序": "QQ Music no devolvió la lista completa de canciones; no se puede reordenar",
+  "QQ 音乐没有返回完整的歌曲编号，无法排序": "QQ Music no devolvió los identificadores de todas las canciones",
+  "请先登录 QQ 音乐": "Inicia sesión en QQ Music primero"
 }

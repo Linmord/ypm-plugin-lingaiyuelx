@@ -275,13 +275,13 @@ await runCase('movePlaylistTrack：非本人歌单与 fixed 歌单拒绝，且�
   }
 });
 
-await runCase('movePlaylistTrack：QQ 音源返回 unsupported，不发起远端请求', async () => {
+await runCase('movePlaylistTrack：QQ 音源未登录返回 signIn，不发起远端请求', async () => {
   reset('100');
   calls.length = 0;
   handler = async () => assert.fail('QQ 排序不应发起请求');
   await assert.rejects(
     () => root.movePlaylistTrack({ id: 'qq:0039MnYb0qxYhV', from: 0, to: 1 }),
-    (e) => e.code === 'unsupported',
+    (e) => e.code === 'signIn',
   );
   assert.equal(calls.length, 0);
 });

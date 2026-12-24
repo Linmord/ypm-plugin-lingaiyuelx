@@ -1,0 +1,375 @@
+// QQ 音乐歌单曲目拖拽排序（movePlaylistTrack）回归测试。
+// 运行：node --test tests/qq-move-playlist-track.test.mjs
+// 按 URL 分发 mock：musics.fcg = cgi 读，musicu.fcg = playlistWriteCgi 写，c.y.qq.com = webGet。
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import * as accounts from '../shared/accounts.js';
+import { credSet } from '../shared/credential-store.js';
+import { switchAccount } from '../providers/qq/login.js';
+import { epoch } from '../providers/qq/client.js';
+import { playlist, movePlaylistTrack } from '../providers/qq/api.js';
+
+const storage = new Map();
+const files = new Map();
+const invalidated = [];
+const calls = [];
+let handler = async () => ({ code: 0, req_0: { code: 0, data: {} } });
+
+globalThis.host = {
+  __console: true,
+  dir: '/tmp/fake-plugin',
+  platform: process.platform,
+  t: (message) => String(message),
+  setting: () => '',
+  storage: {
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    remove: (key) => storage.delete(key),
+  },
+  files: {
+    readText: (name) => files.get(name) ?? '',
+    write: (name, text) => files.set(name, text),
+  },
+  cache: { invalidate: (...args) => invalidated.push(args.flat()) },
+  crypto: { md5: (text) => 'md5:' + String(text).length },
+  ui: { toast: () => {} },
+  openURL: () => {},
+  spawn: () => ({ pid: 1, kill() {} }),
+};
+
+globalThis.fetch = async (url, options = {}) => {
+  const u = String(url);
+  let call;
+  if (u.includes('/cgi-bin/musicu.fcg')) {
+    const body = JSON.parse(options.body || '{}');
+    call = {
+      channel: 'write', url: u,
+      module: body.req_0?.module, method: body.req_0?.method, param: body.req_0?.param,
+    };
+  } else if (u.includes('/cgi-bin/musics.fcg')) {
+    const body = JSON.parse(options.body || '{}');
+    call = {
+      channel: 'cgi', url: u,
+      module: body.req_0?.module, method: body.req_0?.method, param: body.req_0?.param,
+    };
+  } else if (u.includes('c.y.qq.com')) {
+    call = { channel: 'web', url: u, query: new URL(u).searchParams };
+  } else {
+    throw new Error('未预期的请求地址：' + u);
+  }
+  calls.push(call);
+  const body = await handler(call);
+  return { ok: true, status: 200, json: async () => body };
+};
+
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+};
+const waitFor = async (predicate, label) => {
+  for (let i = 0; i < 200; i++) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error('等待超时：' + label);
+};
+const cgiResult = (data) => ({ code: 0, req_0: { code: 0, data } });
+const writeResult = () => ({ code: 0, req_0: { code: 0, data: { retCode: 0 } } });
+const seedAccount = (userId) => accounts.upsert('qq', {
+  id: String(userId), name: 'u' + userId, imageUrl: '',
+  credential: { uin: String(userId), musickey: 'key-' + userId, loginType: 6 },
+});
+let epochSeq = 5000;
+const reset = (userId = '100') => {
+  storage.clear();
+  files.clear();
+  invalidated.length = 0;
+  calls.length = 0;
+  accounts.clear('qq');
+  credSet('p:qq:sessionEpoch', ++epochSeq);
+  seedAccount('100');
+  seedAccount('200');
+  switchAccount(userId);
+  invalidated.length = 0;
+  calls.length = 0;
+};
+
+const PLAYLIST_ID = '777002';
+const DIR_ID = 50002;
+const TID = 777002;
+const OWNER = '100';
+const createdPlaylists = () => [
+  { tid: 201, dirid: 201, title: '我喜欢' },
+  { tid: TID, dirid: DIR_ID, title: '自建歌单' },
+];
+// mid 与数字 songId 刻意不同，确保写参数用的是数字 songId 而不是 mid。
+const makeRows = (mids, types = []) => mids.map((mid, i) => ({
+  id: 100000 + i,
+  mid,
+  type: types[i] ?? 0,
+  title: 'song-' + mid,
+}));
+const midsOf = (rows) => rows.map((row) => row.mid);
+const writes = () => calls.filter((c) => c.channel === 'write');
+
+function installRoutes({ rows, created = createdPlaylists(), total = rows.length, onWrite } = {}) {
+  const state = { rows: rows.slice(), created, total, songBeginCalls: 0 };
+  handler = async (call) => {
+    if (call.channel === 'web') {
+      const visible = state.rows.slice(0, 300);
+      return {
+        code: 0,
+        cdlist: [{
+          disstid: String(call.query.get('disstid')),
+          dirinfo: { dirid: DIR_ID },
+          total_song_num: state.total,
+          songlist: visible,
+        }],
+      };
+    }
+    if (call.channel === 'cgi' && call.module === 'music.musicasset.PlaylistBaseRead' && call.method === 'GetPlaylistByUin') {
+      return cgiResult({ v_playlist: state.created });
+    }
+    if (call.channel === 'cgi' && call.module === 'music.srfDissInfo.DissInfo' && call.method === 'CgiGetDiss') {
+      const begin = Number(call.param?.song_begin || 0);
+      const size = Number(call.param?.song_num || 300);
+      if (begin === 0) state.songBeginCalls++;
+      return cgiResult({
+        cdlist: [{
+          total_song_num: state.total,
+          songlist: state.rows.slice(begin, begin + size),
+        }],
+      });
+    }
+    if (call.channel === 'write' && call.method === 'SeqSonglist') {
+      if (onWrite) await onWrite(call, state);
+      else {
+        const byId = new Map(state.rows.map((row) => [row.id, row]));
+        state.rows = call.param.v_songPair.map((pair) => ({ ...byId.get(pair.songId), id: pair.songId, type: pair.songType }));
+      }
+      return writeResult();
+    }
+    return cgiResult({});
+  };
+  return state;
+}
+
+let failed = false;
+async function runCase(name, fn) {
+  test(name, async () => {
+    try { await fn(); } catch (e) { failed = true; throw e; }
+  });
+}
+
+await runCase('他人收藏歌单与 dirid=201 fixed 歌单均返回 unsupported，且零写请求', async () => {
+  reset(OWNER);
+  const state = installRoutes({ rows: makeRows(['mA', 'mB']) });
+  await playlist({ id: '888888' });
+  await assert.rejects(
+    () => movePlaylistTrack({ id: '888888', from: 0, to: 1 }),
+    (e) => e.code === 'unsupported' && /不支持排序/.test(e.message),
+  );
+  await playlist({ id: '201' });
+  await assert.rejects(
+    () => movePlaylistTrack({ id: '201', from: 0, to: 1 }),
+    (e) => e.code === 'unsupported' && /不支持排序/.test(e.message),
+  );
+  assert.equal(writes().length, 0);
+  assert.equal(state.songBeginCalls, 0);
+});
+
+await runCase('from===to 短路、负数/非整数位置、越界 to 均零写请求', async () => {
+  reset(OWNER);
+  installRoutes({ rows: makeRows(['mA', 'mB', 'mC']) });
+  calls.length = 0;
+  await movePlaylistTrack({ id: PLAYLIST_ID, from: 1, to: 1 });
+  assert.equal(calls.length, 0, 'from===to 不应发起任何远端请求');
+  for (const [from, to] of [[-1, 1], [0, 1.5], ['0', 1], [0, -2]]) {
+    await assert.rejects(
+      () => movePlaylistTrack({ id: PLAYLIST_ID, from, to }),
+      (e) => e.code === 'failed' && /位置无效/.test(e.message),
+    );
+  }
+  assert.equal(writes().length, 0);
+  await assert.rejects(
+    () => movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 3 }),
+    (e) => e.code === 'failed' && /位置无效/.test(e.message),
+  );
+  assert.equal(writes().length, 0, '越界 to 不得发送写请求');
+});
+
+await runCase('正常拖拽：完整 v_songPair、dirId/tid、songType 映射，连续两次拖拽基于新顺序', async () => {
+  reset(OWNER);
+  // A: type 0→0, B: type 5→5, C: type 99→1
+  // to 语义与网易云一致：移除 from 后的最终插入位置（splice(from,1) + splice(to,0,moved)）。
+  const state = installRoutes({ rows: makeRows(['mA', 'mB', 'mC'], [0, 5, 99]) });
+  await playlist({ id: PLAYLIST_ID });
+  calls.length = 0;
+  invalidated.length = 0;
+  // [A,B,C] from=0,to=1 → [B,A,C]
+  await movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 1 });
+  assert.equal(writes().length, 1);
+  const first = writes()[0];
+  assert.equal(first.module, 'music.musicasset.PlaylistDetailWrite');
+  assert.equal(first.method, 'SeqSonglist');
+  assert.equal(first.param.dirId, DIR_ID);
+  assert.equal(first.param.tid, TID);
+  assert.deepEqual(first.param.v_songPair, [
+    { songId: 100001, songType: 5 }, // mB
+    { songId: 100000, songType: 0 }, // mA
+    { songId: 100002, songType: 1 }, // mC
+  ]);
+  assert.deepEqual(midsOf(state.rows), ['mB', 'mA', 'mC']);
+  assert.ok(invalidated.some((x) => x.includes('playlist/' + PLAYLIST_ID)), '写后应失效歌单缓存');
+  const webReads = () => calls.filter((c) => c.channel === 'web').length;
+  assert.equal(webReads(), 0, '写后 playlistCache 应被删除');
+
+  // 紧接着基于新顺序再拖一次：from=0,to=2 → [mA,mC,mB]
+  calls.length = 0;
+  await movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 2 });
+  assert.equal(writes().length, 1);
+  assert.deepEqual(writes()[0].param.v_songPair.map((x) => x.songId), [100000, 100002, 100001]);
+  assert.deepEqual(midsOf(state.rows), ['mA', 'mC', 'mB']);
+});
+
+await runCase('打开歌单后远端顺序被外部改动 → failed「歌单顺序已变化」，不发写请求', async () => {
+  reset(OWNER);
+  const state = installRoutes({ rows: makeRows(['mA', 'mB', 'mC']) });
+  await playlist({ id: PLAYLIST_ID });
+  // 第二次打开命中 playlistCache，也应刷新/保持打开时看到的基线。
+  await playlist({ id: PLAYLIST_ID });
+  state.rows = makeRows(['mC', 'mA', 'mB']);
+  calls.length = 0;
+  await assert.rejects(
+    () => movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 1 }),
+    (e) => e.code === 'failed' && /顺序已变化/.test(e.message),
+  );
+  assert.equal(writes().length, 0);
+  const webReads = calls.filter((c) => c.channel === 'web').length;
+  assert.equal(webReads, 0, '顺序校验失败时应同时删除 playlistCache');
+});
+
+await runCase('CgiGetDiss 在途切号 → signIn，不写新账号缓存；A→B→A 代次同样拒绝', async () => {
+  for (const finalAccount of ['200', '100']) {
+    reset('100');
+    const gate = deferred();
+    let dissStarted = false;
+    let writeCount = 0;
+    handler = async (call) => {
+      if (call.channel === 'cgi' && call.method === 'GetPlaylistByUin') {
+        return cgiResult({ v_playlist: createdPlaylists() });
+      }
+      if (call.channel === 'cgi' && call.method === 'CgiGetDiss') {
+        dissStarted = true;
+        await gate.promise;
+        return cgiResult({ cdlist: [{ total_song_num: 3, songlist: makeRows(['mA', 'mB', 'mC']) }] });
+      }
+      if (call.channel === 'write') { writeCount++; return writeResult(); }
+      return cgiResult({});
+    };
+    const moving = movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 1 });
+    await waitFor(() => dissStarted, 'CgiGetDiss 在途');
+    switchAccount('200');
+    if (finalAccount === '100') switchAccount('100');
+    gate.resolve();
+    await assert.rejects(moving, (e) => e.code === 'signIn' && /账号已切换/.test(e.message));
+    assert.equal(writeCount, 0, '切号后不得发送 SeqSonglist');
+    assert.equal(calls.filter((c) => c.channel === 'write').length, 0);
+    // 切到 B 打开同一编号歌单应读到自己的数据，不被旧账号缓存污染。
+    switchAccount('200');
+    const bRows = makeRows(['mB1', 'mB2']);
+    handler = async (call) => {
+      if (call.channel === 'web') {
+        return { code: 0, cdlist: [{ disstid: PLAYLIST_ID, total_song_num: bRows.length, songlist: bRows }] };
+      }
+      return cgiResult({});
+    };
+    const opened = await playlist({ id: PLAYLIST_ID });
+    assert.deepEqual(opened.tracks.map((x) => x.id), ['mB1', 'mB2'], `代次 ${finalAccount} 不得写新账号缓存`);
+  }
+});
+
+await runCase('并发两次 movePlaylistTrack 串行执行，第二次读取发生在第一次写完之后', async () => {
+  reset(OWNER);
+  const gate = deferred();
+  let writeStarted = false;
+  let dissAfterWrite = 0;
+  let writesDone = 0;
+  const allRows = makeRows(['mA', 'mB', 'mC']);
+  let state = allRows.slice();
+  handler = async (call) => {
+    if (call.channel === 'web') {
+      return { code: 0, cdlist: [{ disstid: PLAYLIST_ID, total_song_num: state.length, songlist: state }] };
+    }
+    if (call.channel === 'cgi' && call.method === 'GetPlaylistByUin') {
+      return cgiResult({ v_playlist: createdPlaylists() });
+    }
+    if (call.channel === 'cgi' && call.method === 'CgiGetDiss') {
+      if (writesDone > 0) dissAfterWrite++;
+      const begin = Number(call.param?.song_begin || 0);
+      return cgiResult({ cdlist: [{ total_song_num: state.length, songlist: state.slice(begin, begin + 300) }] });
+    }
+    if (call.channel === 'write' && call.method === 'SeqSonglist') {
+      writeStarted = true;
+      await gate.promise;
+      writesDone++;
+      state = call.param.v_songPair.map((pair) => allRows.find((row) => row.id === pair.songId));
+      return writeResult();
+    }
+    return cgiResult({});
+  };
+  await playlist({ id: PLAYLIST_ID });
+  calls.length = 0;
+  const first = movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 2 });
+  await waitFor(() => writeStarted, '第一次写请求');
+  const second = movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 1 });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(dissAfterWrite, 0, '第二次读取必须等待第一次写完');
+  gate.resolve();
+  await Promise.all([first, second]);
+  assert.equal(dissAfterWrite, 1);
+  const allWrites = writes();
+  assert.equal(allWrites.length, 2);
+  assert.deepEqual(allWrites[0].param.v_songPair.map((x) => x.songId), [100001, 100002, 100000]);
+  assert.deepEqual(allWrites[1].param.v_songPair.map((x) => x.songId), [100002, 100001, 100000]);
+});
+
+await runCase('超过 300 首被截断的歌单与分页读取不全均拒绝写入', async () => {
+  reset(OWNER);
+  // 1) 打开时被截断（total > 300）
+  const bigRows = makeRows(Array.from({ length: 300 }, (_, i) => 'm' + i));
+  installRoutes({ rows: bigRows, total: 305 });
+  const opened = await playlist({ id: PLAYLIST_ID });
+  assert.equal(opened.truncated, true);
+  calls.length = 0;
+  await assert.rejects(
+    () => movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 1 }),
+    (e) => e.code === 'unsupported' && /超过 300 首/.test(e.message),
+  );
+  assert.equal(writes().length, 0);
+
+  // 2) 无截断缓存时远端 total 与实际返回行数不一致（分页读取不全）
+  reset(OWNER);
+  const partialId = '777003';
+  handler = async (call) => {
+    if (call.channel === 'cgi' && call.method === 'GetPlaylistByUin') {
+      return cgiResult({ v_playlist: [...createdPlaylists(), { tid: 777003, dirid: 50003, title: '分页不全歌单' }] });
+    }
+    if (call.channel === 'cgi' && call.method === 'CgiGetDiss') {
+      const begin = Number(call.param?.song_begin || 0);
+      return cgiResult({ cdlist: [{ total_song_num: 6, songlist: makeRows(['mA', 'mB', 'mC']).slice(begin, begin + 3) }] });
+    }
+    if (call.channel === 'write') return writeResult();
+    return cgiResult({});
+  };
+  await assert.rejects(
+    () => movePlaylistTrack({ id: partialId, from: 0, to: 1 }),
+    (e) => e.code === 'unavailable' && /没有返回完整的歌单曲目/.test(e.message),
+  );
+  assert.equal(writes().length, 0, '不得发送不完整的 v_songPair');
+});
+
+after(() => {
+  setImmediate(() => process.exit(failed ? 1 : 0));
+});
