@@ -426,6 +426,177 @@ await runCase('manipulatePlaylist：增删曲目后顺序基线失效，随后�
   assert.equal(moves[0].data.trackIds, JSON.stringify(['2', '3', '1', '4', '5']));
 });
 
+await runCase('home()：榜单 detail 在途切号，旧榜单/新歌/推荐歌单全部丢弃', async () => {
+  reset('100');
+  const gate = deferred();
+  let chartStarted = false;
+  const routes = baseHome({
+    '/api/toplist': { list: [{ id: 8801, name: 'A榜单', coverImgUrl: 'https://a.example/chart.jpg' }] },
+    // 不返回红心歌单，避免 liked detail 干扰榜单 detail 的 gate。
+    '/api/user/playlist': { playlist: [], more: false },
+    '/api/v6/playlist/detail': async () => {
+      chartStarted = true;
+      await gate.promise;
+      return { playlist: { id: 8801, tracks: [{ id: 777, name: 'A榜首', al: { picUrl: 'https://a.example/album.jpg' } }] } };
+    },
+  });
+  handler = async ({ path }) => (typeof routes[path] === 'function' ? routes[path]() : routes[path] || { code: 200 });
+  const homePromise = home();
+  await waitFor(() => chartStarted, '榜单详情请求');
+  switchAccount('200');
+  gate.resolve();
+  const result = await homePromise;
+  const text = JSON.stringify(result);
+  assert.equal(text.includes('A榜单'), false, '不能出现旧账号榜单');
+  assert.equal(text.includes('A推荐'), false, '不能出现旧账号推荐歌单');
+  assert.equal(text.includes('A新歌'), false, '不能出现旧账号新歌');
+  assert.equal(text.includes('https://a.example'), false, '不能出现旧账号封面/曲目');
+});
+
+const bLikedRoutes = async ({ path }) => {
+  if (path === '/api/user/playlist') {
+    return { playlist: [{ id: 2222, name: 'B喜欢', specialType: 5, creator: { userId: 200 } }], more: false };
+  }
+  if (path === '/api/v6/playlist/detail') {
+    return { playlist: { id: 2222, trackIds: [{ id: 901, at: 1700000000000 }], tracks: [{ id: 901, name: 'B曲目' }] } };
+  }
+  return { code: 200 };
+};
+const assertBLikedCacheIntact = async () => {
+  assert.deepEqual(storage.get('p:netease:likedIds'), ['901'], '不得删除 B 的 likedIds');
+  assert.ok(storage.get('p:netease:likedAt'), '不得删除 B 的 likedAt');
+  handler = async () => assert.fail('B 的内存 likedCache 不应被清空');
+  const cached = await liked({ offset: 0 });
+  assert.deepEqual(cached.tracks.map((x) => x.id), ['901']);
+};
+
+await runCase('manipulatePlaylist：在途切号抛 signIn 且不误删新账号 B 的喜欢缓存', async () => {
+  reset('100');
+  const gate = deferred();
+  let manipulateStarted = false;
+  handler = async ({ path }) => {
+    if (path === '/api/playlist/manipulate/tracks') {
+      manipulateStarted = true;
+      await gate.promise;
+      return { code: 200 };
+    }
+    return { code: 200 };
+  };
+  const addPromise = root.addToPlaylist({ id: 'netease:222', trackIds: ['5'] });
+  await waitFor(() => manipulateStarted, 'addToPlaylist 远端写请求');
+  switchAccount('200');
+  handler = bLikedRoutes;
+  const bLiked = await liked({ offset: 0 });
+  assert.deepEqual(bLiked.tracks.map((x) => x.id), ['901']);
+  gate.resolve();
+  await assert.rejects(addPromise, (e) => e.code === 'signIn' && /账号已切换/.test(e.message));
+  await assertBLikedCacheIntact();
+});
+
+await runCase('manipulatePlaylist 与 movePlaylistTrack 并发同歌单串行执行，不丢歌也不误报顺序变化', async () => {
+  reset('100');
+  const gate = deferred();
+  let remoteIds = [1, 2, 3, 4];
+  let manipulateCalls = 0;
+  handler = async ({ path, data }) => {
+    if (path === '/api/v6/playlist/detail') {
+      return { playlist: { id: 222, creator: { userId: 100 }, specialType: 0, trackIds: remoteIds.map((id) => ({ id })) } };
+    }
+    if (path === '/api/playlist/manipulate/tracks') {
+      manipulateCalls++;
+      const ids = JSON.parse(data.trackIds);
+      if (manipulateCalls === 1) await gate.promise;
+      if (data.op === 'add') remoteIds = [...remoteIds, ...ids.map(Number)];
+      else if (data.op === 'del') remoteIds = remoteIds.filter((x) => !ids.includes(String(x)));
+      else if (data.op === 'update') remoteIds = ids.map(Number);
+      return { code: 200 };
+    }
+    return { code: 200 };
+  };
+  await root.playlist({ id: 'netease:222' });
+  calls.length = 0;
+  const movePromise = root.movePlaylistTrack({ id: 'netease:222', from: 0, to: 2 });
+  await waitFor(() => manipulateCalls === 1, 'move 的曲目调整请求');
+  const addPromise = root.addToPlaylist({ id: 'netease:222', trackIds: ['5'] });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(manipulateCalls, 1, 'add 必须等待在途 move 完成');
+  gate.resolve();
+  await Promise.all([movePromise, addPromise]);
+  assert.deepEqual(remoteIds, [2, 3, 1, 4, 5], '不能丢掉并发添加的曲目');
+  assert.deepEqual(
+    calls.filter((c) => c.path === '/api/playlist/manipulate/tracks').map((c) => c.data.op),
+    ['update', 'add'],
+  );
+  // 串行完成后基线已失效，紧接着再拖拽应以实时顺序为准，不误报「顺序已变化」。
+  await root.movePlaylistTrack({ id: 'netease:222', from: 0, to: 1 });
+  assert.deepEqual(remoteIds, [3, 2, 1, 4, 5]);
+});
+
+await runCase('movePlaylistTrack：from === to 短路在入队前，不发详情和调整请求', async () => {
+  reset('100');
+  calls.length = 0;
+  handler = async () => assert.fail('from===to 不应发起任何远端请求');
+  await root.movePlaylistTrack({ id: 'netease:222', from: 1, to: 1 });
+  assert.equal(calls.length, 0);
+});
+
+await runCase('playlistOrders 超上限只淘汰最旧基线，不清空其它歌单基线', async () => {
+  reset('100');
+  const remote = new Map();
+  handler = async ({ path, data }) => {
+    if (path === '/api/v6/playlist/detail') {
+      const pid = String(data.id);
+      const ids = remote.get(pid) || [1, 2];
+      return {
+        playlist: {
+          id: pid, creator: { userId: 100 }, specialType: 0,
+          trackIds: ids.map((x) => ({ id: x })),
+          tracks: ids.map((x) => ({ id: x, name: 't' + x })),
+        },
+      };
+    }
+    if (path === '/api/playlist/manipulate/tracks') {
+      if (data.op === 'update') remote.set(String(data.pid), JSON.parse(data.trackIds).map(Number));
+      return { code: 200 };
+    }
+    return { code: 200 };
+  };
+  for (let n = 1; n <= 101; n++) {
+    remote.set(String(n), [1, 2]);
+    await root.playlist({ id: 'netease:' + n });
+  }
+  await root.movePlaylistTrack({ id: 'netease:101', from: 0, to: 1 });
+  // 若实现为全量 clear()，playlist 2 会失去基线而静默通过；保留基线则应拒绝顺序变化。
+  remote.set('2', [2, 1]);
+  await assert.rejects(
+    () => root.movePlaylistTrack({ id: 'netease:2', from: 0, to: 1 }),
+    (e) => e.code === 'failed' && /顺序已变化/.test(e.message),
+  );
+});
+
+await runCase('like()：在途切号后不误删新账号 B 的喜欢缓存', async () => {
+  reset('100');
+  const gate = deferred();
+  let likeStarted = false;
+  handler = async ({ path }) => {
+    if (path === '/api/radio/like') {
+      likeStarted = true;
+      await gate.promise;
+      return { code: 200 };
+    }
+    return { code: 200 };
+  };
+  const likePromise = like({ id: '888', on: true });
+  await waitFor(() => likeStarted, 'like 请求');
+  switchAccount('200');
+  handler = bLikedRoutes;
+  const bLiked = await liked({ offset: 0 });
+  assert.deepEqual(bLiked.tracks.map((x) => x.id), ['901']);
+  gate.resolve();
+  await likePromise;
+  await assertBLikedCacheIntact();
+});
+
 after(() => {
   setImmediate(() => process.exit(failed ? 1 : 0));
 });

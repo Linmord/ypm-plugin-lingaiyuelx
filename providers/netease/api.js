@@ -520,23 +520,32 @@ async function manipulatePlaylist(op, value, trackIds) {
   if (isPodcastPlaylist(value) || isPodcastTrack(value) || (Array.isArray(trackIds) && trackIds.some(isPodcastTrack))) {
     fail("unsupported", "播客暂不支持此操作");
   }
-  requireAccount();
+  const user = requireAccount();
   const playlistId = id(value);
-  const key = sessionKey(currentId());
+  const key = sessionKey(user.id);
+  const sameSession = () => sessionKey(currentId()) === key;
+  const orderKey = `${key}:${playlistId}`;
   const ids = [...new Set((Array.isArray(trackIds) ? trackIds : []).map((x) => id(x)))];
   if (!ids.length) return;
-  await api("/api/playlist/manipulate/tracks", {
-    op, pid: playlistId, trackIds: JSON.stringify(ids), imme: "true",
+  // 与拖拽排序共用同一 orderKey 队列，避免增删与 move 交错覆盖远端曲目表。
+  return serializeMove(orderKey, async () => {
+    if (!sameSession()) fail("signIn", "网易云账号已切换，请重新操作");
+    await api("/api/playlist/manipulate/tracks", {
+      op, pid: playlistId, trackIds: JSON.stringify(ids), imme: "true",
+    });
+    // 远端写请求已带旧账号身份发出、无法撤回；切号时停止写缓存并报 signIn，
+    // 避免误删新账号 B 的喜欢列表/歌单缓存。
+    if (!sameSession()) fail("signIn", "网易云账号已切换，请重新操作");
+    // 红心歌单也可能被增删，清掉喜欢缓存让宿主下次刷新拿到最新顺序。
+    likedRevision++;
+    store.remove("likedIds");
+    store.remove("likedAt");
+    likedCache = null;
+    // 增删改变了远端曲目顺序/集合，按当前会话的 orderKey 失效顺序基线，
+    // 队列中后续的 move 会重新拉 detail 并以实时顺序为准，不会误判「顺序已变化」。
+    playlistOrders.delete(orderKey);
+    invalidateCache(`playlist/${playlistId}`, "library/playlists");
   });
-  // 红心歌单也可能被增删，清掉喜欢缓存让宿主下次刷新拿到最新顺序。
-  likedRevision++;
-  store.remove("likedIds");
-  store.remove("likedAt");
-  likedCache = null;
-  // 增删改变了远端曲目顺序/集合，按当前会话的 orderKey 失效顺序基线，
-  // 避免插件内增删后立即拖拽被误判为「顺序已变化」。
-  playlistOrders.delete(`${key}:${playlistId}`);
-  invalidateCache(`playlist/${playlistId}`, "library/playlists");
 }
 
 // 前一次任务无论成功或抛错，队列链都继续，后续拖拽不会被卡死。
@@ -559,6 +568,11 @@ export async function movePlaylistTrack({ id: value, from, to } = {}) {
   const key = sessionKey(user.id);
   const sameSession = () => sessionKey(currentId()) === key;
   const orderKey = `${key}:${playlistId}`;
+  // 整数/非负基本校验与恒等短路放在入队前，省一次无效排队和 detail 请求。
+  if (![from, to].every((pos) => Number.isInteger(pos) && pos >= 0)) {
+    fail("failed", "歌单曲目位置无效");
+  }
+  if (from === to) return;
   // 按 orderKey 串行化；进入队列后再取最新顺序基线，两次连续拖拽按前一次写回的顺序计算。
   return serializeMove(orderKey, async () => {
     if (!sameSession()) fail("signIn", "网易云账号已切换，请重新打开歌单后再排序");
@@ -579,14 +593,18 @@ export async function movePlaylistTrack({ id: value, from, to } = {}) {
     if (![from, to].every((pos) => Number.isInteger(pos) && pos >= 0 && pos < ids.length)) {
       fail("failed", "歌单曲目位置无效");
     }
-    if (from === to) return;
     const [moved] = ids.splice(from, 1);
     ids.splice(to, 0, moved);
     await api("/api/playlist/manipulate/tracks", { pid: playlistId, trackIds: JSON.stringify(ids), op: "update" });
     // 远端写请求已带旧账号身份发出、无法撤回；此时若已切号则抛错并停止写缓存，
     // 避免把上一账号的排序结果报成新账号成功。
     if (!sameSession()) fail("signIn", "网易云账号已切换，请重新打开歌单后再排序");
-    if (playlistOrders.size > 100) playlistOrders.clear();
+    playlistOrders.delete(orderKey);
+    // 超上限只淘汰最旧的基线（Map 保持插入序），不连带清掉其它歌单刚更新的基线。
+    if (playlistOrders.size >= 100) {
+      const oldest = playlistOrders.keys().next().value;
+      playlistOrders.delete(oldest);
+    }
     playlistOrders.set(orderKey, ids);
     invalidateCache(`playlist/${playlistId}`, "library/playlists");
   });
@@ -732,12 +750,16 @@ export async function isLiked({ ids = [] }) {
 export async function like({ id: value, on }) {
   if (isPodcastTrack(value) || isPodcastPlaylist(value)) fail("unsupported", "播客暂不支持此操作");
   requireAccount();
+  const key = sessionKey(currentId());
   await api("/api/radio/like", { alg: "itembased", trackId: id(value), like: Boolean(on), time: "3" });
   // 递增代次，使在途的 likedSnapshot 结果失效，不会写回旧快照。
   likedRevision++;
-  store.remove("likedIds");
-  store.remove("likedAt");
-  likedCache = null;
+  // 仅在会话未变时清喜欢缓存，避免切号后误删新账号 B 刚建立的缓存。
+  if (sessionKey(currentId()) === key) {
+    store.remove("likedIds");
+    store.remove("likedAt");
+    likedCache = null;
+  }
   invalidateCache("library/tracks", "library");
 }
 
@@ -823,7 +845,8 @@ export async function dislike({ id: value } = {}) {
 
 export async function home() {
   // 记下进入首页时的会话（账号 + sessionEpoch）；请求在途时切号，旧会话的结果全部丢弃。
-  const key = sessionKey(currentId());
+  const entryUserId = currentId();
+  const key = sessionKey(entryUserId);
   const sameSession = () => sessionKey(currentId()) === key;
   const [j, chartList, fresh] = await Promise.all([
     api("/api/personalized/playlist", { limit: 24, total: true, n: 1000 }),
@@ -895,9 +918,9 @@ export async function home() {
       sections.push({ title: t("每日推荐"), links: [{ title: t("每日推荐歌曲"), page: "daily", subtitle: t("根据你的听歌喜好更新") }] });
     }
   }
-  // 开头的推荐/榜单/新歌若属于旧会话，整批丢弃，只保留静态发现入口。
+  // 先等榜单详情全部返回，再复查会话并同步构建三块，避免 await 期间切号混入旧会话内容。
+  const top = (await chartRequest).filter((x) => x.tracks?.length);
   if (sameSession()) {
-    const top = (await chartRequest).filter((x) => x.tracks?.length);
     if (top.length) sections.push({ title: t("排行榜"), style: "charts", playlists: top });
     const newTracks = (fresh?.result || [])
       .map((item) => item?.song || item)
@@ -905,7 +928,7 @@ export async function home() {
       .slice(0, 12)
       .map((song) => model.track(song));
     if (newTracks.length) sections.push({ title: t("新歌速递"), style: "songs", tracks: newTracks });
-    sections.push({ title: t("推荐歌单"), style: "shelf", playlists: (j.result || []).map((x) => model.playlist(x, currentId())) });
+    sections.push({ title: t("推荐歌单"), style: "shelf", playlists: (j.result || []).map((x) => model.playlist(x, entryUserId)) });
   }
   sections.push({ title: t("发现音乐"), links: [{ title: t("排行榜"), page: "charts" }, { title: t("新碟上架"), page: "new-albums" }, { title: t("热门歌单"), page: "playlists:全部:0" }] });
   return { title: t("网易云音乐"), sections };
