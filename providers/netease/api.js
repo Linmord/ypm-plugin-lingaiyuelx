@@ -56,6 +56,12 @@ const attachAdded = (track, added) => (track && added ? { ...track, added } : tr
 const isLikedPlaylist = (x, userId) => Boolean(userId) && String(x?.creator?.userId ?? x?.userId ?? "") === userId && Number(x?.specialType) === 5;
 let likedPlaylistCache = null;
 let likedCache = null;
+// 「我喜欢的音乐」缓存失效代次：like()/歌单增删曲目清缓存时递增，
+// 让在途的 likedSnapshot/likedIds 回来后识别过期结果，不再写回缓存。
+let likedRevision = 0;
+// 打开歌单时记下远端曲目顺序，拖拽排序前据此校验顺序是否被别处改动。
+// 键带 sessionKey，切号后不会把上一个账号的顺序拿来比对。
+const playlistOrders = new Map();
 
 export async function account() {
   applyActiveNeteaseSession();
@@ -454,12 +460,15 @@ export async function playlist({ id: value }) {
       fixed: true, mine: false, trackCount: tracks.length, tracks,
     };
   }
-  const j = await api("/api/v6/playlist/detail", { id: id(value), n: 1000, s: 0 });
+  const key = sessionKey(currentId());
+  const playlistId = id(value);
+  const j = await api("/api/v6/playlist/detail", { id: playlistId, n: 1000, s: 0 });
   if (!j.playlist) fail("unavailable", "歌单不存在，或没有访问权限");
   const p = j.playlist;
   const entries = (p.trackIds || []).map((x) => ({ id: String(x.id), added: model.timestamp(x.at) }));
   const ids = entries.map((x) => x.id);
   if (ids.length > 10000) fail("unsupported", "该歌单超过一万首，暂不支持一次载入，请拆分后再打开");
+  if (sessionKey(currentId()) === key) playlistOrders.set(`${key}:${playlistId}`, ids);
   const privileges = new Map((j.privileges || []).map((x) => [String(x.id), x]));
   const known = new Map((p.tracks || []).map((x) => [String(x.id), model.track(x, privileges.get(String(x.id)))]));
   const missing = ids.filter((x) => !known.has(x));
@@ -517,9 +526,47 @@ async function manipulatePlaylist(op, value, trackIds) {
     op, pid: playlistId, trackIds: JSON.stringify(ids), imme: "true",
   });
   // 红心歌单也可能被增删，清掉喜欢缓存让宿主下次刷新拿到最新顺序。
+  likedRevision++;
   store.remove("likedIds");
   store.remove("likedAt");
   likedCache = null;
+  invalidateCache(`playlist/${playlistId}`, "library/playlists");
+}
+
+/** YesPlayMusic 3.2.0 歌单曲目拖拽排序：to 是移除 from 后的最终位置。 */
+export async function movePlaylistTrack({ id: value, from, to } = {}) {
+  if (isPodcastPlaylist(value) || isPodcastTrack(value)) fail("unsupported", "播客暂不支持此操作");
+  const user = requireAccount();
+  const playlistId = id(value);
+  const key = sessionKey(user.id);
+  const sameSession = () => sessionKey(currentId()) === key;
+  const orderKey = `${key}:${playlistId}`;
+  const expected = playlistOrders.get(orderKey);
+  const r = await api("/api/v6/playlist/detail", { id: playlistId, n: 0, s: 8 });
+  if (!sameSession()) fail("signIn", "网易云账号已切换，请重新打开歌单后再排序");
+  const p = r.playlist;
+  if (!p) fail("unavailable", "找不到这个歌单");
+  const info = model.playlist(p, user.id);
+  if (!info.mine || info.fixed) fail("unsupported", "这个歌单不支持排序");
+  const ids = (p.trackIds || []).map((x) => String(x.id));
+  // 远端顺序与打开歌单时不一致（别的客户端改过），拒绝覆盖，避免误排序。
+  if (expected && (ids.length !== expected.length || ids.some((itemId, idx) => itemId !== expected[idx]))) {
+    playlistOrders.delete(orderKey);
+    invalidateCache(`playlist/${playlistId}`);
+    fail("failed", "歌单顺序已变化，请重新打开后再排序");
+  }
+  if (![from, to].every((pos) => Number.isInteger(pos) && pos >= 0 && pos < ids.length)) {
+    fail("failed", "歌单曲目位置无效");
+  }
+  if (from === to) return;
+  const [moved] = ids.splice(from, 1);
+  ids.splice(to, 0, moved);
+  await api("/api/playlist/manipulate/tracks", { pid: playlistId, trackIds: JSON.stringify(ids), op: "update" });
+  // 关键 await 之后复查会话，切号时不写新账号的顺序记录。
+  if (sameSession()) {
+    if (playlistOrders.size > 100) playlistOrders.clear();
+    playlistOrders.set(orderKey, ids);
+  }
   invalidateCache(`playlist/${playlistId}`, "library/playlists");
 }
 
@@ -585,6 +632,7 @@ async function likedPlaylistId(user) {
 async function likedSnapshot(refresh) {
   const user = requireAccount();
   const key = sessionKey(user.id);
+  const revision = likedRevision;
   const ttl = refresh ? LIKED_TTL : LIKED_PAGE_TTL;
   if (likedCache?.key === key && Date.now() - likedCache.fetchedAt < ttl) return likedCache;
   let entries = null;
@@ -615,7 +663,9 @@ async function likedSnapshot(refresh) {
     known = new Map();
   }
   const snapshot = { key, fetchedAt: Date.now(), entries, known };
-  if (sessionKey(currentId()) === key) {
+  // 会话已切或 like()/歌单改动使缓存失效时，过期快照只返回给本次发起者，
+  // 不写内存缓存也不写持久缓存，宿主下次请求会重新拉取。
+  if (sessionKey(currentId()) === key && revision === likedRevision) {
     likedCache = snapshot;
     // likedIds 的短缓存跟着排序结果走，isLiked 不用重新打接口。
     store.set("likedIds", entries.map((x) => x.id));
@@ -626,12 +676,16 @@ async function likedSnapshot(refresh) {
 
 async function likedIds() {
   const user = requireAccount();
+  const key = sessionKey(user.id);
+  const revision = likedRevision;
   const cached = store.get("likedIds");
   if (Array.isArray(cached) && Date.now() - (store.get("likedAt") || 0) < LIKED_TTL) return cached;
   const j = await api("/api/song/like/get", { uid: user.id });
   const ids = (j.ids || []).map(String);
-  store.set("likedIds", ids);
-  store.set("likedAt", Date.now());
+  if (sessionKey(currentId()) === key && revision === likedRevision) {
+    store.set("likedIds", ids);
+    store.set("likedAt", Date.now());
+  }
   return ids;
 }
 
@@ -657,6 +711,8 @@ export async function like({ id: value, on }) {
   if (isPodcastTrack(value) || isPodcastPlaylist(value)) fail("unsupported", "播客暂不支持此操作");
   requireAccount();
   await api("/api/radio/like", { alg: "itembased", trackId: id(value), like: Boolean(on), time: "3" });
+  // 递增代次，使在途的 likedSnapshot 结果失效，不会写回旧快照。
+  likedRevision++;
   store.remove("likedIds");
   store.remove("likedAt");
   likedCache = null;
@@ -744,6 +800,9 @@ export async function dislike({ id: value } = {}) {
 }
 
 export async function home() {
+  // 记下进入首页时的会话（账号 + sessionEpoch）；请求在途时切号，旧会话的结果全部丢弃。
+  const key = sessionKey(currentId());
+  const sameSession = () => sessionKey(currentId()) === key;
   const [j, chartList, fresh] = await Promise.all([
     api("/api/personalized/playlist", { limit: 24, total: true, n: 1000 }),
     api("/api/toplist").catch((e) => {
@@ -769,14 +828,15 @@ export async function home() {
       return [];
     });
   const sections = [];
-  if (hasSession()) {
+  if (sameSession() && hasSession()) {
     // 宿主把 modes 画成首页大卡/小行。心动模式放第一个，后面跟我喜欢的音乐和最近播放。
     const modes = [{ title: t("心动模式"), subtitle: t("接着当前歌曲继续推荐"), station: HEARTBEAT }];
     const account = credGet('p:netease:account');
     if (account?.id) {
       try {
         const listId = await likedPlaylistId(account);
-        if (listId) {
+        // 拿到歌单编号后复查会话：A 的 listId 不能拿去给 B 取封面。
+        if (listId && sameSession()) {
           // 宿主大卡（_CoversHero）优先用 tracks 的封面：
           // 传前几首收藏的歌，封面跟着收藏变化，比静态歌单封面鲜活；
         // playlist 也要传——点卡片进歌单页，播放按钮播整个歌单。
@@ -784,37 +844,47 @@ export async function home() {
           let sample = [];
           try {
             const d = await api("/api/v6/playlist/detail", { id: listId, n: 3 });
-            const pl = d.playlist || {};
-            sample = (pl.tracks || []).slice(0, 3);
-            cover = sample[0]?.al?.picUrl || pl.coverImgUrl || "";
+            // 封面/曲目返回后再次复查，切号则整行丢弃。
+            if (sameSession()) {
+              const pl = d.playlist || {};
+              sample = (pl.tracks || []).slice(0, 3);
+              cover = sample[0]?.al?.picUrl || pl.coverImgUrl || "";
+            }
           } catch (_) { /* 拿不到就只传 playlist id */ }
-          modes.push({
-            title: t("我喜欢的音乐"),
-            subtitle: t("从你收藏的歌曲继续"),
-            playlist: listId,
-            ...(sample.length ? { tracks: sample.map(model.track) } : {}),
-            ...(cover ? { imageUrl: cover } : {}),
-          });
+          if (sameSession()) {
+            modes.push({
+              title: t("我喜欢的音乐"),
+              subtitle: t("从你收藏的歌曲继续"),
+              playlist: listId,
+              ...(sample.length ? { tracks: sample.map(model.track) } : {}),
+              ...(cover ? { imageUrl: cover } : {}),
+            });
+          }
         }
       } catch (_) { /* 取不到就不放这一项 */ }
     }
     try {
       const tracks = (await recent()).slice(0, 50);
-      if (tracks.length) modes.push({ title: t("最近播放"), subtitle: t("接着上次的收听"), tracks });
+      if (sameSession() && tracks.length) modes.push({ title: t("最近播放"), subtitle: t("接着上次的收听"), tracks });
     } catch (_) { /* 取不到就不放这一项 */ }
-    modes.push({ title: t("私人 FM"), subtitle: t("根据你的口味一直放下去"), station: "fm" });
-    sections.push({ style: "modes", modes });
-    sections.push({ title: t("每日推荐"), links: [{ title: t("每日推荐歌曲"), page: "daily", subtitle: t("根据你的听歌喜好更新") }] });
+    if (sameSession()) {
+      modes.push({ title: t("私人 FM"), subtitle: t("根据你的口味一直放下去"), station: "fm" });
+      sections.push({ style: "modes", modes });
+      sections.push({ title: t("每日推荐"), links: [{ title: t("每日推荐歌曲"), page: "daily", subtitle: t("根据你的听歌喜好更新") }] });
+    }
   }
-  const top = (await chartRequest).filter((x) => x.tracks?.length);
-  if (top.length) sections.push({ title: t("排行榜"), style: "charts", playlists: top });
-  const newTracks = (fresh?.result || [])
-    .map((item) => item?.song || item)
-    .filter((song) => song?.id != null)
-    .slice(0, 12)
-    .map((song) => model.track(song));
-  if (newTracks.length) sections.push({ title: t("新歌速递"), style: "songs", tracks: newTracks });
-  sections.push({ title: t("推荐歌单"), style: "shelf", playlists: (j.result || []).map((x) => model.playlist(x, currentId())) });
+  // 开头的推荐/榜单/新歌若属于旧会话，整批丢弃，只保留静态发现入口。
+  if (sameSession()) {
+    const top = (await chartRequest).filter((x) => x.tracks?.length);
+    if (top.length) sections.push({ title: t("排行榜"), style: "charts", playlists: top });
+    const newTracks = (fresh?.result || [])
+      .map((item) => item?.song || item)
+      .filter((song) => song?.id != null)
+      .slice(0, 12)
+      .map((song) => model.track(song));
+    if (newTracks.length) sections.push({ title: t("新歌速递"), style: "songs", tracks: newTracks });
+    sections.push({ title: t("推荐歌单"), style: "shelf", playlists: (j.result || []).map((x) => model.playlist(x, currentId())) });
+  }
   sections.push({ title: t("发现音乐"), links: [{ title: t("排行榜"), page: "charts" }, { title: t("新碟上架"), page: "new-albums" }, { title: t("热门歌单"), page: "playlists:全部:0" }] });
   return { title: t("网易云音乐"), sections };
 }

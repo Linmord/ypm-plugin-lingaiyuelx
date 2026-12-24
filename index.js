@@ -822,6 +822,12 @@ export async function removeFromPlaylist({ id: value, trackIds = [] } = {}) {
   if (typeof api.removeFromPlaylist !== "function") throw unsupportedOperation();
   return api.removeFromPlaylist({ id, trackIds: rawPlaylistTrackIds(provider, trackIds) });
 }
+export async function movePlaylistTrack({ id: value, from, to } = {}) {
+  enterCallBudget();
+  const { api, id } = target(value);
+  if (typeof api.movePlaylistTrack !== "function") throw unsupportedOperation();
+  return api.movePlaylistTrack({ id, from, to });
+}
 
 export async function saveAlbum({ id: value, on } = {}) {
   enterCallBudget();

@@ -1,0 +1,309 @@
+// 多账号在途会话校验 / likedSnapshot 像失效代次 / movePlaylistTrack 回归测试。
+// 运行：node --test tests/session-races-and-move.test.mjs
+// mock host.crypto.aesEcbEncrypt 为可逆编码，使 fetch stub 能直接读出 eapi 路径与参数。
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import { credGet } from '../shared/credential-store.js';
+import * as accounts from '../shared/accounts.js';
+import { applyActiveNeteaseSession } from '../providers/netease/client.js';
+import { switchAccount, home, liked, like, playlist } from '../providers/netease/api.js';
+
+const storage = new Map();
+const files = new Map();
+const invalidated = [];
+const calls = [];
+let handler = async () => ({ code: 200 });
+
+globalThis.host = {
+  __console: true,
+  dir: '/tmp/fake-plugin',
+  platform: process.platform,
+  t: (message) => String(message),
+  setting: () => '',
+  storage: {
+    get: (key) => storage.get(key),
+    set: (key, value) => storage.set(key, value),
+    remove: (key) => storage.delete(key),
+  },
+  files: {
+    readText: (name) => files.get(name) ?? '',
+    write: (name, text) => files.set(name, text),
+  },
+  cache: { invalidate: (...args) => invalidated.push(args.flat()) },
+  crypto: {
+    md5: (text) => 'md5:' + String(text).length,
+    aesEcbEncrypt: (_key, text) => Buffer.from(text, 'utf8').toString('base64url'),
+  },
+  ui: { toast: () => {} },
+  openURL: () => {},
+  spawn: () => ({ pid: 1, kill() {} }),
+};
+
+globalThis.fetch = async (url, options = {}) => {
+  const params = new URLSearchParams(options.body || '').get('params') || '';
+  const decoded = Buffer.from(params, 'base64url').toString('utf8');
+  const parts = decoded.split('-36cd479b6b5-');
+  const path = parts[0].replace(/^\/eapi\//, '/api/');
+  let data = {};
+  try { data = JSON.parse(parts[1] || '{}'); } catch (_) { /* 非 eapi 请求 */ }
+  const call = { path, data, url: String(url) };
+  calls.push(call);
+  const body = await handler(call);
+  return {
+    ok: true,
+    status: 200,
+    headers: { getSetCookie: () => [] },
+    json: async () => body,
+  };
+};
+
+// index.js 导入时启动轮询定时器，测试结束必须显式退出。
+let root;
+try {
+  root = await import('../index.js');
+} catch (e) {
+  console.error('导入 index.js 失败：', e);
+  process.exit(1);
+}
+
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+};
+const waitFor = async (predicate, label) => {
+  for (let i = 0; i < 100; i++) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error('等待超时：' + label);
+};
+const seedAccount = (userId) => {
+  const account = { id: String(userId), name: 'user' + userId, imageUrl: '' };
+  const cookies = { MUSIC_U: 'token-' + userId, __csrf: 'csrf-' + userId };
+  accounts.upsert('netease', { ...account, credential: { cookies, account } });
+  applyActiveNeteaseSession();
+};
+const reset = (userId = '100') => {
+  storage.clear();
+  files.clear();
+  invalidated.length = 0;
+  calls.length = 0;
+  accounts.clear('netease');
+  credGet('p:netease:sessionEpoch');
+  seedAccount('100');
+  seedAccount('200');
+  switchAccount(userId);
+  invalidated.length = 0;
+  calls.length = 0;
+};
+const baseHome = (overrides = {}) => ({
+  '/api/personalized/playlist': { result: [{ id: 900, name: 'A推荐', creator: { userId: 100 } }] },
+  '/api/toplist': { list: [] },
+  '/api/personalized/newsong': { result: [{ id: 901, name: 'A新歌' }] },
+  '/api/play-record/song/list': { data: { list: [] } },
+  ...overrides,
+});
+const likedListResponse = (userId) => ({
+  playlist: [{ id: 111, name: 'A喜欢', specialType: 5, creator: { userId } }],
+  more: false,
+});
+const likedDetailResponse = (cover = 'https://a.example/cover.jpg', trackId = 555) => ({
+  playlist: {
+    id: 111,
+    coverImgUrl: cover,
+    trackIds: [{ id: trackId, at: 1700000000000 }],
+    tracks: [{ id: trackId, name: 'A曲目', al: { picUrl: 'https://a.example/album.jpg' } }],
+  },
+});
+
+let failed = false;
+async function runCase(name, fn) {
+  test(name, async () => {
+    try { await fn(); } catch (e) { failed = true; throw e; }
+  });
+}
+
+await runCase('home()：likedPlaylistId 在途时切号，旧账号 listId/封面/推荐结果全部丢弃', async () => {
+  reset('100');
+  const gate = deferred();
+  let likedRequested = false;
+  const routes = baseHome({
+    '/api/user/playlist': async () => {
+      likedRequested = true;
+      await gate.promise;
+      return likedListResponse(100);
+    },
+    '/api/v6/playlist/detail': likedDetailResponse(),
+  });
+  handler = async ({ path }) => (typeof routes[path] === 'function' ? routes[path]() : routes[path] || { code: 200 });
+  const homePromise = home();
+  await waitFor(() => likedRequested, 'likedPlaylistId 请求');
+  switchAccount('200');
+  gate.resolve();
+  const result = await homePromise;
+  const text = JSON.stringify(result);
+  assert.equal(text.includes('111'), false, '不能出现 A 的歌单编号');
+  assert.equal(text.includes('https://a.example'), false, '不能出现 A 的封面/曲目');
+  assert.equal(text.includes('A推荐'), false, '不能出现 A 的推荐歌单');
+  assert.equal(text.includes('A新歌'), false, '不能出现 A 的新歌');
+});
+
+await runCase('home()：/api/v6/playlist/detail 在途时切号，旧账号封面与 sample 不进 modes', async () => {
+  reset('100');
+  const gate = deferred();
+  let detailRequested = false;
+  const routes = baseHome({
+    '/api/user/playlist': likedListResponse(100),
+    '/api/v6/playlist/detail': async () => {
+      detailRequested = true;
+      await gate.promise;
+      return likedDetailResponse();
+    },
+  });
+  handler = async ({ path }) => (typeof routes[path] === 'function' ? routes[path]() : routes[path] || { code: 200 });
+  const homePromise = home();
+  await waitFor(() => detailRequested, '歌单详情请求');
+  switchAccount('200');
+  gate.resolve();
+  const result = await homePromise;
+  const modes = result.sections.find((s) => s.style === 'modes')?.modes || [];
+  assert.equal(modes.some((m) => String(m.playlist) === '111'), false);
+  assert.equal(JSON.stringify(result).includes('https://a.example'), false);
+});
+
+await runCase('likedSnapshot：在途时 like() 使缓存失效，旧快照不写内存/持久缓存', async () => {
+  reset('100');
+  const gate = deferred();
+  let detailStarted = false;
+  let detailCalls = 0;
+  handler = async ({ path }) => {
+    if (path === '/api/user/playlist') return likedListResponse(100);
+    if (path === '/api/v6/playlist/detail') {
+      detailCalls++;
+      detailStarted = true;
+      await gate.promise;
+      return likedDetailResponse('https://a.example/cover.jpg', 777);
+    }
+    if (path === '/api/radio/like') return { code: 200 };
+    return { code: 200 };
+  };
+  const stalePromise = liked({ offset: 0 });
+  await waitFor(() => detailStarted, 'likedSnapshot 详情请求');
+  await like({ id: '888', on: true });
+  gate.resolve();
+  // 发起者仍拿到本次请求的结果，但缓存不得被过期快照污染。
+  const stale = await stalePromise;
+  assert.deepEqual(stale.tracks.map((x) => x.id), ['777']);
+  assert.equal(storage.get('p:netease:likedIds'), undefined);
+  assert.equal(storage.get('p:netease:likedAt'), undefined);
+
+  handler = async ({ path }) => {
+    if (path === '/api/user/playlist') return likedListResponse(100);
+    if (path === '/api/v6/playlist/detail') {
+      detailCalls++;
+      return {
+        playlist: {
+          id: 111,
+          trackIds: [{ id: 999, at: 1700000000001 }],
+          tracks: [{ id: 999, name: '新快照' }],
+        },
+      };
+    }
+    return { code: 200 };
+  };
+  const fresh = await liked({ offset: 0 });
+  assert.equal(detailCalls, 2, '必须重新拉取，而不是命中旧缓存');
+  assert.deepEqual(fresh.tracks.map((x) => x.id), ['999']);
+  assert.deepEqual(storage.get('p:netease:likedIds'), ['999']);
+});
+
+await runCase('movePlaylistTrack：命名空间 id 还原，正确端点/参数并失效缓存，顺序变化拒绝', async () => {
+  reset('100');
+  const detail = (trackIds) => ({
+    playlist: { id: 222, creator: { userId: 100 }, specialType: 0, trackIds: trackIds.map((id) => ({ id })) },
+  });
+  let remoteIds = [1, 2, 3, 4];
+  handler = async ({ path, data }) => {
+    if (path === '/api/v6/playlist/detail') {
+      return { playlist: { ...detail(remoteIds).playlist, tracks: remoteIds.map((id) => ({ id, name: 't' + id })) } };
+    }
+    if (path === '/api/playlist/manipulate/tracks') return { code: 200 };
+    assert.fail('意外请求：' + path + ' ' + JSON.stringify(data));
+  };
+  const opened = await root.playlist({ id: 'netease:222' });
+  assert.equal(opened.id, 'netease:222');
+  await root.movePlaylistTrack({ id: 'netease:222', from: 0, to: 2 });
+  const move = calls.find((c) => c.path === '/api/playlist/manipulate/tracks');
+  assert.ok(move, '必须调用曲目调整端点');
+  assert.equal(move.data.pid, '222');
+  assert.equal(move.data.op, 'update');
+  assert.equal(move.data.trackIds, JSON.stringify(['2', '3', '1', '4']));
+  assert.ok(invalidated.some((paths) => paths.includes('playlist/222')));
+  assert.ok(invalidated.some((paths) => paths.includes('library/playlists')));
+
+  // 打开歌单后远端顺序被别处改动：拒绝按旧顺序覆盖。
+  remoteIds = [4, 3, 2, 1];
+  invalidated.length = 0;
+  calls.length = 0;
+  await assert.rejects(
+    () => root.movePlaylistTrack({ id: 'netease:222', from: 0, to: 1 }),
+    (e) => e.code === 'failed' && /顺序已变化/.test(e.message),
+  );
+  assert.equal(calls.some((c) => c.path === '/api/playlist/manipulate/tracks'), false);
+  assert.ok(invalidated.some((paths) => paths.includes('playlist/222')));
+});
+
+await runCase('movePlaylistTrack：非本人歌单与 fixed 歌单拒绝，且不调用调整端点', async () => {
+  reset('100');
+  for (const playlistInfo of [
+    { id: 333, creator: { userId: 999 }, specialType: 0 },
+    { id: 444, creator: { userId: 100 }, specialType: 5 },
+  ]) {
+    calls.length = 0;
+    handler = async ({ path }) => {
+      if (path === '/api/v6/playlist/detail') return { playlist: { ...playlistInfo, trackIds: [{ id: 1 }, { id: 2 }] } };
+      return { code: 200 };
+    };
+    await assert.rejects(
+      () => root.movePlaylistTrack({ id: 'netease:' + playlistInfo.id, from: 0, to: 1 }),
+      (e) => e.code === 'unsupported' && /不支持排序/.test(e.message),
+    );
+    assert.equal(calls.some((c) => c.path === '/api/playlist/manipulate/tracks'), false);
+  }
+});
+
+await runCase('movePlaylistTrack：QQ 音源返回 unsupported，不发起远端请求', async () => {
+  reset('100');
+  calls.length = 0;
+  handler = async () => assert.fail('QQ 排序不应发起请求');
+  await assert.rejects(
+    () => root.movePlaylistTrack({ id: 'qq:0039MnYb0qxYhV', from: 0, to: 1 }),
+    (e) => e.code === 'unsupported',
+  );
+  assert.equal(calls.length, 0);
+});
+
+await runCase('movePlaylistTrack：详情在途时切号，拒绝写回新会话', async () => {
+  reset('100');
+  const gate = deferred();
+  let detailStarted = false;
+  handler = async ({ path }) => {
+    if (path === '/api/v6/playlist/detail') {
+      detailStarted = true;
+      await gate.promise;
+      return { playlist: { id: 555, creator: { userId: 100 }, specialType: 0, trackIds: [{ id: 1 }, { id: 2 }] } };
+    }
+    return { code: 200 };
+  };
+  const movePromise = root.movePlaylistTrack({ id: 'netease:555', from: 0, to: 1 });
+  await waitFor(() => detailStarted, 'movePlaylistTrack 详情请求');
+  switchAccount('200');
+  gate.resolve();
+  await assert.rejects(movePromise, (e) => e.code === 'signIn');
+  assert.equal(calls.some((c) => c.path === '/api/playlist/manipulate/tracks'), false);
+});
+
+after(() => {
+  setImmediate(() => process.exit(failed ? 1 : 0));
+});
