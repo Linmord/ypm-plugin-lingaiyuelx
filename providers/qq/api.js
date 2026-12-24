@@ -216,7 +216,8 @@ export async function artist({ id }) {
 /** 歌单内容缓存：同一个歌单 5 分钟内重复打开不再请求服务端 */
 const PLAYLIST_TTL = 5 * 60 * 1000;
 const playlistCache = new Map();
-const playlistCacheKey = (raw) => 'pl:' + (accountStore.activeId('qq') || '-') + ':' + raw;
+// 缓存键带 epoch，切号/会话切换后绝不命中上一代的歌单快照。
+const playlistCacheKey = (raw) => 'pl:' + (accountStore.activeId('qq') || '-') + ':' + epoch() + ':' + raw;
 const DISSINFO_COOLDOWN = 2 * 60 * 1000;
 let dissInfoBlockedUntil = 0;
 
@@ -244,6 +245,32 @@ function invalidateCache(...paths) {
 
 // 会话键带账号与 epoch，A→B→A 也能识别旧一代在途请求。
 const sessionKey = () => `${accountStore.activeId('qq') || '-'}:${epoch()}`;
+const SWITCHED_MESSAGE = 'QQ 音乐账号已切换，请重新操作';
+// 自建歌单列表短缓存：playlist() 判定 mine 时复用，避免每次打开都请求 GetPlaylistByUin。
+const CREATED_TTL = 30 * 1000;
+const createdCache = new Map();
+
+function invalidateCreatedPlaylists() {
+  createdCache.clear();
+}
+
+// 删除该歌单在所有代次下的歌单内容缓存，并失效宿主缓存。
+function invalidatePlaylistData(rawId) {
+  for (const key of [...playlistCache.keys()]) {
+    if (key.endsWith(':' + rawId)) playlistCache.delete(key);
+  }
+  invalidateCreatedPlaylists();
+  invalidateCache('library/playlists', `playlist/${rawId}`);
+}
+
+// 从 GetPlaylistByUin 结果中按 tid 精确匹配，找不到再按 dirid 兜底，绝不把两个命名空间混在一个 OR 里。
+function findCreatedPlaylist(created, raw) {
+  const rawId = String(raw ?? '');
+  const byTid = created.find((item) => [item.tid, item.disstid, item.dissid]
+    .some((candidate) => String(candidate ?? '') === rawId));
+  if (byTid) return byTid;
+  return created.find((item) => String(item.dirid ?? item.dirId ?? '') === rawId) || null;
+}
 // 打开歌单时记下远端曲目 MID 顺序，排序前据此校验顺序是否被别处改动。
 const playlistOrders = new Map();
 // 同一歌单的拖拽串行队列（键为 orderKey），防止并发拖拽基于同一旧顺序互相覆盖。
@@ -259,11 +286,14 @@ function rememberPlaylistOrder(orderKey, ids) {
   playlistOrders.set(orderKey, ids);
 }
 
-function recordPlaylistOrder(raw, info) {
+function recordPlaylistOrder(raw, info, { onlyIfAbsent = false } = {}) {
   if (!info || info.fixed || info.truncated) return;
+  const orderKey = `${sessionKey()}:${raw}`;
+  // 命中旧缓存时不用旧快照覆盖队列里已更新的基线。
+  if (onlyIfAbsent && playlistOrders.has(orderKey)) return;
   const ids = (info.tracks || []).map((track) => String(track?.id || ''));
   if (!ids.length || ids.some((id) => !id)) return;
-  rememberPlaylistOrder(`${sessionKey()}:${raw}`, ids);
+  rememberPlaylistOrder(orderKey, ids);
 }
 
 // 前一次任务无论成功或抛错，队列链都继续，后续拖拽不会被卡死。
@@ -523,7 +553,7 @@ export async function playlist({ id }) {
   const cacheKey = playlistCacheKey(raw);
   const cached = cacheGet(cacheKey);
   if (cached) {
-    recordPlaylistOrder(raw, cached);
+    recordPlaylistOrder(raw, cached, { onlyIfAbsent: true });
     return cached;
   }
 
@@ -550,20 +580,55 @@ export async function playlist({ id }) {
   const total = Number(page.total) || page.rows.length;
   const capped = page.rows.slice(0, PLAYLIST_MAX);
   const info = page.info || {};
-  const creator = info.creator || {};
-  const user = signedIn() ? (accountStore.current('qq') || credGet('p:qq:account')) : null;
-  const mine = Number(info.owndir) === 1 || Number(info.dirid) === 201 ||
-    Boolean(user && String(creator.musicid ?? '') === String(user.id));
-  const base = model.playlist({ ...info, id: String(playlistId) }, {
-    id: String(playlistId),
+  // 网页版 webPlaylist 的自建歌单顶层字段是 dirid:1 / owndir:0，且没有 creator.musicid；
+  // 因此以当前账号的 GetPlaylistByUin 自建列表为 mine 的主要依据，避免宿主 ownPlaylist
+  // 误判为 false 而隐藏拖拽/编辑入口。
+  let createdMatch = null;
+  let createdError = null;
+  if (signedIn()) {
+    try {
+      createdMatch = findCreatedPlaylist(await fetchCreatedPlaylists(currentCredential()), raw);
+    } catch (e) {
+      createdError = e;
+    }
+  }
+  const createdDirId = createdMatch ? Number(createdMatch.dirid ?? createdMatch.dirId) : NaN;
+  const effectiveDirId = Number(info.dirid) || createdDirId || 0;
+  const mine = Boolean(createdMatch) || effectiveDirId === 201 ||
+    Boolean(createdError && Number(info.owndir) === 1);
+  const fixed = specialDir(effectiveDirId);
+  const displayId = createdMatch?.tid && String(createdMatch.tid) !== String(playlistId)
+    ? String(createdMatch.tid) : String(playlistId);
+  const base = model.playlist({ ...info, id: displayId }, {
+    id: displayId,
     mine,
-    fixed: Number(info.dirid) === 201,
+    fixed,
     saved: Number(info.accessed_byfav) === 1,
   });
   const result = { ...base, tracks: mapTracks(capped), trackCount: total || capped.length, truncated: total > capped.length };
   cacheSet(cacheKey, result);
   recordPlaylistOrder(raw, result);
   return result;
+}
+
+/** 解析当前账号自建歌单的 dirId/tid，供排序、重命名、删除、加歌、删歌共用。 */
+async function resolveOwnedPlaylist(value, credential, { allowLiked = false, unsupportedMessage = '这个歌单不支持这个操作' } = {}) {
+  const rawId = String(numeric(value));
+  const created = await fetchCreatedPlaylists(credential, { cache: false });
+  const match = findCreatedPlaylist(created, rawId);
+  if (!match && allowLiked && rawId === '201') {
+    return { rawId, dirId: 201, tid: 0, liked: true };
+  }
+  if (!match) fail('unsupported', unsupportedMessage);
+  const dirId = Number(match.dirid ?? match.dirId);
+  const tid = Number(match.tid ?? match.disstid ?? match.dissid);
+  if (!Number.isSafeInteger(dirId) || dirId <= 0 || !Number.isSafeInteger(tid) || tid <= 0) {
+    fail('unavailable', 'QQ 音乐没有返回有效的歌单目录编号');
+  }
+  const liked = allowLiked && dirId === 201;
+  if (specialDir(dirId) && !liked) fail('unsupported', unsupportedMessage);
+  if (model.playlist(match, { mine: true }).fixed && !liked) fail('unsupported', unsupportedMessage);
+  return { rawId, dirId, tid, liked };
 }
 
 /** 拖拽排序：to 是移除 from 后的最终插入位置，与网易云版语义一致。 */
@@ -589,19 +654,11 @@ export async function movePlaylistTrack({ id: value, from, to } = {}) {
     if (opened?.truncated) fail('unsupported', '这个歌单超过 300 首，暂不支持拖拽排序');
     const credential = currentCredential();
     if (!credential.musickey) fail('signIn', '请先登录 QQ 音乐');
-    const created = await fetchCreatedPlaylists(credential);
+    // 只允许当前账号自建非 fixed 歌单：先按 tid 精确匹配，再按 dirid 兜底，杜绝撞号写错歌单。
+    const { dirId, tid } = await resolveOwnedPlaylist(rawId, credential, {
+      unsupportedMessage: '这个歌单不支持排序',
+    });
     if (!sameSession()) fail('signIn', 'QQ 音乐账号已切换，请重新打开歌单后再排序');
-    // 只允许当前账号自建歌单：收藏别人的公开歌单不在 GetPlaylistByUin 结果里。
-    const match = created.find((item) => [item.tid, item.disstid, item.dissid, item.dirid, item.dirId, item.id]
-      .some((candidate) => String(candidate ?? '') === rawId));
-    if (!match) fail('unsupported', '这个歌单不支持排序');
-    const dirId = Number(match.dirid ?? match.dirId);
-    const tid = Number(match.tid ?? match.disstid ?? match.dissid ?? rawId);
-    if (!Number.isSafeInteger(dirId) || dirId <= 0 || !Number.isSafeInteger(tid) || tid <= 0) {
-      fail('unavailable', 'QQ 音乐没有返回有效的歌单目录编号，无法排序');
-    }
-    const info = model.playlist(match, { mine: true });
-    if (specialDir(dirId) || info.fixed) fail('unsupported', '这个歌单不支持排序');
 
     // SeqSonglist 必须提交歌单内全部曲目：拉取完整原始行数组，绝不拿 300 首上限的缓存凑数。
     const rows = [];
@@ -615,6 +672,18 @@ export async function movePlaylistTrack({ id: value, from, to } = {}) {
       }, { session: credential });
       if (!sameSession()) fail('signIn', 'QQ 音乐账号已切换，请重新打开歌单后再排序');
       const detail = data?.cdlist?.[0] || data || {};
+      // P1-2：核对返回体归属，避免 dirid/disstid 解析落到别的歌单时把曲目顺序写到目标目录。
+      const dirinfo = detail.dirinfo || {};
+      if (dirinfo.dirid !== undefined && Number(dirinfo.dirid) !== dirId) {
+        fail('unavailable', 'QQ 音乐返回的歌单与目标不一致');
+      }
+      const returnedTid = dirinfo.id ?? detail.disstid;
+      if (returnedTid !== undefined && String(returnedTid) !== String(tid)) {
+        fail('unavailable', 'QQ 音乐返回的歌单与目标不一致');
+      }
+      if (detail.disstid !== undefined && String(detail.disstid) !== String(tid)) {
+        fail('unavailable', 'QQ 音乐返回的歌单与目标不一致');
+      }
       const batch = model.list(detail.songlist);
       if (!page) {
         total = Number(detail.total_song_num ?? detail.songnum ?? detail.total_num ?? 0) || 0;
@@ -654,19 +723,159 @@ export async function movePlaylistTrack({ id: value, from, to } = {}) {
       }
       return { songId, songType: toSonglistType(song.type ?? song.songtype ?? song.songType) };
     });
-    await playlistWriteCgi('music.musicasset.PlaylistDetailWrite', 'SeqSonglist', { dirId, tid, v_songPair }, credential);
+    // 真机验证：普通自建歌单 SeqSonglist 传 tid:0 + dirId 即可；若报 80095 再带真实 tid 重试一次。
+    try {
+      await playlistWriteCgi('music.musicasset.PlaylistDetailWrite', 'SeqSonglist', { dirId, tid: 0, v_songPair }, credential);
+    } catch (e) {
+      if (e?.businessCode !== 80095 && !/80095/.test(String(e?.message || ''))) throw e;
+      await playlistWriteCgi('music.musicasset.PlaylistDetailWrite', 'SeqSonglist', { dirId, tid, v_songPair }, credential);
+    }
     // 远端写请求已带旧账号身份发出；此时若已切号则抛错并停止写缓存。
     if (!sameSession()) fail('signIn', 'QQ 音乐账号已切换，请重新打开歌单后再排序');
     rememberPlaylistOrder(orderKey, reordered.map(rowTrackId));
-    playlistCache.delete(cacheKey);
-    invalidateCache(`playlist/${rawId}`, 'library/playlists');
+    invalidatePlaylistData(rawId);
   });
 }
 
-async function fetchCreatedPlaylists(credential = currentCredential()) {
+export async function createPlaylist({ name } = {}) {
+  requireAccount();
+  const title = String(name ?? '').trim().slice(0, 100);
+  if (!title) fail('unavailable', '歌单名称不能为空');
+  const key = sessionKey();
+  const sameSession = () => sessionKey() === key;
+  const credential = currentCredential();
+  const data = await playlistWriteCgi('music.musicasset.PlaylistBaseWrite', 'AddPlaylist', { dirName: title }, credential);
+  if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+  const result = data?.result && typeof data.result === 'object' ? data.result : data;
+  let tid = Number(result?.tid ?? result?.disstid ?? result?.id);
+  if (!Number.isSafeInteger(tid) || tid <= 0) {
+    // 部分响应不带 tid：回读自建列表找同名歌单，绝不凭空编造编号。
+    const created = await fetchCreatedPlaylists(credential, { cache: false });
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    const found = created.find((item) => model.clean(item.dirName || item.title || item.name) === title);
+    tid = Number(found?.tid ?? found?.disstid);
+  }
+  if (!Number.isSafeInteger(tid) || tid <= 0) fail('unavailable', '歌单没建成');
+  invalidatePlaylistData(String(tid));
+  return { id: String(tid), name: title, mine: true, saved: false, fixed: false, trackCount: 0 };
+}
+
+export async function renamePlaylist({ id: value, name } = {}) {
+  requireAccount();
+  const title = String(name ?? '').trim().slice(0, 100);
+  if (!title) fail('unavailable', '歌单名称不能为空');
+  const rawId = String(numeric(value));
+  const key = sessionKey();
+  const sameSession = () => sessionKey() === key;
+  const orderKey = `${key}:${rawId}`;
+  return serializeMove(orderKey, async () => {
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    const credential = currentCredential();
+    const { dirId } = await resolveOwnedPlaylist(rawId, credential);
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    // EditPlaylist 是整包覆盖资料：必须读到原资料并核对 dirid，避免清空封面/简介。
+    const detail = await cgi('music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', {
+      dirid: dirId, optype: 3, tag: 1, userinfo: 0, pic_dpi: 300,
+    }, { session: credential });
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    const dirinfo = detail?.dirinfo || detail;
+    if (!dirinfo || Number(dirinfo.dirid) !== dirId) fail('unavailable', 'QQ 音乐未返回这个歌单');
+    const tags = model.list(dirinfo.tag)
+      .map((tag) => Number(tag?.id ?? tag))
+      .filter((tagId) => Number.isSafeInteger(tagId) && tagId > 0);
+    await playlistWriteCgi('music.musicasset.PlaylistBaseWrite', 'EditPlaylist', {
+      dirId,
+      mask: 95,
+      dirNewName: title,
+      dirNewDesc: dirinfo.desc || '',
+      dirNewPicUrl: dirinfo.picurl || '',
+      dirNewPicUrl2: dirinfo.picurl2 || '',
+      dirNewtaglist: tags.join(','),
+      dirShow: Number(dirinfo.dir_show) || 1,
+    }, credential);
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    invalidatePlaylistData(rawId);
+  });
+}
+
+export async function deletePlaylist({ id: value } = {}) {
+  requireAccount();
+  const rawId = String(numeric(value));
+  const key = sessionKey();
+  const sameSession = () => sessionKey() === key;
+  const orderKey = `${key}:${rawId}`;
+  return serializeMove(orderKey, async () => {
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    const credential = currentCredential();
+    const { dirId } = await resolveOwnedPlaylist(rawId, credential);
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    await playlistWriteCgi('music.musicasset.PlaylistBaseWrite', 'DelPlaylist', { dirId }, credential);
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    playlistOrders.delete(orderKey);
+    invalidatePlaylistData(rawId);
+  });
+}
+
+async function manipulatePlaylistTracks(method, value, trackIds) {
+  requireAccount();
+  const rawId = String(numeric(value));
+  const ids = [...new Set((Array.isArray(trackIds) ? trackIds : []).map((x) => resourceId(x)))];
+  if (!ids.length) return;
+  const key = sessionKey();
+  const sameSession = () => sessionKey() === key;
+  const orderKey = `${key}:${rawId}`;
+  return serializeMove(orderKey, async () => {
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    const credential = currentCredential();
+    // 自建非 fixed 歌单与「我喜欢」(201) 允许增删；其它收藏歌单/系统目录一律拒绝。
+    const { dirId, liked } = await resolveOwnedPlaylist(rawId, credential, { allowLiked: true });
+    if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    const v_songInfo = [];
+    for (const mid of ids) {
+      let song = model.songCache.get(mid);
+      if (!song || !Number.isSafeInteger(Number(song.id)) || Number(song.id) <= 0) {
+        song = await songDetail(mid);
+        if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+      }
+      const songId = Number(song?.id);
+      if (!Number.isSafeInteger(songId) || songId <= 0) fail('unavailable', 'QQ 音乐未返回歌曲的数字编号');
+      v_songInfo.push({ songId, songType: toSonglistType(song.type ?? song.songtype ?? song.songType) });
+    }
+    for (let at = 0; at < v_songInfo.length; at += 100) {
+      await playlistWriteCgi('music.musicasset.PlaylistDetailWrite', method, {
+        dirId, tid: 0, bFmtUtf8: true, v_songInfo: v_songInfo.slice(at, at + 100),
+      }, credential);
+      if (!sameSession()) fail('signIn', SWITCHED_MESSAGE);
+    }
+    playlistOrders.delete(orderKey);
+    invalidatePlaylistData(rawId);
+    if (liked || dirId === 201) {
+      store.remove('likedTracks');
+      invalidateCache('liked');
+    }
+  });
+}
+
+export async function addToPlaylist({ id: value, trackIds = [] } = {}) {
+  return manipulatePlaylistTracks('AddSonglist', value, trackIds);
+}
+
+export async function removeFromPlaylist({ id: value, trackIds = [] } = {}) {
+  return manipulatePlaylistTracks('DelSonglist', value, trackIds);
+}
+
+async function fetchCreatedPlaylists(credential = currentCredential(), { cache = true } = {}) {
   const uin = String(credential?.uin || requireAccount().id);
-  const created = await cgi('music.musicasset.PlaylistBaseRead', 'GetPlaylistByUin', { uin }, { session: credential });
-  return model.list(created.v_playlist || created.playlists || created.list);
+  const key = sessionKey();
+  const cacheKey = `${key}:${uin}`;
+  if (cache) {
+    const hit = createdCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < CREATED_TTL) return hit.value;
+  }
+  const data = await cgi('music.musicasset.PlaylistBaseRead', 'GetPlaylistByUin', { uin }, { session: credential });
+  const rows = model.list(data.v_playlist || data.playlists || data.list);
+  if (sessionKey() === key) createdCache.set(cacheKey, { at: Date.now(), value: rows });
+  return rows;
 }
 
 async function fetchFavoritePlaylists(euin, credential = currentCredential()) {

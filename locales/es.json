@@ -242,5 +242,9 @@
   "QQ 音乐没有返回有效的歌单目录编号，无法排序": "QQ Music no devolvió un ID de carpeta válido; no se puede reordenar",
   "QQ 音乐没有返回完整的歌单曲目，无法排序": "QQ Music no devolvió la lista completa de canciones; no se puede reordenar",
   "QQ 音乐没有返回完整的歌曲编号，无法排序": "QQ Music no devolvió los identificadores de todas las canciones",
-  "请先登录 QQ 音乐": "Inicia sesión en QQ Music primero"
+  "请先登录 QQ 音乐": "Inicia sesión en QQ Music primero",
+  "这个歌单不支持这个操作": "Esta lista de reproducción no admite esta operación",
+  "QQ 音乐没有返回有效的歌单目录编号": "QQ Music no devolvió un identificador de directorio de lista válido",
+  "QQ 音乐返回的歌单与目标不一致": "La lista devuelta por QQ Music no coincide con el destino",
+  "QQ 音乐账号已切换，请重新操作": "La cuenta de QQ Music ha cambiado, inténtalo de nuevo"
 }

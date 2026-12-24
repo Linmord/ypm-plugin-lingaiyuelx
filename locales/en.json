@@ -242,5 +242,9 @@
   "QQ 音乐没有返回有效的歌单目录编号，无法排序": "QQ Music did not return a valid playlist folder ID, cannot reorder",
   "QQ 音乐没有返回完整的歌单曲目，无法排序": "QQ Music did not return the complete track list, cannot reorder",
   "QQ 音乐没有返回完整的歌曲编号，无法排序": "QQ Music did not return complete song IDs, cannot reorder",
-  "请先登录 QQ 音乐": "Please sign in to QQ Music first"
+  "请先登录 QQ 音乐": "Please sign in to QQ Music first",
+  "这个歌单不支持这个操作": "This playlist does not support this operation",
+  "QQ 音乐没有返回有效的歌单目录编号": "QQ Music did not return a valid playlist directory ID",
+  "QQ 音乐返回的歌单与目标不一致": "The playlist returned by QQ Music does not match the target",
+  "QQ 音乐账号已切换，请重新操作": "QQ Music account has switched, please try again"
 }

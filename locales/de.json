@@ -242,5 +242,9 @@
   "QQ 音乐没有返回有效的歌单目录编号，无法排序": "QQ Music hat keine gültige Wiedergabelisten-ID zurückgegeben",
   "QQ 音乐没有返回完整的歌单曲目，无法排序": "QQ Music hat nicht die vollständige Titelliste zurückgegeben",
   "QQ 音乐没有返回完整的歌曲编号，无法排序": "QQ Music hat nicht für alle Titel eine gültige Nummer zurückgegeben",
-  "请先登录 QQ 音乐": "Bitte zuerst bei QQ Music anmelden"
+  "请先登录 QQ 音乐": "Bitte zuerst bei QQ Music anmelden",
+  "这个歌单不支持这个操作": "Diese Playlist unterstützt diesen Vorgang nicht",
+  "QQ 音乐没有返回有效的歌单目录编号": "QQ Music hat keine gültige Playlist-Verzeichnisnummer zurückgegeben",
+  "QQ 音乐返回的歌单与目标不一致": "Die von QQ Music zurückgegebene Playlist stimmt nicht mit dem Ziel überein",
+  "QQ 音乐账号已切换，请重新操作": "Das QQ-Music-Konto wurde gewechselt, bitte erneut versuchen"
 }

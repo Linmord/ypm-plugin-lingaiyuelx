@@ -191,7 +191,7 @@ export function playlist(value = {}, options = {}) {
   const opts = typeof options === "boolean" ? { mine: options } : (options || {});
   const id = String(opts.id ?? value.tid ?? value.dissid ?? value.disstid ?? value.id ?? "");
   const imageUrl = pickUrl(value.cover) || absolute(
-    value.picurl || value.pic_url || value.logo || value.imgurl || value.bigpicUrl || value.pic || value.coverUrl
+    value.picurl || value.pic_url || value.picUrl || value.logo || value.imgurl || value.bigpicUrl || value.pic || value.coverUrl
   );
   const rawOwner = value.nickname || value.nick || value.creator?.nick || value.creator?.name || value.host_nick;
   const description = cleanText(value.desc || value.descinfo || value.description || value.subhead || "");

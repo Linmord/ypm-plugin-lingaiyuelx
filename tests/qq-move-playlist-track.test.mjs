@@ -214,7 +214,8 @@ await runCase('正常拖拽：完整 v_songPair、dirId/tid、songType 映射，
   assert.equal(first.module, 'music.musicasset.PlaylistDetailWrite');
   assert.equal(first.method, 'SeqSonglist');
   assert.equal(first.param.dirId, DIR_ID);
-  assert.equal(first.param.tid, TID);
+  // 真机已确认 SeqSonglist 传 tid:0 + dirId（若报 80095 再用真实 tid 兜底重试）。
+  assert.equal(first.param.tid, 0);
   assert.deepEqual(first.param.v_songPair, [
     { songId: 100001, songType: 5 }, // mB
     { songId: 100000, songType: 0 }, // mA

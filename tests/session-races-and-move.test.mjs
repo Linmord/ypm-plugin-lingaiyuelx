@@ -40,6 +40,18 @@ globalThis.host = {
 };
 
 globalThis.fetch = async (url, options = {}) => {
+  const u = String(url);
+  if (u.includes('y.qq.com')) {
+    const body = JSON.parse(options.body || '{}');
+    const call = {
+      channel: u.includes('musicu.fcg') ? 'write' : 'cgi', url: u,
+      module: body.req_0?.module, method: body.req_0?.method, param: body.req_0?.param,
+      path: '', data: body,
+    };
+    calls.push(call);
+    const response = await handler(call);
+    return { ok: true, status: 200, headers: { getSetCookie: () => [] }, json: async () => response };
+  }
   const params = new URLSearchParams(options.body || '').get('params') || '';
   const decoded = Buffer.from(params, 'base64url').toString('utf8');
   const parts = decoded.split('-36cd479b6b5-');
@@ -595,6 +607,28 @@ await runCase('like()：在途切号后不误删新账号 B 的喜欢缓存', as
   gate.resolve();
   await likePromise;
   await assertBLikedCacheIntact();
+});
+
+await runCase('根路由集成：QQ 已登录、非自建歌单调 movePlaylistTrack → unsupported，零写请求', async () => {
+  reset('100');
+  accounts.upsert('qq', {
+    id: '100', name: 'q100', imageUrl: '',
+    credential: { uin: '100', musickey: 'key-100', loginType: 6 },
+  });
+  credSet('p:qq:sessionEpoch', ++epochSeq);
+  accounts.setActive('qq', '100');
+  calls.length = 0;
+  handler = async (call) => {
+    if (call.channel === 'cgi' && call.method === 'GetPlaylistByUin') {
+      return { code: 0, req_0: { code: 0, data: { v_playlist: [{ tid: 9826775557, dirid: 1, dirName: '自建歌单' }] } } };
+    }
+    return { code: 0, req_0: { code: 0, data: {} } };
+  };
+  await assert.rejects(
+    () => root.movePlaylistTrack({ id: 'qq:888888', from: 0, to: 1 }),
+    (e) => e.code === 'unsupported' && /不支持排序/.test(e.message),
+  );
+  assert.equal(calls.filter((c) => c.channel === 'write').length, 0);
 });
 
 after(() => {

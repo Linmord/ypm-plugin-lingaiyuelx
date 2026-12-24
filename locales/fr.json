@@ -242,5 +242,9 @@
   "QQ 音乐没有返回有效的歌单目录编号，无法排序": "QQ Music n'a pas renvoyé d'identifiant de dossier valide",
   "QQ 音乐没有返回完整的歌单曲目，无法排序": "QQ Music n'a pas renvoyé la liste complète des morceaux",
   "QQ 音乐没有返回完整的歌曲编号，无法排序": "QQ Music n'a pas renvoyé tous les identifiants de morceaux",
-  "请先登录 QQ 音乐": "Veuillez d’abord vous connecter à QQ Music"
+  "请先登录 QQ 音乐": "Veuillez d’abord vous connecter à QQ Music",
+  "这个歌单不支持这个操作": "Cette playlist ne prend pas en charge cette opération",
+  "QQ 音乐没有返回有效的歌单目录编号": "QQ Music n'a pas renvoyé d'identifiant de dossier de playlist valide",
+  "QQ 音乐返回的歌单与目标不一致": "La playlist renvoyée par QQ Music ne correspond pas à la cible",
+  "QQ 音乐账号已切换，请重新操作": "Le compte QQ Music a changé, veuillez réessayer"
 }
