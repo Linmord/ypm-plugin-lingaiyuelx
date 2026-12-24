@@ -16,6 +16,7 @@ import { createSourceManager } from './sources.mjs';
 import { withRemoved } from '../shared/accounts.js';
 import { normalizeQualityMode } from '../shared/audio-probe.js';
 import { unmaskText } from '../shared/unmask.js';
+import { cleanErrorText } from '../shared/error-text.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -159,14 +160,14 @@ function writeSettings(next) {
       hostBridge.storage.set('p:core:providerOverride', name);
     }
   } catch (e) {
-    console.warn('[console] 同步平台覆盖值到插件存储失败：' + (e && e.message ? e.message : e));
+    console.warn('[console] 同步平台覆盖值到插件存储失败：' + cleanErrorText(e));
   }
 }
 function forceProviderOverride(name) {
   try {
     if (['netease', 'qq'].includes(name) && typeof hostBridge !== 'undefined') hostBridge.storage.set('p:core:providerOverride', name);
   } catch (e) {
-    console.warn('[console] 写入平台覆盖值失败：' + (e && e.message ? e.message : e));
+    console.warn('[console] 写入平台覆盖值失败：' + cleanErrorText(e));
   }
 }
 function migrateLegacySettings() {
@@ -249,13 +250,22 @@ function markSignedIn(name) {
 }
 
 const modules = new Map();
+const providerFailures = new Map();
 async function provider(name) {
   if (modules.has(name)) return modules.get(name);
+  if (providerFailures.has(name)) throw providerFailures.get(name);
   const file = path.join(PLUGIN_DIR, 'providers', name, 'api.js');
-  if (!existsSync(file)) throw new Error('找不到 provider: ' + name);
-  const mod = await import(pathToFileURL(file).href);
-  modules.set(name, mod);
-  return mod;
+  try {
+    if (!existsSync(file)) throw new Error('找不到 provider: ' + name);
+    const mod = await import(pathToFileURL(file).href);
+    modules.set(name, mod);
+    return mod;
+  } catch (e) {
+    // 失败也做负缓存并只记一次 warn：status 被页面定时轮询，坏掉的音源不能每次刷新都刷日志。
+    providerFailures.set(name, e);
+    console.warn('[console] 加载音源「' + name + '」失败：' + cleanErrorText(e));
+    throw e;
+  }
 }
 
 let qqModelPromise = null;
@@ -263,7 +273,7 @@ function loadQqModels() {
   if (!qqModelPromise) {
     qqModelPromise = import(pathToFileURL(path.join(PLUGIN_DIR, 'providers', 'qq', 'models.js')).href)
       .catch((e) => {
-        console.warn('[console] 加载 QQ 模型失败：' + (e && e.message ? e.message : e));
+        console.warn('[console] 加载 QQ 模型失败：' + cleanErrorText(e));
         return null;
       });
   }
@@ -368,10 +378,7 @@ const mask = (v) => {
 async function status() {
   const out = [];
   for (const name of PROVIDERS) {
-    const mod = await provider(name).catch((e) => {
-      console.warn('[console] 加载音源「' + name + '」失败：' + (e && e.message ? e.message : e));
-      return null;
-    });
+    const mod = await provider(name).catch(() => null);
     let account = null, error = '';
     if (mod) {
       try { account = await mod.account(); }
@@ -487,7 +494,7 @@ const server = http.createServer(async (req, res) => {
           signal: AbortSignal.timeout(12000),
         });
       } catch (e) {
-        console.warn('[console] 代理 QQ 图片失败：' + (e && e.message ? e.message : e));
+        console.warn('[console] 代理 QQ 图片失败：' + cleanErrorText(e));
         return json(res, 502, { error: '图片获取失败' });
       }
       if (!upstream.ok || !qqImageTarget(upstream.url)) {
@@ -929,7 +936,7 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/api/accounts/verify' && req.method === 'POST') {
       const body = await readBody(req).catch((e) => {
-        console.warn('[console] 读取账号校验请求体失败：' + (e && e.message ? e.message : e));
+        console.warn('[console] 读取账号校验请求体失败：' + cleanErrorText(e));
         return {};
       });
       const pname = body.provider || url.searchParams.get('provider') || 'qq';

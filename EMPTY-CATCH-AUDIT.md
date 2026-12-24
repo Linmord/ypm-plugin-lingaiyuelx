@@ -12,7 +12,7 @@
 - 「吞掉错误还返回成功提示」路径 **1 处**（`index.js:1749` 打开控制台，与其中一处空 catch 同一段代码）
 - 补充发现非空但静默兜底的 `catch` **7 处**
 - 去重后合计 **138 处**：**P0 1 处、P1 41 处、P2 96 处**
-- 本次修复 **46 处**：P0 1 处、P1 41 处（全部改为可排查日志/更稳行为）、P2 4 处（补充静默原因注释）；其余 92 处 P2 原本已有注释说明，保持不变
+- 本次修复 **46 处代码点**：P0 1 处（含 2 个 warn 分支）、P1 41 处（全部改为可排查日志/更稳行为）、P2 4 处（补充静默原因注释），实际新增 **43 条日志语句**（P1 41 条 + P0 的 2 个分支）；其余 92 处 P2 原本已有注释说明，保持不变
 
 ## P0（误导用户 / 真 bug）
 
@@ -28,7 +28,7 @@
 | `index.js:242` | P1 | 轮询平台/账号状态失败被静默吞掉。 | 已改为 `console.warn`。 |
 | `index.js:1091` | P1 | 官方音源前台提示异常被静默吞掉。 | 已改为 `console.warn`。 |
 | `index.js:1099` | P1 | 官方音源音频探测/补发提示异常被静默吞掉。 | 已改为 `console.warn`。 |
-| `index.js:1749` | P0 | `host.openURL` 缺失或抛异常时仍返回「已在浏览器打开控制台」成功提示，误导用户。 | 已改为：缺 `host.openURL` 或调用抛错时记录 warn，并提示「无法自动打开浏览器，请手动访问 {url}」；9 个 locale 同步补齐。 |
+| `index.js:1749` | P0 | `host.openURL` 缺失或抛异常时仍返回「已在浏览器打开控制台」成功提示，误导用户。 | 见上方 P0 表：缺失与抛错两个分支均记录 warn，并提示「无法自动打开浏览器，请手动访问 {url}」。 |
 | `providers/qq/api.js:201` | P1 | 读取歌手关注状态失败静默，用户看到的关注状态可能失真且无日志。 | 已改为 `console.warn`。 |
 | `providers/qq/api.js:569` | P2 | 纯数字专辑 ID 转 number 失败属正常兼容分支，随后会按专辑 MID 查详情。 | 已补注释说明为何静默。 |
 | `providers/qq/api.js:641` | P1 | 歌手 MID 解析失败被静默吞掉。 | 已改为 `console.warn`。 |
@@ -63,7 +63,7 @@
 | `providers/qq/api.js:1003` | P1 | 播放上报查询歌曲 ID 失败静默。 | 已改为 `console.warn` 并返回 null。 |
 | `providers/qq/api.js:1035` | P1 | 个人资料多个分段请求失败被统一吞掉，页面缺块无日志。 | 已改为 `console.warn` 并返回 null。 |
 | `console/server.mjs:261` | P1 | 控制台加载 QQ 模型失败静默，后续评测功能异常无法排查。 | 已改为 `console.warn` 并返回 null。 |
-| `console/server.mjs:364` | P1 | 状态接口加载音源模块失败静默，页面表现像未登录且无错误信息。 | 已改为 `console.warn` 并返回 null。 |
+| `console/server.mjs:364` | P1 | 状态接口加载音源模块失败静默，页面表现像未登录且无错误信息。 | 已改为 `console.warn` 并返回 null；失败结果做负缓存且只记一次 warn，避免状态轮询刷屏。 |
 | `console/server.mjs:920` | P1 | 账号校验接口读取请求体失败静默按空对象处理。 | 已改为 `console.warn` 并返回 `{}`。 |
 | `console/sources.mjs:495` | P2 | 预挂拒绝处理只为避免未处理拒绝告警，错误仍由返回的 tracked 抛给调用方。 | 已补注释说明为何静默。 |
 | `console/sources.mjs:1722` | P1 | 评测后台任务异常退出静默（任务内部虽处理多数错误，外层仍未记日志）。 | 已改为 `logf` 记录。 |
@@ -74,12 +74,12 @@
 
 | 位置 | 级别 | 问题 | 建议与处理 |
 | --- | --- | --- | --- |
-| `index.js:320` | P1 | 控制台轮询 `catch` 只 toast 不记日志，故障无法排查。 | 已补 `console.warn`。 |
+| `index.js:320` | P1 | 控制台轮询 `catch` 只 toast 不记日志，故障无法排查。 | 已补 `console.warn`；只在控制台存活状态由真翻假时记录一次，常态不可达不再周期性刷日志。 |
 | `index.js:549` | P1 | 热门搜索请求失败静默返回空数组。 | 已改为 `console.warn`。 |
 | `index.js:1067` | P1 | 读取宿主当前曲目失败静默返回 null，会影响提示补发判断。 | 已改为 `console.warn`。 |
 | `index.js:1119` | P1 | 安排官方音源提示失败时只清理 probe 不记日志。 | 已改为 `console.warn`。 |
 | `providers/netease/api.js:225` | P1 | 账号登录态校验的非 `signIn` 错误被静默忽略，网络故障无法区分。 | 已补 `console.warn`（仍只对 `signIn` 标记失效）。 |
-| `providers/qq/login.js:301` | P1 | QQ 账号登录态校验失败直接标失效且无日志，网络抖动也会被误标。 | 已补 `console.warn`（暂保留原标记逻辑）。 |
+| `providers/qq/login.js:301` | P1 | QQ 账号登录态校验失败直接标失效且无日志，网络抖动也会被误标。 | 已与网易云对齐：仅在 `signIn` 时标记失效，其他错误记录 `console.warn` 且不改标记。 |
 | `console/server.mjs:479` | P1 | QQ 图片代理请求失败直接返回 502，没有服务端日志。 | 已补 `console.warn`。 |
 
 ## 仅注释的 catch（91 处，均为 P2）

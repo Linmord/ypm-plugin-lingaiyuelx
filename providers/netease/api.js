@@ -5,6 +5,7 @@ import * as model from "./models.js";
 import { t } from "./i18n.js";
 import { detectTrialUrl, normalizeCoreQuality, qualityModeBand, qualityRank } from "../../shared/audio-probe.js";
 import { remainingMs } from "../../shared/deadline.js";
+import { cleanErrorText } from "../../shared/error-text.js";
 import { credGet, credSet } from "../../shared/credential-store.js";
 import * as accounts from "../../shared/accounts.js";
 import { createPodcasts, PODCASTS_PAGE, isPodcastPage, isPodcastPlaylist, isPodcastTrack } from "./podcasts.js";
@@ -226,7 +227,7 @@ export async function verifyAccounts() {
       if (e && e.code === 'signIn') {
         accounts.upsert('netease', { ...saved, invalid: true, invalidAt: Date.now() }, { keepActive: true });
       } else {
-        console.warn('[netease] 检查账号「' + (saved.name || saved.id) + '」登录态失败：' + (e && e.message ? e.message : e));
+        console.warn('[netease] 检查账号「' + (saved.name || saved.id) + '」登录态失败：' + cleanErrorText(e));
       }
     }
   }
@@ -243,15 +244,15 @@ export async function profile() {
   const [detail, week, albums, ownLists] = await Promise.all([
     api(`/api/v1/user/detail/${uid}`),
     api("/api/v1/play/record", { uid, type: 1 }).catch((e) => {
-      console.warn('[netease] 读取听歌排行失败：' + (e && e.message ? e.message : e));
+      console.warn('[netease] 读取听歌排行失败：' + cleanErrorText(e));
       return null;
     }),
     api("/api/album/sublist", { limit: 1, offset: 0, total: true }).catch((e) => {
-      console.warn('[netease] 读取收藏专辑概览失败：' + (e && e.message ? e.message : e));
+      console.warn('[netease] 读取收藏专辑概览失败：' + cleanErrorText(e));
       return null;
     }),
     playlists().catch((e) => {
-      console.warn('[netease] 读取个人歌单失败：' + (e && e.message ? e.message : e));
+      console.warn('[netease] 读取个人歌单失败：' + cleanErrorText(e));
       return [];
     }),
   ]);
@@ -373,7 +374,7 @@ export async function album({ id: value }) {
 export async function artist({ id: value }) {
   const artistId = id(value);
   const albumsAt = (offset) => api(`/api/artist/albums/${artistId}`, { limit: 50, offset, total: true }, { timeoutMs: 8000 }).catch((e) => {
-    console.warn('[netease] 读取歌手专辑失败：' + (e && e.message ? e.message : e));
+    console.warn('[netease] 读取歌手专辑失败：' + cleanErrorText(e));
     return {};
   });
   const [j, first, second, similarArtists] = await Promise.all([
@@ -381,7 +382,7 @@ export async function artist({ id: value }) {
     albumsAt(0),
     albumsAt(50),
     api("/api/discovery/simiArtist", { artistid: artistId }, { timeoutMs: 5000 }).catch((e) => {
-      console.warn('[netease] 读取相似歌手失败：' + (e && e.message ? e.message : e));
+      console.warn('[netease] 读取相似歌手失败：' + cleanErrorText(e));
       return {};
     }),
   ]);
@@ -746,11 +747,11 @@ export async function home() {
   const [j, chartList, fresh] = await Promise.all([
     api("/api/personalized/playlist", { limit: 24, total: true, n: 1000 }),
     api("/api/toplist").catch((e) => {
-      console.warn('[netease] 读取榜单列表失败：' + (e && e.message ? e.message : e));
+      console.warn('[netease] 读取榜单列表失败：' + cleanErrorText(e));
       return null;
     }),
     api("/api/personalized/newsong", { type: "recommend", limit: 12, areaId: 0 }).catch((e) => {
-      console.warn('[netease] 读取推荐新歌失败：' + (e && e.message ? e.message : e));
+      console.warn('[netease] 读取推荐新歌失败：' + cleanErrorText(e));
       return null;
     }),
   ]);
@@ -764,7 +765,7 @@ export async function home() {
       description: item.updateFrequency || "",
       trackCount: item.trackCount ?? item.playCount ?? 0,
     }))).catch((e) => {
-      console.warn('[netease] 读取榜单歌曲失败：' + (e && e.message ? e.message : e));
+      console.warn('[netease] 读取榜单歌曲失败：' + cleanErrorText(e));
       return [];
     });
   const sections = [];
