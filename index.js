@@ -1744,9 +1744,16 @@ export async function menuAction(args) {
   }
   if (args?.id === 'open-console') {
     if (!isConsoleAlive()) return { toast: t(CONSOLE_DEAD_MESSAGE) };
+    if (typeof host === 'undefined' || typeof host.openURL !== 'function') {
+      console.warn('[multisource] 宿主不支持 host.openURL，无法自动打开控制台，请手动访问 ' + CONSOLE_URL);
+      return { toast: t('无法自动打开浏览器，请手动访问 {url}', { url: CONSOLE_URL }) };
+    }
     try {
-      if (typeof host !== 'undefined' && typeof host.openURL === 'function') host.openURL(CONSOLE_URL);
-    } catch (_) {}
+      host.openURL(CONSOLE_URL);
+    } catch (e) {
+      console.warn('[multisource] 自动打开控制台失败：' + (e?.message || e) + '，请手动访问 ' + CONSOLE_URL);
+      return { toast: t('无法自动打开浏览器，请手动访问 {url}', { url: CONSOLE_URL }) };
+    }
     return { toast: t('已在浏览器打开控制台') };
   }
   if (args?.id === 'copy-terminal-command') {
