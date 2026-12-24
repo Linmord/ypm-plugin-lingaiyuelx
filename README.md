@@ -19,7 +19,7 @@
 
 - 需要 **YesPlayMusic 3.2.0 或更高**。
 - **Node.js 18+ 仅在打开控制台时需要**；不安装 Node 也能在播放器内登录、切号、播放和自动维护音源。Windows 使用控制台还需在插件菜单开启「允许运行本机程序」。
-- **安装**：播放器「设置 → 插件」粘贴 `github.com/Linmord/ypm-plugin-lingaiyuelx`，或下载 [Release](https://github.com/Linmord/ypm-plugin-lingaiyuelx/releases) 的 zip 解压后本地安装；安装后确认版本为 `1.0.5`。
+- **安装**：播放器「设置 → 插件」粘贴 `github.com/Linmord/ypm-plugin-lingaiyuelx`，或下载 [Release](https://github.com/Linmord/ypm-plugin-lingaiyuelx/releases) 的 zip 解压后本地安装；安装后确认版本为 `1.0.6`。
 
 ## 界面
 
@@ -77,6 +77,14 @@
 - 仅监听本机 `127.0.0.1` 且无鉴权，请勿暴露到局域网或公网。
 
 ## 更新记录
+
+### 1.0.6
+
+- 版本号调整为 `1.0.6`，作为 1.0.5 之后的正式修复版，汇总 PR #11、#12、#14 的全部改动。
+- 新增网易云歌单曲目拖拽排序（`movePlaylistTrack`，需 YesPlayMusic 3.2.0+，仅支持本人创建的非固定歌单）。
+- 修复多账号切换时在途请求串数据或误删新账号缓存的竞态问题。
+- 修复打开控制台失败仍提示「已打开」的问题，改为提示手动访问 `http://127.0.0.1:47800`（补齐 9 个语言包文案）。
+- 补齐静默 catch 诊断日志并收敛日志格式与降噪；QQ 登录态检查仅在确认过期时标记失效。详见 [Releases](https://github.com/Linmord/ypm-plugin-lingaiyuelx/releases)。
 
 ### 1.0.5
 
