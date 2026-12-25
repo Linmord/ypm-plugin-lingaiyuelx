@@ -45,35 +45,53 @@ test('QQ 通用码率/格式代号回退到平台合理叫法', () => {
   assert.equal(platformQualityName('qq', { level: 'unknown_new_level', quality: 'lossless' }), 'SQ 无损');
 });
 
-test('网易云官方 level → 平台音质代号与静态规格', () => {
-  const expect = {
-    standard: '标准',
-    higher: '较高',
-    exhigh: '极高',
-    lossless: '无损',
-    hires: 'Hi-Res',
-    jyeffect: '高清臻音',
-    sky: '沉浸声',
-    dolby: '杜比全景声',
-    jymaster: '超清母带',
-    master: '超清母带',
-  };
-  for (const [level, name] of Object.entries(expect)) {
+// 网易云 iPhone App「无线网络播放」截图官方档位名称（逐项对齐）
+const NETEASE_OFFICIAL_SCREENSHOT = {
+  sky: '沉浸环绕声 Surround Audio',
+  jymaster: '超清母带 Master',
+  vivid: '臻音全景声 Audio Vivid',
+  audiovivid: '臻音全景声 Audio Vivid',
+  jyeffect: '高清臻音 Spatial Audio',
+  hires: '高解析度无损 Hi-Res',
+  lossless: '无损 SQ',
+  exhigh: '极高 HQ',
+  standard: '标准',
+  higher: '较高',
+  dolby: '杜比全景声',
+};
+
+test('网易云官方 level → 与 App 截图一致的平台音质代号与静态规格', () => {
+  for (const [level, name] of Object.entries(NETEASE_OFFICIAL_SCREENSHOT)) {
     assert.equal(platformQualityName('netease', { level }), name, '网易云 ' + level);
+    assert.equal(platformQualityName('wy', level), name, '网易云别名 wy ' + level);
   }
-  assert.equal(platformQualityLabel('netease', { level: 'jymaster' }), '超清母带·192kHz/24bit');
-  assert.equal(platformQualityLabel('netease', { level: 'master' }), '超清母带·192kHz/24bit');
-  assert.equal(platformQualityLabel('netease', { level: 'jyeffect' }), '高清臻音·96kHz/24bit');
+  assert.equal(platformQualityName('netease', { level: 'master' }), '超清母带 Master');
+  assert.equal(platformQualityName('netease', { level: 'dolby_atmos' }), '杜比全景声');
+  assert.ok(platformQualityName('netease', { level: 'sky' }).startsWith('沉浸环绕声'));
+  assert.ok(platformQualityName('netease', { level: 'vivid' }).startsWith('臻音全景声'));
+  assert.ok(!/沉浸声/.test(platformQualityName('netease', { level: 'sky' })));
+  assert.equal(platformQualityLabel('netease', { level: 'jymaster' }), '超清母带 Master·192kHz/24bit');
+  assert.equal(platformQualityLabel('netease', { level: 'master' }), '超清母带 Master·192kHz/24bit');
+  assert.equal(platformQualityLabel('netease', { level: 'jyeffect' }), '高清臻音 Spatial Audio·96kHz/24bit');
   assert.equal(platformQualityLabel('netease', { level: 'jyeffect' }, { sampleRate: 96000, bitsPerSample: 24 }),
-    '高清臻音·96kHz/24bit');
-  assert.equal(platformQualityLabel('netease', { level: 'sky' }), '沉浸声');
-  assert.equal(platformQualityLabel('netease', { level: 'hires' }), 'Hi-Res·24bit');
-  assert.equal(platformQualityLabel('netease', { level: 'lossless' }), '无损');
+    '高清臻音 Spatial Audio·96kHz/24bit');
+  assert.equal(platformQualityLabel('netease', { level: 'sky' }), '沉浸环绕声 Surround Audio');
+  assert.equal(platformQualityLabel('netease', { level: 'vivid' }, { sampleRate: 96000, bitsPerSample: 24 }),
+    '臻音全景声 Audio Vivid·96kHz/24bit');
+  assert.equal(platformQualityLabel('netease', { level: 'hires' }), '高解析度无损 Hi-Res·24bit');
+  assert.equal(platformQualityLabel('netease', { level: 'lossless' }), '无损 SQ');
+  assert.equal(platformQualityLabel('netease', { level: 'exhigh' }), '极高 HQ');
   assert.equal(platformQualityName('netease', '128k'), '标准');
   assert.equal(platformQualityName('netease', '192k'), '较高');
-  assert.equal(platformQualityName('netease', '320k'), '极高');
-  assert.equal(platformQualityName('netease', 'flac'), '无损');
-  assert.equal(platformQualityName('netease', 'flac24bit'), 'Hi-Res');
+  assert.equal(platformQualityName('netease', '320k'), '极高 HQ');
+  assert.equal(platformQualityName('netease', 'flac'), '无损 SQ');
+  assert.equal(platformQualityName('netease', 'flac24bit'), '高解析度无损 Hi-Res');
+  assert.equal(platformQualityName('netease', { level: 'unknown_new_level', quality: 'vivid' }),
+    '臻音全景声 Audio Vivid');
+  for (const level of Object.keys(NETEASE_OFFICIAL_SCREENSHOT)) {
+    assert.ok(platformQualityLabel('netease', { level }, { sampleRate: 192000, bitsPerSample: 24 }).length <= 64,
+      '官方提示质量字段不超 64 字：' + level);
+  }
 });
 
 test('静态规格表准确且未知平台保留通用映射', () => {
@@ -82,7 +100,7 @@ test('静态规格表准确且未知平台保留通用映射', () => {
   assert.equal(OFFICIAL_STATIC_SPEC.jyeffect, '96kHz/24bit');
   assert.equal(OFFICIAL_STATIC_SPEC.atmos2, '44.1kHz/16bit');
   assert.equal(OFFICIAL_STATIC_SPEC.hires, '24bit');
-  assert.equal(OFFICIAL_LEVEL_LABEL_BY_PLATFORM.netease.jymaster, '超清母带');
+  assert.equal(OFFICIAL_LEVEL_LABEL_BY_PLATFORM.netease.jymaster, '超清母带 Master');
   assert.equal(OFFICIAL_LEVEL_LABEL_BY_PLATFORM.qq.master, '至臻母带');
   assert.equal(platformQualityName('unknown', { level: 'master' }), 'Master');
   assert.equal(platformQualityLabel('unknown', { level: 'hires' }, { sampleRate: 96000, bitsPerSample: 24 }),
@@ -103,22 +121,34 @@ test('洛雪音源命中文本按 wy/tx 带平台代号且保留实测 spec', ()
   assert.equal(sourceHitQualityText('tx', { actual: '192k', avgKbps: 192 }), '192k（QQ·较高）·192kbps');
   assert.equal(sourceHitQualityText('tx', { actual: '128k', avgKbps: 128 }), '128k（QQ·标准）·128kbps');
   assert.equal(sourceHitQualityText('wy', { actual: 'jymaster', sampleRate: 192000, bitsPerSample: 24 }),
-    'Master（网易云·超清母带）·192kHz/24bit');
+    '超清母带（网易云）·192kHz/24bit');
   assert.equal(sourceHitQualityText('wy', { actual: 'jyeffect', sampleRate: 96000, bitsPerSample: 24 }),
-    'Effect（网易云·高清臻音）·96kHz/24bit');
-  assert.equal(sourceHitQualityText('wy', { actual: 'sky' }), 'Sky（网易云·沉浸声）');
+    '高清臻音（网易云）·96kHz/24bit');
+  assert.equal(sourceHitQualityText('wy', { actual: 'sky' }), '沉浸环绕声（网易云）');
+  assert.equal(sourceHitQualityText('wy', { actual: 'vivid', sampleRate: 96000, bitsPerSample: 24 }),
+    '臻音全景声（网易云）·96kHz/24bit');
+  assert.equal(sourceHitQualityText('wy', { actual: 'audiovivid' }), '臻音全景声（网易云）');
   assert.equal(sourceHitQualityText('wy', { actual: 'flac', sampleRate: 44100, bitsPerSample: 16 }),
-    '无损（网易云·无损）·44.1kHz/16bit');
+    '无损 SQ（网易云）·44.1kHz/16bit');
   assert.equal(sourceHitQualityText('wy', { actual: 'flac24bit', sampleRate: 44100, bitsPerSample: 24 }),
-    '24bit 无损（网易云·Hi-Res）·44.1kHz/24bit');
-  assert.equal(sourceHitQualityText('wy', { actual: '320k', avgKbps: 320 }), '320k（网易云·极高）·320kbps');
-  assert.equal(sourceHitQualityText('wy', { actual: '192k', avgKbps: 192 }), '192k（网易云·较高）·192kbps');
-  assert.equal(sourceHitQualityText('wy', { actual: '128k', avgKbps: 128 }), '128k（网易云·标准）·128kbps');
+    'Hi-Res（网易云）·44.1kHz/24bit');
+  assert.equal(sourceHitQualityText('wy', { actual: '320k', avgKbps: 320 }), '极高 HQ（网易云）·320kbps');
+  assert.equal(sourceHitQualityText('wy', { actual: '192k', avgKbps: 192 }), '较高（网易云）·192kbps');
+  assert.equal(sourceHitQualityText('wy', { actual: '128k', avgKbps: 128 }), '标准（网易云）·128kbps');
 });
 
 test('洛雪实测 16bit FLAC 不误标 Hi-Res；未知平台安全回退；文本不超上限', () => {
   assert.equal(sourceHitQualityText('wy', { actual: 'flac', sampleRate: 44100, bitsPerSample: 16 }),
-    '无损（网易云·无损）·44.1kHz/16bit');
+    '无损 SQ（网易云）·44.1kHz/16bit');
+  assert.equal(sourceHitQualityText('wy', { actual: 'hires', sampleRate: 44100, bitsPerSample: 16 }),
+    '无损 SQ（网易云）·44.1kHz/16bit', '16bit 不误标 Hi-Res');
+  assert.equal(sourceHitQualityText('wy', { actual: 'hires', sampleRate: 48000, bitsPerSample: 24 }),
+    'Hi-Res（网易云）·48kHz/24bit');
+  assert.equal(sourceHitQualityText('wy', { actual: 'master', sampleRate: 96000, bitsPerSample: 24 }),
+    'Hi-Res（网易云）·96kHz/24bit', '96kHz/24bit 不误标超清母带');
+  assert.equal(sourceHitQualityText('wy', { actual: 'unknown_new_level' }), 'unknown_new_level');
+  const wyLong = sourceHitQualityText('wy', { actual: 'vivid', sampleRate: 192000, bitsPerSample: 24 });
+  assert.ok(wyLong.length <= 56, 'wy quality 部分不超过 clipText 上限：' + wyLong);
   assert.equal(sourceHitQualityText('tx', { actual: 'flac', sampleRate: 44100, bitsPerSample: 16 }),
     '无损（QQ·SQ 无损）·44.1kHz/16bit');
   assert.equal(sourceHitQualityText('kw', { actual: 'hires', sampleRate: 96000, bitsPerSample: 24 }),
@@ -352,7 +382,7 @@ test('原生官方直连成功（off）：弹出一次官方提示，含平台+�
   assert.equal(hit.url, 'https://cdn.example.test/official.flac');
   const notices = await waitForOfficialToast();
   assert.equal(notices.length, 1, '原生成功只弹一次');
-  assert.equal(notices[0], '来自官方音源·网易云音乐·愛月·超清母带·192kHz/24bit');
+  assert.equal(notices[0], '来自官方音源·网易云音乐·愛月·超清母带 Master·192kHz/24bit');
   assert.ok(notices[0].length <= 120);
 });
 
@@ -375,7 +405,7 @@ test('auto 当前账号直接成功 / 备选账号成功都只弹一次官方提
   assert.equal(hit.url, 'https://cdn.example.test/official.flac');
   let notices = await waitForOfficialToast();
   assert.equal(notices.length, 1, '当前账号直接成功不漏提示、不重复');
-  assert.equal(notices[0], '来自官方音源·网易云音乐·愛月·高清臻音·96kHz/24bit');
+  assert.equal(notices[0], '来自官方音源·网易云音乐·愛月·高清臻音 Spatial Audio·96kHz/24bit');
 
   // 预取路径不绕过失败缓存：n1 失败后由 n2 备选账号成功；开播时补发暂存提示
   resetState({ officialBridge: 'auto', track: 'netease:other' });
@@ -387,7 +417,7 @@ test('auto 当前账号直接成功 / 备选账号成功都只弹一次官方提
   playback({ track: { id: 'netease:2004' }, playing: true });
   notices = await waitForOfficialToast();
   assert.equal(notices.length, 1, '备选账号成功也只弹一次');
-  assert.equal(notices[0], '来自官方音源·网易云音乐·备用网易账号·沉浸声');
+  assert.equal(notices[0], '来自官方音源·网易云音乐·备用网易账号·沉浸环绕声 Surround Audio');
 });
 
 test('prefer / fallback 官方成功路径均弹一次且不重复', async () => {
@@ -398,7 +428,7 @@ test('prefer / fallback 官方成功路径均弹一次且不重复', async () =>
   assert.equal(hit.url, 'https://cdn.example.test/official.flac');
   let notices = await waitForOfficialToast();
   assert.equal(notices.length, 1);
-  assert.match(notices[0], /来自官方音源·网易云音乐·愛月·Hi-Res/);
+  assert.equal(notices[0], '来自官方音源·网易云音乐·愛月·高解析度无损 Hi-Res·24bit');
 
   // fallback：原平台（QQ）unavailable 后跨平台桥接成功（网易云原生 + 搜索匹配）
   resetState({ officialBridge: 'fallback', track: 'qq:2006' });
@@ -417,7 +447,7 @@ test('prefer / fallback 官方成功路径均弹一次且不重复', async () =>
   assert.equal(hit2.url, 'https://cdn.example.test/official.flac');
   notices = await waitForOfficialToast();
   assert.equal(notices.length, 1, '跨平台桥接成功只弹一次');
-  assert.match(notices[0], /来自官方音源·网易云音乐·愛月·沉浸声/);
+  assert.equal(notices[0], '来自官方音源·网易云音乐·愛月·沉浸环绕声 Surround Audio');
 });
 
 test('silent、noticeMode off 不弹官方提示；失败不弹官方提示', async () => {
@@ -445,7 +475,7 @@ test('noticeMode unique 对同曲二次不弹；every 再弹；长账号截断�
   await stream({ id: 'netease:2009', quality: 'lossless' });
   let notices = await waitForOfficialToast();
   assert.equal(notices.length, 1);
-  assert.ok(notices[0].includes('超清母带·192kHz/24bit'), '质量与规格未被截断：' + notices[0]);
+  assert.ok(notices[0].includes('超清母带 Master·192kHz/24bit'), '质量与规格未被截断：' + notices[0]);
   assert.ok(notices[0].length <= 120);
   await stream({ id: 'netease:2009', quality: 'lossless' });
   await new Promise((r) => setTimeout(r, 60));
@@ -456,7 +486,7 @@ test('noticeMode unique 对同曲二次不弹；every 再弹；长账号截断�
   await stream({ id: 'netease:2010', quality: 'lossless' });
   notices = await waitForOfficialToast();
   assert.equal(notices.length, 1);
-  assert.ok(notices[0].includes('超清母带·192kHz/24bit'));
+  assert.ok(notices[0].includes('超清母带 Master·192kHz/24bit'));
   assert.ok(notices[0].length <= 120);
   // 播放开始 ack 清掉 liveAck 窗口，等过 START_DEDUPE_MS 后重播应再提示
   playback({ track: { id: 'netease:2010' }, playing: true });
@@ -464,7 +494,7 @@ test('noticeMode unique 对同曲二次不弹；every 再弹；长账号截断�
   await stream({ id: 'netease:2010', quality: 'lossless' });
   notices = await waitForOfficialToast(2);
   assert.equal(notices.length, 2, 'every 重播应再提示一次');
-  assert.ok(notices[1].includes('超清母带·192kHz/24bit'));
+  assert.ok(notices[1].includes('超清母带 Master·192kHz/24bit'));
 });
 
 function makeSource(name, url, platform) {
@@ -526,5 +556,22 @@ test('洛雪自定义音源命中提示带平台代号与实测 spec；16bit FLA
   assert.equal(hit2.url, 'https://cdn.example.test/source.flac');
   notices = await waitForLuoxueToast();
   assert.equal(notices.length, 1);
-  assert.equal(notices[0], '来自测试源:无损（网易云·无损）·44.1kHz/16bit');
+  assert.equal(notices[0], '来自测试源:无损 SQ（网易云）·44.1kHz/16bit');
+});
+
+test('官方提示最长网易云档位 + 长账号仍保完整质量名且总长 ≤120', async () => {
+  let seq = 4001;
+  for (const level of ['sky', 'vivid', 'jymaster', 'jyeffect']) {
+    const trackId = 'netease:' + seq++;
+    resetState({ officialBridge: 'off', track: trackId, longName: true });
+    officialPlan = [level];
+    audioSpec = { sampleRate: 192000, bitsPerSample: 24 };
+    await stream({ id: trackId, quality: 'lossless' });
+    const notices = await waitForOfficialToast();
+    assert.equal(notices.length, 1, level + ' 官方提示只弹一次');
+    assert.ok(notices[0].includes(NETEASE_OFFICIAL_SCREENSHOT[level]), level + ' 质量名未截断：' + notices[0]);
+    assert.ok(notices[0].endsWith('·192kHz/24bit'), level + ' 规格未截断：' + notices[0]);
+    assert.ok(notices[0].length <= 120, level + ' 总长 ≤120：' + notices[0]);
+    assert.ok(!/沉浸声/.test(notices[0]), '不再使用旧名沉浸声');
+  }
 });

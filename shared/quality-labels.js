@@ -1,5 +1,7 @@
 // 官方直连与洛雪自定义音源的提示音质代号映射（纯函数，不依赖宿主 API）。
-// 平台代号以国内官方口径为准：网易云「超清母带 / 高清臻音 / 沉浸声」，QQ「至臻母带 / 至臻全景声 / SQ 无损 / HQ 高品质」。
+// 平台代号以国内官方 App 口径为准：
+// 网易云「沉浸环绕声 Surround Audio / 超清母带 Master / 臻音全景声 Audio Vivid / 高清臻音 Spatial Audio / 高解析度无损 Hi-Res / 无损 SQ / 极高 HQ / 标准」，
+// QQ「至臻母带 / 至臻全景声 / SQ 无损 / HQ 高品质」。
 import { formatAudioSpec, qualityLabel } from './audio-probe.js';
 
 export const OFFICIAL_PLATFORM_LABEL = { netease: '网易云音乐', qq: 'QQ音乐' };
@@ -34,22 +36,24 @@ export const OFFICIAL_LEVEL_LABEL_BY_PLATFORM = {
   netease: {
     standard: '标准',
     higher: '较高',
-    exhigh: '极高',
-    lossless: '无损',
-    hires: 'Hi-Res',
-    jyeffect: '高清臻音',
-    sky: '沉浸声',
+    exhigh: '极高 HQ',
+    lossless: '无损 SQ',
+    hires: '高解析度无损 Hi-Res',
+    jyeffect: '高清臻音 Spatial Audio',
+    sky: '沉浸环绕声 Surround Audio',
+    vivid: '臻音全景声 Audio Vivid',
+    audiovivid: '臻音全景声 Audio Vivid',
     dolby: '杜比全景声',
     dolby_atmos: '杜比全景声',
-    jymaster: '超清母带',
-    master: '超清母带',
+    jymaster: '超清母带 Master',
+    master: '超清母带 Master',
     atmos: '杜比全景声',
     atmos_plus: '杜比全景声',
     '128k': '标准',
     '192k': '较高',
-    '320k': '极高',
-    flac: '无损',
-    flac24bit: 'Hi-Res',
+    '320k': '极高 HQ',
+    flac: '无损 SQ',
+    flac24bit: '高解析度无损 Hi-Res',
     low: '低码率',
   },
   qq: {
@@ -83,15 +87,23 @@ export const OFFICIAL_STATIC_SPEC = {
 /** 洛雪实测/通用档位 → 平台音质代号 */
 const SOURCE_LEVEL_LABEL_BY_PLATFORM = {
   wy: {
-    flac: '无损',
+    flac: '无损 SQ',
     flac24bit: 'Hi-Res',
     hires: 'Hi-Res',
+    lossless: '无损 SQ',
     master: '超清母带',
     jymaster: '超清母带',
     jyeffect: '高清臻音',
-    sky: '沉浸声',
-    '320k': '极高',
+    sky: '沉浸环绕声',
+    vivid: '臻音全景声',
+    audiovivid: '臻音全景声',
+    dolby: '杜比全景声',
+    dolby_atmos: '杜比全景声',
+    exhigh: '极高 HQ',
+    '320k': '极高 HQ',
+    higher: '较高',
     '192k': '较高',
+    standard: '标准',
     '128k': '标准',
     low: '低码率',
   },
@@ -190,7 +202,10 @@ export function sourceHitQualityText(source, qualityInfo = null) {
   const shortName = platform ? SOURCE_PLATFORM_SHORT[platform] : '';
   let text = label;
   if (platformLabel && shortName) {
-    text = label + '（' + shortName + '·' + platformLabel + '）';
+    // 网易云官方中文名已含档位语义，直接作主名，避免「无损（网易云·无损 SQ）」重复
+    text = platform === 'wy'
+      ? platformLabel + '（' + shortName + '）'
+      : label + '（' + shortName + '·' + platformLabel + '）';
   }
   return spec ? text + '·' + spec : text;
 }

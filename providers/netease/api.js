@@ -1134,7 +1134,7 @@ export async function stream({ id: value, quality = "high", deadline, credential
     if (!s?.url || (s.freeTrialInfo && s.freeTrialInfo !== "null")) return null;
     if (!/^https?:\/\//i.test(s.url) || detectTrialUrl(s.url)) return null;
     const returnedLevel = String(s.level || level).toLowerCase();
-    const returnedTier = ['hires', 'lossless', 'jyeffect', 'sky', 'jymaster', 'master'].includes(returnedLevel) || Number(s.br) >= 700000
+    const returnedTier = ['hires', 'lossless', 'jyeffect', 'sky', 'vivid', 'audiovivid', 'dolby', 'jymaster', 'master'].includes(returnedLevel) || Number(s.br) >= 700000
       ? 'flac'
       : (['exhigh', 'high'].includes(returnedLevel) || Number(s.br) >= 200000 ? '320k' : '128k');
     return { s, returnedTier, returnedLevel };
@@ -1170,7 +1170,7 @@ export async function stream({ id: value, quality = "high", deadline, credential
           : [mode === 'high' ? 'exhigh' : 'standard'];
   const meetsRequested = (got) => {
     if (mode === 'master') return ['jymaster', 'master'].includes(got.returnedLevel);
-    if (mode === 'hires') return ['jymaster', 'master', 'hires', 'jyeffect', 'sky'].includes(got.returnedLevel);
+    if (mode === 'hires') return ['jymaster', 'master', 'hires', 'jyeffect', 'sky', 'vivid', 'audiovivid'].includes(got.returnedLevel);
     return qualityRank(got.returnedTier) >= qualityRank(fixedTier);
   };
   let firstError = null;
