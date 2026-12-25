@@ -29,7 +29,8 @@
     --info-soft: rgba(125, 183, 220, .12);
   }
   * { box-sizing: border-box; }
-  html, body { margin: 0; }
+  html, body { margin: 0; overflow-anchor: none; }
+  #lx-list, .eval-source-backends, .modal-body, .detail-pre, .diag-text, .source-picker-list, .track-list, .tabs { overflow-anchor: none; }
   html { scrollbar-color: #45443f transparent; }
   body {
     min-height: 100vh;
@@ -1195,6 +1196,7 @@ async function selectSourceName(name) {
       body: JSON.stringify({ sourceName: name }),
     });
     toast('已选择指定音源「' + name + '」，重载插件后生效（在插件设置里改可立即生效）');
+    invalidateRefresh();
     refresh._sig = '';
     clearTimeout(timer);
     await refresh();
@@ -1744,6 +1746,8 @@ const evalState = {
   backendSelections: {},
   backendUI: {},
   sourceSig: '',
+  statsSig: '',
+  renderRetryTimer: null,
   job: null,
   pollTimer: null,
   pollFailures: 0,
@@ -2063,7 +2067,11 @@ function backendAttemptPlainText(item, index) {
   return lines.join('\n');
 }
 
-function renderEvalSources() {
+function renderEvalSources(options = {}) {
+  withScrollPreserved(renderEvalSourcesNow, options);
+}
+
+function renderEvalSourcesNow() {
   const box = $('#eval-sources');
   if (!box) return;
   const entries = evalSourceEntries();
@@ -2183,7 +2191,98 @@ function renderEvalControls() {
   cancelBtn.textContent = evalState.job && evalState.job.cancelRequested ? '正在停止…' : '停止评测';
 }
 
-function syncEvalSources(force = false) {
+function evalSourcesStructureSig(entries, platform) {
+  return String(platform || '') + '|' + JSON.stringify(entries.map((entry) => [
+    entry.name, entry.multiBackend ? 1 : 0, entry.dynamicMultiBackend ? 1 : 0,
+    entry.dynamicBackendCount || 0, entry.health && entry.health.enabled,
+    entry.sources,
+    evalBackendList(entry).map((b) => [
+      b.key, b.enabled, evalBackendOtherPlatforms(b, platform).length ? 1 : 0,
+    ]),
+  ]));
+}
+
+function evalSourcesStatsSig(entries, platform) {
+  return JSON.stringify(entries.map((entry) => [
+    entry.health && entry.health.status,
+    evalBackendList(entry).map((b) => [
+      b.calls, b.ok, b.fail, b.autoSkipping ? 1 : 0, b.coolingDown ? 1 : 0,
+      evalPlatformRouteStats(b, platform).has ? 1 : 0,
+      evalPlatformRouteStats(b, platform).ok,
+    ]),
+  ]));
+}
+
+function findEvalSourceCard(sourceName) {
+  return Array.prototype.find.call(document.querySelectorAll('.eval-source-card[data-source]'),
+    (el) => el.dataset.source === String(sourceName || '')) || null;
+}
+
+function updateEvalBackendSelectionDom(sourceName) {
+  const card = findEvalSourceCard(sourceName);
+  if (!card) return;
+  const entry = evalSourceEntries().find((script) => script.name === sourceName);
+  const backendList = evalBackendList(entry);
+  const sel = evalState.backendSelections[evalSelectionKey(sourceName)];
+  const hint = card.querySelector('.eval-source-side .hint');
+  if (hint) hint.textContent = '已选 ' + (sel ? sel.selected.size : 0) + ' / ' + backendList.length + ' 后端';
+  const inputs = card.querySelectorAll('input[data-eval-backend][data-key]');
+  for (const input of inputs) {
+    const want = Boolean(sel && sel.selected.has(input.dataset.key || ''));
+    if (input.checked !== want) input.checked = want;
+  }
+  renderEvalControls();
+}
+
+function updateEvalBackendStatsInPlace(entries) {
+  for (const script of entries || []) {
+    const card = findEvalSourceCard(script.name);
+    if (!card) continue;
+    const stateKey = lxEffective(script.health, script);
+    const state = ({
+      removed: '已下架', untested: '待检查', disabled: '已禁用', cooldown: '冷却中',
+      degraded: '部分可用', healthy: '可用',
+    })[stateKey] || '待检查';
+    const stateEl = card.querySelector('.eval-source-head .check-text small');
+    if (stateEl) stateEl.textContent = lxPlatformsLabel(script.sources) + ' · ' + state;
+    const selection = evalEnsureBackendSelection(script);
+    const hint = card.querySelector('.eval-source-side .hint');
+    if (hint && selection) hint.textContent = '已选 ' + selection.selected.size + ' / ' + evalBackendList(script).length + ' 后端';
+    const byKey = new Map();
+    for (const backend of evalBackendList(script)) {
+      const key = backend.key || backend.backendKey || '';
+      if (key) byKey.set(String(key), backend);
+    }
+    for (const item of card.querySelectorAll('.eval-backend-item[data-key]')) {
+      const backend = byKey.get(String(item.dataset.key || ''));
+      if (!backend) continue;
+      const status = lxBackendStatus(backend);
+      const enabled = backend.enabled !== false;
+      const currentStats = evalPlatformRouteStats(backend, evalState.platform);
+      const otherPlatforms = evalBackendOtherPlatforms(backend, evalState.platform);
+      const platformMark = currentStats.has
+        ? '<span class="badge on">当前平台有记录</span>'
+        : (otherPlatforms.length
+          ? '<span class="badge off">非当前平台</span>'
+          : '<span class="badge off">当前平台未测</span>');
+      item.dataset.ok = String(Number(backend.ok) || 0);
+      item.dataset.platformOk = String(currentStats.ok);
+      item.dataset.platformCalls = String(currentStats.calls);
+      item.dataset.platformFail = String(currentStats.fail);
+      item.dataset.enabled = enabled ? '1' : '0';
+      const small = item.querySelector('.eval-backend-main small');
+      if (small) small.innerHTML = platformMark + ' ' + esc(lxBackendRoutes(backend.routes)) + ' · ' + esc(status.text) + (enabled ? '' : ' · 已禁用（评测可在选中时复检，有效后自动启用）');
+      const input = item.querySelector('input[data-eval-backend]');
+      if (input && selection) {
+        const want = selection.selected.has(String(backend.key || backend.backendKey || ''));
+        if (input.checked !== want) input.checked = want;
+      }
+    }
+    applyEvalBackendFilter(script.name);
+  }
+}
+
+function syncEvalSources(force = false, options = {}) {
   if (!lastLx) return;
   if (!evalState.qualitiesInitialized) {
     const mode = lxQualityMode(lastLx.subscription && lastLx.subscription.qualityMode);
@@ -2211,20 +2310,15 @@ function syncEvalSources(force = false) {
   } else {
     evalState.selectedSources = new Set([...evalState.selectedSources].filter((name) => names.includes(name)));
   }
-  const sig = evalState.platform + '|' + JSON.stringify(entries.map((entry) => [
-    entry.name, entry.multiBackend ? 1 : 0, entry.dynamicMultiBackend ? 1 : 0,
-    entry.dynamicBackendCount || 0, entry.health && entry.health.enabled,
-    entry.health && entry.health.status, entry.sources,
-    evalBackendList(entry).map((b) => [
-      b.key, b.enabled, b.calls, b.ok, b.fail, b.autoSkipping ? 1 : 0, b.coolingDown ? 1 : 0,
-      evalPlatformRouteStats(b, evalState.platform).has ? 1 : 0,
-      evalPlatformRouteStats(b, evalState.platform).ok,
-      evalBackendOtherPlatforms(b, evalState.platform).length ? 1 : 0,
-    ]),
-  ]));
-  if (force || sig !== evalState.sourceSig) {
-    evalState.sourceSig = sig;
-    renderEvalSources();
+  const structureSig = evalSourcesStructureSig(entries, evalState.platform);
+  const statsSig = evalSourcesStatsSig(entries, evalState.platform);
+  if (force || structureSig !== evalState.sourceSig || !evalState.statsSig) {
+    evalState.sourceSig = structureSig;
+    evalState.statsSig = statsSig;
+    renderEvalSources(options);
+  } else if (statsSig !== evalState.statsSig) {
+    evalState.statsSig = statsSig;
+    withScrollPreserved(() => updateEvalBackendStatsInPlace(entries), options);
   }
   renderEvalControls();
 }
@@ -2283,7 +2377,7 @@ async function searchEvaluation() {
   const input = $('#eval-query');
   const query = input ? input.value.trim() : '';
   evalState.query = query;
-  if (!query) { toast('请输入歌名或歌手'); if (input) input.focus(); return; }
+  if (!query) { toast('请输入歌名或歌手'); focusWithoutScroll(input); return; }
   const seq = ++evalState.searchSeq;
   evalState.searching = true;
   evalState.searchAttempted = true;
@@ -2585,7 +2679,31 @@ function evalVerdictInfo(item, job) {
   return { label: '全部失败', cls: 'err' };
 }
 
-function renderEvaluation() {
+function scheduleEvalRenderRetry() {
+  if (evalState.renderRetryTimer) return;
+  evalState.renderRetryTimer = setTimeout(() => {
+    evalState.renderRetryTimer = null;
+    renderEvaluation();
+  }, SCROLL_RETRY_MS);
+}
+
+function renderEvaluation(options = {}) {
+  if (shouldDeferEvalRender(document, window, scrollGuard, Object.assign({
+    now: Date.now(),
+    modalOpen: hasOpenModal(),
+    dragging: Boolean(lxDrag),
+  }, options))) {
+    scheduleEvalRenderRetry();
+    return;
+  }
+  if (evalState.renderRetryTimer) {
+    clearTimeout(evalState.renderRetryTimer);
+    evalState.renderRetryTimer = null;
+  }
+  withScrollPreserved(renderEvaluationNow);
+}
+
+function renderEvaluationNow() {
   const progressBox = $('#eval-progress');
   const summaryBox = $('#eval-summary');
   const resultsBox = $('#eval-results');
@@ -2864,10 +2982,259 @@ function lxSignature(lx) {
 function isBusy() {
   const active = document.activeElement;
   if (active && ['INPUT', 'SELECT', 'TEXTAREA'].includes(active.tagName) &&
-      active.closest && active.closest('#providers, #luoxue, #settings, #eval-sources, #eval-detail-modal') &&
-      !active.matches('#lx-filter-q, #lx-filter-state')) return true;
+      active.closest && active.closest('#providers, #luoxue, #settings, #eval-sources, #eval-detail-modal')) return true;
   if (document.getElementById('cookie-form')?.classList.contains('show')) return true;
   if (formDirty()) return true;
+  return false;
+}
+
+// ---- 轮询重绘滚动稳定：统一保存/恢复页面与内部滚动容器，避免用户滚动时被拉回 ----
+const SCROLL_IDLE_MS = 1000;
+const SCROLL_RETRY_MS = 1500;
+const SCROLL_RESTORE_HOLD_MS = 80;
+const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
+const SCROLL_TRANSIENT_CLASSES = new Set(['active', 'show', 'dragging', 'hidden', 'open', 'on', 'off', 'ok', 'warn', 'err', 'info', 'pending']);
+const SCROLL_SELECTORS = [
+  '#lx-list',
+  '#luoxue *',
+  '#eval-sources *',
+  '.eval-source-backends',
+  '.source-picker-list',
+  '.track-list',
+  '.modal-body',
+  '.detail-pre',
+  '.diag-text',
+  '.tabs',
+];
+
+function createScrollGuardState() {
+  return {
+    lastInputAt: 0,
+    lastScrollAt: 0,
+    pointerDownAt: 0,
+    pointerDown: false,
+    redrawing: false,
+    restoringUntil: 0,
+    composing: false,
+    lastFocusAt: 0,
+    epoch: 0,
+  };
+}
+
+function noteFocusChange(state, now) {
+  if (!state) return;
+  state.lastFocusAt = now;
+}
+
+function noteComposition(state, active) {
+  if (!state) return;
+  state.composing = Boolean(active);
+  state.epoch += 1;
+}
+
+function isRefreshStale(seq, ctrl) {
+  return !ctrl || seq !== ctrl.seq;
+}
+
+function noteScrollUserInput(state, type, now, key) {
+  if (!state) return;
+  if (type === 'keydown' && !SCROLL_KEYS.has(key)) return;
+  if (type === 'pointerdown') { state.pointerDown = true; state.pointerDownAt = now; }
+  if (type === 'pointerup' || type === 'pointercancel' || type === 'blur') state.pointerDown = false;
+  state.lastInputAt = now;
+  state.epoch += 1;
+}
+
+function noteScrollEvent(state, now) {
+  if (!state || state.redrawing || now < state.restoringUntil) return;
+  state.lastScrollAt = now;
+  if (now - state.lastInputAt <= SCROLL_IDLE_MS) state.epoch += 1;
+}
+
+function shouldDeferRefresh(state, options = {}) {
+  if (!state) return false;
+  const now = options.now != null ? options.now : Date.now();
+  const idleMs = options.idleMs != null ? options.idleMs : SCROLL_IDLE_MS;
+  if (options.dragging || options.modalOpen) return true;
+  if (state.pointerDown && now - state.pointerDownAt < 5000) return true;
+  return (now - state.lastInputAt < idleMs) || (now - state.lastScrollAt < idleMs);
+}
+
+function shouldSkipRefreshForInteraction(doc, win, state, options = {}) {
+  if (options.ignoreGuard) return false;
+  if (state && state.composing) return true;
+  if (shouldDeferRefresh(state, options)) return true;
+  const now = options.now != null ? options.now : Date.now();
+  const active = doc && doc.activeElement;
+  if (active) {
+    const tag = String(active.tagName || '').toUpperCase();
+    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(tag)) return true;
+    if (['SUMMARY', 'BUTTON'].includes(tag) && state && now - state.lastFocusAt < 1500) return true;
+  }
+  const sel = win && typeof win.getSelection === 'function' ? win.getSelection() : null;
+  if (sel && String(sel).trim()) return true;
+  return false;
+}
+
+function shouldDeferEvalRender(doc, win, state, options = {}) {
+  if (options.ignoreGuard) return false;
+  const guardOpts = Object.assign({}, options, { now: options.now != null ? options.now : Date.now() });
+  if (shouldDeferRefresh(state, guardOpts)) return true;
+  if (state && state.composing) return true;
+  const results = doc && doc.querySelector ? doc.querySelector('#eval-results') : null;
+  const sel = win && typeof win.getSelection === 'function' ? win.getSelection() : null;
+  if (results && sel && String(sel).trim() && results.contains && results.contains(sel.anchorNode)) return true;
+  return false;
+}
+
+function scrollContainerKey(node, doc) {
+  if (!node || node.nodeType !== 1) return '';
+  if (node.id) return '#' + node.id;
+  const root = doc.body || doc.documentElement;
+  const parts = [];
+  let cur = node;
+  while (cur && cur !== root && cur.nodeType === 1) {
+    if (cur.id) { parts.unshift('#' + cur.id); break; }
+    let seg = String(cur.tagName || '').toLowerCase();
+    const classes = cur.classList
+      ? Array.prototype.slice.call(cur.classList).filter((c) => c && !SCROLL_TRANSIENT_CLASSES.has(c))
+      : [];
+    if (classes.length) seg += '.' + classes.join('.');
+    const source = cur.dataset && cur.dataset.source ? String(cur.dataset.source) : '';
+    if (source) seg += '[data-source="' + source + '"]';
+    if (cur.parentElement) {
+      const peers = Array.prototype.filter.call(cur.parentElement.children, (s) =>
+        s.tagName === cur.tagName && (s.className || '') === (cur.className || '') &&
+        ((s.dataset && s.dataset.source) || '') === source);
+      if (peers.length > 1) seg += ':nth-of-type(' + (peers.indexOf(cur) + 1) + ')';
+    }
+    parts.unshift(seg);
+    cur = cur.parentElement;
+  }
+  return parts.join('>');
+}
+
+function captureScrollSnapshot(doc, win, selectors, at, epoch) {
+  const snap = { windowY: 0, containers: [], at: at || 0, epoch: epoch || 0 };
+  if (!doc) return snap;
+  const scrollingEl = doc.scrollingElement || doc.documentElement || doc.body;
+  const rawWin = win && (win.scrollY != null ? win.scrollY : win.pageYOffset);
+  const winY = Number(rawWin != null ? rawWin : (scrollingEl ? scrollingEl.scrollTop : 0)) || 0;
+  const docY = scrollingEl && Number.isFinite(Number(scrollingEl.scrollTop)) ? Number(scrollingEl.scrollTop) : winY;
+  snap.windowY = Math.max(winY, docY);
+  const seen = new Set();
+  for (const selector of selectors || []) {
+    let nodes;
+    try { nodes = doc.querySelectorAll(selector); } catch (_) { continue; }
+    for (const node of Array.prototype.slice.call(nodes || [])) {
+      if (seen.has(node)) continue;
+      seen.add(node);
+      if (!(Number(node.scrollHeight) > Number(node.clientHeight) + 1)) continue;
+      const key = scrollContainerKey(node, doc);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      snap.containers.push({ key, top: Number(node.scrollTop) || 0 });
+    }
+  }
+  return snap;
+}
+
+function shouldRestoreScroll(snapshot, state, options = {}) {
+  if (!snapshot) return false;
+  if (options.abort || options.userMoved) return false;
+  if (state && snapshot.epoch != null && state.epoch !== snapshot.epoch) return false;
+  return true;
+}
+
+function restoreScrollSnapshot(doc, win, snapshot, options = {}) {
+  if (!snapshot || !doc) return false;
+  const state = options.state;
+  if (options.abort || options.userMoved) return false;
+  if (state && snapshot.epoch != null && state.epoch !== snapshot.epoch) return false;
+  const scrollingEl = doc.scrollingElement || doc.documentElement || doc.body;
+  if (scrollingEl) scrollingEl.scrollTop = snapshot.windowY;
+  if (win && typeof win.scrollTo === 'function') win.scrollTo(0, snapshot.windowY);
+  const tops = new Map();
+  for (const item of snapshot.containers || []) tops.set(item.key, item.top);
+  const visited = new Set();
+  for (const selector of options.selectors || []) {
+    let nodes;
+    try { nodes = doc.querySelectorAll(selector); } catch (_) { continue; }
+    for (const node of Array.prototype.slice.call(nodes || [])) {
+      if (visited.has(node)) continue;
+      visited.add(node);
+      if (!(Number(node.scrollHeight) > Number(node.clientHeight) + 1)) continue;
+      const key = scrollContainerKey(node, doc);
+      if (tops.has(key)) node.scrollTop = tops.get(key);
+    }
+  }
+  if (state) {
+    const now = options.now != null ? options.now : Date.now();
+    const hold = options.holdMs != null ? options.holdMs : SCROLL_RESTORE_HOLD_MS;
+    state.restoringUntil = Math.max(state.restoringUntil, now + hold);
+  }
+  return true;
+}
+
+function withScrollPreserved(fn, options = {}) {
+  const snapshot = captureScrollSnapshot(document, window, SCROLL_SELECTORS, Date.now(), scrollGuard.epoch);
+  scrollGuard.redrawing = true;
+  let result;
+  try { result = fn(); }
+  finally { scrollGuard.redrawing = false; }
+  if (shouldRestoreScroll(snapshot, scrollGuard, options)) {
+    restoreScrollSnapshot(document, window, snapshot, { selectors: SCROLL_SELECTORS, state: scrollGuard });
+    scheduleScrollRestoreVerify(snapshot, options);
+  }
+  return result;
+}
+
+function scheduleScrollRestoreVerify(snapshot, options = {}) {
+  if (typeof requestAnimationFrame !== 'function') return;
+  requestAnimationFrame(() => {
+    if (shouldRestoreScroll(snapshot, scrollGuard, options)) {
+      restoreScrollSnapshot(document, window, snapshot, { selectors: SCROLL_SELECTORS, state: scrollGuard });
+    }
+  });
+}
+
+function focusWithoutScroll(el) {
+  if (!el || typeof el.focus !== 'function') return;
+  try { el.focus({ preventScroll: true }); }
+  catch (_) { try { el.focus(); } catch (__) { /* ignore */ } }
+}
+
+function captureFocusSnapshot(doc, win) {
+  const active = doc && doc.activeElement;
+  const sel = win && typeof win.getSelection === 'function' ? win.getSelection() : null;
+  return {
+    key: active ? (active.id ? '#' + active.id : scrollContainerKey(active, doc)) : '',
+    selectionStart: active && typeof active.selectionStart === 'number' ? active.selectionStart : null,
+    selectionEnd: active && typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+    rangeText: sel ? String(sel) : '',
+  };
+}
+
+function restoreFocusSnapshot(doc, snap) {
+  if (!snap || !snap.key || !doc) return false;
+  let el = null;
+  try { el = doc.querySelector(snap.key); } catch (_) { el = null; }
+  if (!el || (el.closest && el.closest('[hidden]'))) return false;
+  focusWithoutScroll(el);
+  if (snap.selectionStart != null && typeof el.setSelectionRange === 'function') {
+    try {
+      el.setSelectionRange(snap.selectionStart, snap.selectionEnd != null ? snap.selectionEnd : snap.selectionStart);
+    } catch (_) { /* 某些控件不支持选区 */ }
+  }
+  return true;
+}
+
+const scrollGuard = createScrollGuardState();
+function hasOpenModal() {
+  const masks = document.querySelectorAll('.modal-mask, [data-modal]');
+  for (const el of Array.prototype.slice.call(masks || [])) {
+    if (!el.hidden) return true;
+  }
   return false;
 }
 
@@ -2904,20 +3271,45 @@ function restoreForm(snap) {
   }
 }
 
-async function refresh() {
-  try {
+const refreshCtrl = { seq: 0, running: false, pending: false };
+function invalidateRefresh() {
+  refreshCtrl.seq += 1;
+  refreshCtrl.pending = true;
+}
+
+async function refresh(options = {}) {
+  const seq = ++refreshCtrl.seq;
+  if (refreshCtrl.running) {
+    refreshCtrl.pending = true;
+    return;
+  }
+  const guardOpts = {
+    now: Date.now(),
+    dragging: Boolean(lxDrag),
+    modalOpen: hasOpenModal(),
+    ignoreGuard: Boolean(options.ignoreGuard),
+  };
+  if (!options.ignoreGuard) {
     if (isBusy()) {
+      clearTimeout(timer);
       timer = setTimeout(refresh, 3500);
       return;
     }
-    if (lxDrag) {
-      timer = setTimeout(refresh, 1500);
+    if (shouldSkipRefreshForInteraction(document, window, scrollGuard, guardOpts)) {
+      clearTimeout(timer);
+      timer = setTimeout(refresh, SCROLL_RETRY_MS);
       return;
     }
+  }
+  refreshCtrl.running = true;
+  refreshCtrl.pending = false;
+  try {
+    const refreshEpoch = scrollGuard.epoch;
     const [data, lx] = await Promise.all([
       api('/api/status'),
       api('/api/sources/luoxue').catch(() => ({ scripts: [], subscription: {}, summary: {} })),
     ]);
+    if (isRefreshStale(seq, refreshCtrl)) return;
     refresh._failed = false;
     lastData = data;
     lastLx = lx;
@@ -2945,31 +3337,19 @@ async function refresh() {
     });
     if (sig !== refresh._sig) {
       refresh._sig = sig;
-      const snap = captureForm();
-      const focusId = document.activeElement && document.activeElement.id;
-      const selStart = document.activeElement && typeof document.activeElement.selectionStart === 'number'
-        ? document.activeElement.selectionStart : null;
-      const listElBefore = document.querySelector('#lx-list');
-      const listScroll = listElBefore ? listElBefore.scrollTop : 0;
-      $('#providers').innerHTML = (data.providers || []).map(providerCard).join('');
-      $('#luoxue').innerHTML = luoxueBlock(lx, data.settings || {});
-      $('#settings').innerHTML = settingsBlock(Object.assign({}, data.settings || {}, { activeProvider: data.activeProvider || (data.settings || {}).activeProvider }));
-      renderSystemInfo(data);
-      restoreForm(snap);
-      applyLxFilter();
-      filterSourcePicker();
-      bindLxDetailsState($('#luoxue'));
-      const listElAfter = document.querySelector('#lx-list');
-      if (listElAfter && listScroll) listElAfter.scrollTop = listScroll;
-      if (focusId) {
-        const el = document.getElementById(focusId);
-        if (el && !el.closest('[hidden]')) {
-          el.focus();
-          if (selStart != null && typeof el.setSelectionRange === 'function') {
-            try { el.setSelectionRange(selStart, selStart); } catch (_) { /* 某些输入框不支持 */ }
-          }
-        }
-      }
+      withScrollPreserved(() => {
+        const snap = captureForm();
+        const focusSnap = captureFocusSnapshot(document, window);
+        $('#providers').innerHTML = (data.providers || []).map(providerCard).join('');
+        $('#luoxue').innerHTML = luoxueBlock(lx, data.settings || {});
+        $('#settings').innerHTML = settingsBlock(Object.assign({}, data.settings || {}, { activeProvider: data.activeProvider || (data.settings || {}).activeProvider }));
+        renderSystemInfo(data);
+        restoreForm(snap);
+        applyLxFilter();
+        filterSourcePicker();
+        bindLxDetailsState($('#luoxue'));
+        restoreFocusSnapshot(document, focusSnap);
+      }, { userMoved: scrollGuard.epoch !== refreshEpoch });
     }
     for (const provider of data.providers || []) {
       const box = document.getElementById('qr-' + provider.name);
@@ -2977,12 +3357,13 @@ async function refresh() {
       const want = qrBlock(provider);
       if (box.innerHTML !== want) box.innerHTML = want;
     }
-    syncEvalSources();
+    syncEvalSources(false, { userMoved: scrollGuard.epoch !== refreshEpoch });
     const busyLx = Boolean(lx.subscription && (lx.subscription.syncing || lx.subscription.checking));
     const busy = (data.providers || []).some((provider) => provider.login && provider.login.status === 'pending') || busyLx;
     clearTimeout(timer);
     timer = setTimeout(refresh, busy ? 1500 : 5000);
   } catch (err) {
+    if (isRefreshStale(seq, refreshCtrl)) return;
     const first = !refresh._sig && !refresh._failed;
     refresh._failed = true;
     setConnection(false, '离线');
@@ -2993,15 +3374,23 @@ async function refresh() {
     }
     clearTimeout(timer);
     timer = setTimeout(refresh, 5000);
+  } finally {
+    refreshCtrl.running = false;
+    if (refreshCtrl.pending) {
+      refreshCtrl.pending = false;
+      clearTimeout(timer);
+      timer = setTimeout(refresh, 0);
+    }
   }
 }
 
 async function refreshNow() {
   const btn = $('#btn-refresh');
   if (btn) btn.disabled = true;
+  invalidateRefresh();
   refresh._sig = '';
   clearTimeout(timer);
-  await refresh();
+  await refresh({ ignoreGuard: true });
   if (btn) btn.disabled = false;
 }
 
@@ -3058,6 +3447,7 @@ document.addEventListener('click', async (event) => {
         const keysPreview = (res.keys || []).slice(0, 3).join('、') + ((res.keys || []).length > 3 ? ' 等' : '');
         toast((disableMode ? '已禁用 ' : '已启用 ') + res.changed + ' 个后端（' + res.changedSources + ' 个音源）' +
           (keysPreview ? '：' + keysPreview : ''));
+        invalidateRefresh();
         refresh._sig = '';
         clearTimeout(timer);
         await refresh();
@@ -3155,7 +3545,7 @@ document.addEventListener('click', async (event) => {
     renderEvalSamples();
     renderEvalControls();
     const input = $('#eval-query');
-    if (input) input.focus();
+    focusWithoutScroll(input);
     return;
   }
   if (act === 'eval-select-sources') {
@@ -3167,6 +3557,7 @@ document.addEventListener('click', async (event) => {
     btn.disabled = true;
     btn.textContent = '重试中…';
     refresh._failed = false;
+    invalidateRefresh();
     refresh._sig = null;
     clearTimeout(timer);
     await refresh();
@@ -3359,6 +3750,7 @@ document.addEventListener('click', async (event) => {
     } catch (err) {
       toast('失败：' + (err && err.message ? err.message : String(err)));
     }
+    invalidateRefresh();
     refresh._sig = '';
     clearTimeout(timer);
     await refresh();
@@ -3392,6 +3784,7 @@ document.addEventListener('dragend', async () => {
   try {
     await api('/api/sources/reorder', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ names }) });
     toast('音源顺序已保存');
+    invalidateRefresh();
     refresh._sig = '';
     clearTimeout(timer);
     await refresh();
@@ -3423,8 +3816,7 @@ document.addEventListener('change', async (event) => {
       if (backendInput.checked) sel.selected.add(key);
       else sel.selected.delete(key);
     }
-    renderEvalSources();
-    renderEvalControls();
+    updateEvalBackendSelectionDom(sourceName);
     return;
   }
   const sourceInput = event.target.closest('input[data-eval-source]');
@@ -3621,6 +4013,19 @@ document.addEventListener('keydown', (event) => {
 });
 $$('[data-eval-platform]').forEach((btn) => btn.addEventListener('click', () => setEvalPlatform(btn.dataset.evalPlatform)));
 $$('.tab').forEach((tab) => tab.addEventListener('click', () => switchPage(tab.dataset.page)));
+for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown']) {
+  window.addEventListener(type, (event) => {
+    if (type === 'keydown' && !SCROLL_KEYS.has(event.key)) return;
+    noteScrollUserInput(scrollGuard, type, Date.now(), event && event.key);
+  }, { passive: true });
+}
+for (const type of ['pointerup', 'pointercancel', 'blur']) {
+  window.addEventListener(type, () => noteScrollUserInput(scrollGuard, type, Date.now()));
+}
+window.addEventListener('scroll', () => noteScrollEvent(scrollGuard, Date.now()), { passive: true });
+window.addEventListener('compositionstart', () => noteComposition(scrollGuard, true), true);
+window.addEventListener('compositionend', () => noteComposition(scrollGuard, false), true);
+window.addEventListener('focusin', () => noteFocusChange(scrollGuard, Date.now()), true);
 window.addEventListener('hashchange', () => {
   const page = normalizePage(location.hash);
   if (page !== currentPage) switchPage(page, { silentHash: true });
