@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { installHost } from './host-shim.mjs';
 import { manualCommand, planTerminalWindow } from './logcmd.mjs';
 import { createSourceManager } from './sources.mjs';
+import { bulkBackendAction } from './backends.mjs';
 import { withRemoved } from '../shared/accounts.js';
 import { normalizeQualityMode } from '../shared/audio-probe.js';
 import { unmaskText } from '../shared/unmask.js';
@@ -766,6 +767,35 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (url.pathname === '/api/sources/backends/bulk' && req.method === 'POST') {
+      const body = (await readBody(req)) || {};
+      const name = String(body.name || '').trim();
+      const action = String(body.action || '').trim().toLowerCase();
+      if (!name) return json(res, 400, { error: '缺少音源名称' });
+      if (!['disable-zero-ok', 'enable-all', 'enable', 'disable'].includes(action)) {
+        return json(res, 400, { error: '不支持的批量操作' });
+      }
+      try {
+        const api = await pluginApi();
+        const result = bulkBackendAction(api, { name, action, backendKeys: body.backendKeys });
+        if (result.changed) {
+          log((action === 'disable-zero-ok' ? '一键禁用 0 成功后端「' : action === 'enable-all' ? '全部启用动态后端「' : '批量更新动态后端「') +
+            name + '」：' + result.changed + ' 个');
+        }
+        const state = await sourceManager.getState();
+        if (!result.ok) {
+          return json(res, 400, {
+            ...result,
+            error: '部分后端操作失败（已成功 ' + result.changed + ' 个）',
+            state,
+          });
+        }
+        return json(res, 200, { ...result, state });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
     if (url.pathname === '/api/sources/subscription') {
       return json(res, 200, await sourceManager.getState());
     }
@@ -914,6 +944,7 @@ const server = http.createServer(async (req, res) => {
           platform: body.platform,
           qualities: body.qualities,
           sources: body.sources,
+          backends: body.backends,
         });
         if (!result.started) {
           return json(res, 409, { error: '已有评测任务正在运行，请等待完成或先停止', ...result });

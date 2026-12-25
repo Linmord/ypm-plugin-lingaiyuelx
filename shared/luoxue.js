@@ -1282,6 +1282,13 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
   };
   const thenable = (value) => Boolean(value && typeof value.then === 'function');
   const runJob = (payload, options = {}) => {
+    const entrySignal = options && options.signal;
+    if (entrySignal && entrySignal.aborted) {
+      let reason = entrySignal.reason;
+      if (!(reason instanceof Error)) reason = new Error(typeof reason === 'string' && reason ? reason : 'request aborted');
+      if (!reason.code) reason.code = 'REQUEST_ABORTED';
+      throw reason;
+    }
     if (timerRuntime) timerRuntime.activeRequests++;
     const trace = backendManager.beginTrace({
       source: key,
@@ -1396,6 +1403,14 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
   const drainHandlers = () => {
     while (!handlerActive && handlerWaiters.length) {
       const waiting = handlerWaiters.shift();
+      const waiterSignal = waiting.options && waiting.options.signal;
+      if (waiterSignal && waiterSignal.aborted) {
+        let reason = waiterSignal.reason;
+        if (!(reason instanceof Error)) reason = new Error(typeof reason === 'string' && reason ? reason : 'request aborted');
+        if (!reason.code) reason.code = 'REQUEST_ABORTED';
+        waiting.reject(reason);
+        continue;
+      }
       let started;
       try {
         started = runJob(waiting.payload, waiting.options || {});
@@ -2521,8 +2536,18 @@ export async function getLoadedSources() {
           observedCount: live.observedCount,
           totalCount: live.totalCount,
           dynamicMultiBackend: live.dynamicMultiBackend,
+          abandonedFailures: backendManager.abandonedFailureCount(entry.name),
           backendCount: Math.max(Number(entry.backendCount) || 0, live.observedCount),
         };
+      },
+      setBackendAllowlist(keys) {
+        backendManager.setSourceBackendAllowlist(entry.name, keys);
+      },
+      clearBackendAllowlist() {
+        backendManager.setSourceBackendAllowlist(entry.name, null);
+      },
+      getBackendAllowlist() {
+        return backendManager.getSourceBackendAllowlist(entry.name);
       },
       logCount() {
         return Array.isArray(entry.consoleLogs) ? entry.consoleLogs.length : 0;
@@ -2647,6 +2672,32 @@ export function resetSourceBackendCooldown(nameOrObj, backendKey) {
   const name = String(args.name || '').trim();
   if (!name) fail('setup', '缺少音源名称');
   return backendManager.resetAllCooldowns(name, args.key ? String(args.key).trim() : undefined);
+}
+
+/** 临时设置某音源的请求 allowlist（仅内存，不写策略）；keys=null/undefined 清除，[] 表示一个也不放行。 */
+export function setSourceBackendAllowlist(nameOrObj, keys) {
+  let name;
+  let list = keys;
+  if (nameOrObj && typeof nameOrObj === 'object') {
+    name = nameOrObj.name ?? nameOrObj.source;
+    if (list === undefined) list = nameOrObj.backends ?? nameOrObj.keys ?? nameOrObj.allowlist ?? null;
+  } else {
+    name = nameOrObj;
+  }
+  const source = String(name || '').trim();
+  if (!source) fail('setup', '缺少音源名称');
+  return backendManager.setSourceBackendAllowlist(source, list);
+}
+
+export function clearSourceBackendAllowlist(nameOrObj) {
+  return setSourceBackendAllowlist(nameOrObj, null);
+}
+
+export function getSourceBackendAllowlist(nameOrObj) {
+  const name = nameOrObj && typeof nameOrObj === 'object' ? (nameOrObj.name ?? nameOrObj.source) : nameOrObj;
+  const source = String(name || '').trim();
+  if (!source) fail('setup', '缺少音源名称');
+  return backendManager.getSourceBackendAllowlist(source);
 }
 
 /**

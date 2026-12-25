@@ -14,6 +14,8 @@ export const MAX_RESPONSE_BODY = 64 * 1024;
 export const MAX_ROUTE_PLATFORMS = 12;
 export const MAX_ROUTE_QUALITIES = 16;
 export const OVERFLOW_BACKEND_KEY = 'overflow:other';
+/** 首次失败自动跳过的短路 TTL 上限（再次试探失败后升级到策略完整 TTL） */
+export const AUTO_SKIP_FIRST_TTL_MS = 60 * 1000;
 
 export const DEFAULT_POLICY = Object.freeze({
   enabled: true,
@@ -216,11 +218,23 @@ function ensureRoute(runtime, platform, quality) {
   return table[qKey];
 }
 
-function observedRuntimeBackendCount(rt) {
+function routeAttemptedBackend(b, platform) {
+  if (!b || !b.routes || typeof b.routes !== 'object') return false;
+  const tables = platform ? (hasOwn(b.routes, platform) ? [b.routes[platform]] : []) : Object.values(b.routes);
+  for (const table of tables) {
+    if (!table || typeof table !== 'object') continue;
+    for (const cell of Object.values(table)) {
+      if (cell && (Number(cell.calls) || 0) > 0) return true;
+    }
+  }
+  return false;
+}
+
+function observedRuntimeBackendCount(rt, platform = '') {
   if (!rt || !rt.backends) return 0;
   let count = 0;
   for (const b of rt.backends.values()) {
-    if ((Number(b.calls) || 0) > 0 || Number(b.firstSeen) > 0 || Number(b.lastSeen) > 0) count++;
+    if (routeAttemptedBackend(b, platform || '')) count++;
   }
   return count;
 }
@@ -294,6 +308,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
   let policyCacheRaw = undefined;
   let traceSeq = 0;
   const traceStack = [];
+  const sourceAllowlists = new Map();
 
   function filesApi() {
     try {
@@ -362,6 +377,18 @@ export function createBackendManager({ files = () => null, store = null, now = (
 
   function peekRuntime(source) {
     return runtimes.get(String(source || '')) || null;
+  }
+
+  function resolveBackendKey(rt, rawKey) {
+    if (rawKey === OVERFLOW_BACKEND_KEY) return rawKey;
+    if (rt && rt.backends.has(rawKey)) return rawKey;
+    let ordinaryCount = 0;
+    if (rt) {
+      for (const existing of rt.backends.keys()) {
+        if (existing !== OVERFLOW_BACKEND_KEY) ordinaryCount++;
+      }
+    }
+    return ordinaryCount >= MAX_BACKENDS_PER_SOURCE ? OVERFLOW_BACKEND_KEY : rawKey;
   }
 
   function backendRuntime(rt, rawKey) {
@@ -476,6 +503,14 @@ export function createBackendManager({ files = () => null, store = null, now = (
 
   function observedBackendCount(source) {
     return observedRuntimeBackendCount(peekRuntime(String(source || '')));
+  }
+
+  function abandonedFailureCount(source) {
+    const rt = peekRuntime(String(source || ''));
+    if (!rt || !rt.backends) return 0;
+    let count = 0;
+    for (const b of rt.backends.values()) count += Number(b.abandonedFailures) || 0;
+    return count;
   }
 
   function setPolicy(source, backendKey, patch = {}) {
@@ -625,9 +660,34 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return listSource(name);
   }
 
+  function setSourceBackendAllowlist(source, keys) {
+    const name = String(source || '').trim();
+    if (!name) throw new Error('缺少音源名称');
+    if (keys === null || keys === undefined) {
+      sourceAllowlists.delete(name);
+      return null;
+    }
+    const list = Array.isArray(keys) ? keys : [keys];
+    const set = new Set();
+    for (const item of list) {
+      const raw = String(item == null ? '' : item).trim();
+      if (!raw) continue;
+      const key = /^https?:\/\//i.test(raw) ? normalizeBackendKey('GET', raw) : raw;
+      if (!isForbiddenKey(key)) set.add(key);
+    }
+    sourceAllowlists.set(name, set);
+    return [...set];
+  }
+
+  function getSourceBackendAllowlist(source) {
+    const set = sourceAllowlists.get(String(source || '').trim());
+    return set ? [...set] : null;
+  }
+
   function removeSource(source) {
     const name = String(source || '').trim();
     if (!name) return;
+    sourceAllowlists.delete(name);
     const rt = runtimes.get(name);
     if (rt) {
       if (rt.timer) clearTimeout(rt.timer);
@@ -655,6 +715,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       for (const b of rt.backends.values()) if (b.timer) clearTimeout(b.timer);
     }
     runtimes.clear();
+    sourceAllowlists.clear();
     writePolicies(emptyPolicyState());
   }
 
@@ -664,6 +725,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       for (const b of rt.backends.values()) if (b.timer) clearTimeout(b.timer);
     }
     runtimes.clear();
+    sourceAllowlists.clear();
   }
 
   // ---- trace / 上下文关联 ----
@@ -831,12 +893,17 @@ export function createBackendManager({ files = () => null, store = null, now = (
         if (cell && recs.some((r) => r.autoSkipProbe)) cell.autoSkipProbeActive = false;
         const hadRealFail = recs.some((r) => r.realFail);
         if (abandoned) {
-          for (const r of recs) r.abandoned = true;
-          if (!hadRealFail) {
-            noteFailure(b, reason, b.lastPolicy);
-            if (cell) cell.fail++;
-            b.abandonedFailures = (b.abandonedFailures || 0) + 1;
+          // 超时放弃只标记在途记录：不对未完成/在途或已 HTTP 2xx 的后端写 route.fail/noteFailure，
+          // 避免把「只是比 caller 超时慢」的健康后端喂进 autoSkip；真实非 2xx/超时失败已由 finishHttp 记录。
+          let touched = false;
+          for (const r of recs) {
+            if (!r.finished) {
+              r.abandoned = true;
+              touched = true;
+            }
+            if (r.realFail) touched = true;
           }
+          if (touched) b.abandonedFailures = (b.abandonedFailures || 0) + 1;
         } else {
           const hadOk = recs.some((r) => r.ok);
           if (!hadRealFail && hadOk) {
@@ -880,6 +947,22 @@ export function createBackendManager({ files = () => null, store = null, now = (
     const verb = String(method || 'GET').toUpperCase();
     const rt = runtimeSource(name);
     const rawKey = normalizeBackendKey(verb, url);
+    const allowlist = sourceAllowlists.get(name);
+    if (allowlist) {
+      const resolvedKey = resolveBackendKey(rt, rawKey);
+      if (!allowlist.has(resolvedKey)) {
+        // 本次评测临时 allowlist 未选中的后端：快速失败、不联网、不写任何运行统计/策略/自动跳过
+        const trace = givenTrace || traceForRequest(name) || null;
+        const resp = makeResp(503);
+        const err = fastFailError('backend not selected', 'BACKEND_NOT_SELECTED', resolvedKey);
+        err.notSelected = true;
+        return {
+          action: 'block', backendKey: resolvedKey, policy: basePolicy(),
+          error: err, resp, record: null, runtime: null, sourceRuntime: rt,
+          trace, routeCell: null, notSelected: true,
+        };
+      }
+    }
     const b = backendRuntime(rt, rawKey);
     const key = b.key || rawKey;
     const policies = readPolicies();
@@ -943,7 +1026,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     }
     // 动态多后端源：某后端在某路由「从未成功且已真实失败」时按路由自动跳过（TTL 内快速失败，到期/手动重置允许一次试探）
     if (policy.autoSkip !== false && policy.autoSkipTtlMs > 0 && trace && trace.platform && routeCell
-      && observedRuntimeBackendCount(rt) >= 2
+      && observedRuntimeBackendCount(rt, trace.platform) >= 2
       && (Number(routeCell.ok) || 0) === 0 && (Number(routeCell.fail) || 0) >= 1) {
       if (routeCell.autoSkipProbeActive) {
         b.autoSkipped++;
@@ -964,7 +1047,11 @@ export function createBackendManager({ files = () => null, store = null, now = (
         routeCell.autoSkipProbeActive = true;
         record.autoSkipProbe = true;
       } else {
-        routeCell.autoSkipUntil = current + policy.autoSkipTtlMs;
+        // 首次失败用较短 TTL 试探；再次失败（fail>=2）后升级到策略完整 TTL
+        const ttl = (Number(routeCell.fail) || 0) <= 1
+          ? Math.min(policy.autoSkipTtlMs, AUTO_SKIP_FIRST_TTL_MS)
+          : policy.autoSkipTtlMs;
+        routeCell.autoSkipUntil = current + ttl;
         b.autoSkipped++;
         record.autoSkipped = true;
         return block('backend auto skipped', 'BACKEND_AUTO_SKIPPED');
@@ -1126,12 +1213,15 @@ export function createBackendManager({ files = () => null, store = null, now = (
     listSource,
     listAll,
     observedBackendCount,
+    abandonedFailureCount,
     setPolicy,
     resetStats,
     resetAllCooldowns,
     removeSource,
     clearAll,
     clearRuntime,
+    setSourceBackendAllowlist,
+    getSourceBackendAllowlist,
     // 运行时
     currentTrace,
     withTrace,

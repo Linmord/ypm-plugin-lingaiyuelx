@@ -39,11 +39,11 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 
 ## 自动跳过（按路由）与超时放弃
 
-- 仅对动态多后端源生效：该源运行态已观察到 ≥2 个独立后端，且请求有 trace 的 `platform` + `quality`。单后端源、无 trace/无平台信息时不自动跳过，避免误伤唯一后端。
-- 判定：该后端在 `routes[platform][quality]` 中 `ok === 0 && fail >= 1`（已有真实失败且在该路由从未成功），且策略 `autoSkip !== false`、`autoSkipTtlMs > 0`。命中时 `lx.request` 不真正联网，立即以 `Error('backend auto skipped')`（`code=BACKEND_AUTO_SKIPPED`，`resp.statusCode=503`）异步回调，并按 `autoSkipTtlMs` 设置该路由的 `autoSkipUntil`。`ok > 0` 的后端永不被自动跳过；其他平台/档位路由互不影响。
+- 仅对动态多后端源生效：按同 `platform` 路由实际尝试过的独立后端数 ≥2（`routes[platform][*].calls > 0`，排除无 trace/platform 的辅助初始化请求），且请求带 trace 的 `platform` + `quality`。单后端源（即使有辅助 URL）、无 trace/无平台信息时不自动跳过，避免误伤唯一后端。
+- 判定：该后端在 `routes[platform][quality]` 中 `ok === 0 && fail >= 1`（已有真实失败且在该路由从未成功），且策略 `autoSkip !== false`、`autoSkipTtlMs > 0`。命中时 `lx.request` 不真正联网，立即以 `Error('backend auto skipped')`（`code=BACKEND_AUTO_SKIPPED`，`resp.statusCode=503`）异步回调，并按 TTL 设置该路由的 `autoSkipUntil`：首次失败（`fail<=1`）使用较短试探 TTL `min(autoSkipTtlMs, 60s)`，再次真实失败后升级为策略完整 `autoSkipTtlMs`（默认 10 分钟），避免单次失败即硬跳过 10 分钟。`ok > 0` 的后端永不被自动跳过；其他平台/档位路由互不影响。
 - TTL 到期自动允许一次重新试探；手动“重置冷却”（`resetSourceBackendCooldown` / `resetCooldown`）会清除冷却与自动跳过并允许立即试探；成功归因（`ok++`）清零自动跳过。动态后端列表展示 `自动跳过至 …` 状态、路由 `（自动跳过）` 标记与自动跳过次数，并提供重置冷却/清统计与 autoSkip 开关。
-- 超时放弃（abandoned）：评测/检查/播放取址超时时通过 `AbortSignal` 通知宿主 handler，`finishTrace` 以 `abandoned:true` 立即结束并清理 trace，对该 trace 尝试过的后端记入对应路由失败（`calls` 已计，未成功则 `fail++`/`noteFailure`），不把迟到实现记成功。随后迟到的 HTTP 完成只计 `lateCompletions`（不更新 ok/fail/路由/冷却），迟到 settle 的 `finishTrace` 为 no-op；已有 trace/串行队列/看门狗逻辑保持不变。
-- 评测/检测重试（`console/sources.mjs` 的 `testCapability`，手动检查与音源评测共用）：若源为动态多后端（首次失败后实时查询运行态 ≥2 个已观察后端）且首次因“音源取址超时”失败，先通过 `pendingSourceRuns` 等上一请求收尾（避免重叠），再重试一次（最多 1 次，仅超时场景）。第一次超时已保留的路由失败供宿主自动跳过，重试成功正常写回 `health.json`/路由表/评测 cell；cell/attempts/result 记录 `retried: true`、`retryReason: 'timeout_auto_skip_retry'`。
+- 超时放弃（abandoned）：评测/检查/播放取址超时时通过 `AbortSignal` 通知宿主 handler，`finishTrace` 以 `abandoned:true` 立即结束并清理 trace。**不对未完成/在途或已 HTTP 2xx 的后端写 `route.fail` / `noteFailure` 或作为 autoSkip 依据**（已完成的非 2xx/超时失败由 `finishHttp` 正常记录；`abandonedFailures` 仅记录放弃信号用于重试判断），因此慢但健康或已返回 2xx 的后端不会被误跳过。迟到 HTTP 完成只计 `lateCompletions`（不更新 ok/fail/路由/冷却），迟到 settle 的 `finishTrace` 为 no-op。同源串行队列中已 aborted 的排队任务在出队时直接拒绝，不执行 `rawHandler`/不发网络。
+- 评测/检测重试（`console/sources.mjs` 的 `testCapability`，手动检查与音源评测共用）：首次因“音源取址超时”失败后，先等待 `pendingSourceRuns` 收尾，再判断运行态同平台已观察后端数 ≥2 或 `abandonedFailures>0`，满足则重试一次（最多 1 次，仅超时场景）。重试总预算（默认 4000ms，测试可注入）封顶等待与重试超时，避免单样本失控；第一次真实失败保留供宿主自动跳过，重试成功正常写回 `health.json`/路由表/评测 cell；cell/attempts/result 记录 `retried: true`、`retryReason: 'timeout_auto_skip_retry'`。
 - 动态多后端源：`getLoadedSources()`/`listScripts()`/控制台 `getState()` 若运行态观察到 ≥2 个后端，将 `multiBackend` 置为 `true`（附带 `dynamicMultiBackend`、`dynamicBackendCount`），路由表/检查/评测按既有规则排在单后端之后、使用多后端间隔；UI 标签显示「动态多后端 N」，不影响静态 `多后端`/托管逻辑。
 
 ## 策略与持久化
@@ -110,6 +110,12 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 
 删除音源时清理该源策略与运行态；`clearScripts()` 清理全部。
 
+## 一键禁用与选中后端评测
+
+- 动态后端面板顶部提供「一键禁用 0 成功后端（N）」：只针对该源已实际调用（`calls>0`）且 `ok===0` 的后端，绝不触碰从未调用的后端；「全部启用（N）」恢复该源全部被禁用后端；操作前确认、结果 toast 显示数量、写入 `luoxue/backends.json` 并即时刷新列表。批量接口 `POST /api/sources/backends/bulk`（`action: 'disable-zero-ok' | 'enable-all' | 'enable' | 'disable'`，后两者可带 `backendKeys`）返回 `matched/changed/skipped/errors`，部分失败时返回 400 与已成功数量。
+- 评测页对动态多后端源展示自动发现后端的多选（默认勾选已启用后端，显示 host/path、平台·档位统计与状态），支持「全选已启用」「清空」；开始评测时以 `backends: { 源名: [backendKey...] }` 随 `POST /api/evaluate/start` 提交，缺省时保持旧请求全量行为。
+- 评测期间每次 `testCapability` 对对应源启用内存临时 allowlist（`setSourceBackendAllowlist` / entry.setBackendAllowlist）：未选中后端在 `lx.request` 拦截层立即异步快速失败 `Error('backend not selected')`（`code=BACKEND_NOT_SELECTED`，`resp.statusCode=503`），**不联网、不计 calls/fail/autoSkip/blocked 等统计、不修改持久化策略**；选中后端继续走既有 timeout/retry/autoSkip 规则（自动重试仅在选中集合内）。`testCapability` 无论成功、失败还是取消都在 `finally` 清除 allowlist，不影响其它源与后续正常播放。评测结果与 UI 显示「仅评测所选 N 个后端」及重试提示。
+
 ## 控制台 API 与 UI
 
 `console/server.mjs` 新增（沿用本地无鉴权 JSON 路由模式）：
@@ -117,6 +123,8 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 - `GET /api/sources/backends`（可选 `?name=`）→ `{ ok, sources }` 或 `{ ok, source, backends }`
 - `POST /api/sources/backends` body `{ name, backendKey, patch }` → 更新策略并返回 `{ ok, backend, source, state }`
 - `POST /api/sources/backends/reset` body `{ name, backendKey?, mode: 'stats' | 'cooldown' }` → 重置并返回 `{ ok, source, state }`
+- `POST /api/sources/backends/bulk` body `{ name, action, backendKeys? }` → 一键禁用/批量启用，返回 `{ ok, action, matched, changed, skipped, errors, source, state }`
+- `POST /api/evaluate/start` 可选 body `{ backends: { sourceName: [backendKeys...] } }` → 本次评测临时 allowlist；缺省向后兼容
 
 `console/sources.mjs` 的 `getState()` 给每个 script 附加 `backends`；`console/index.html` 在音源行容量下方渲染可折叠「动态后端」表格：host/path、调用/成功/失败/阻塞、平均耗时、平台·档位（成功/调用）、状态（已禁用/冷却至…/半开试探中/连续失败 n/正常）、启用/禁用、重置冷却、清统计。旧的静态 `多后端` 标签保留。
 
@@ -153,8 +161,12 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 16. 超时 abandoned：迟到 fetch/settle 只记 late、不记 ok/成功路由、不重复失败，且失败路由可供后续自动跳过；
 17. 动态多后端标记：getLoadedSources/listScripts 观察到 ≥2 后端即 multiBackend=true，并带动态计数；
 18. 控制台评测/检查重试：首次超时后等待 pending 收尾、自动跳过坏后端重试一次成功并写入 cell/routeTable，记录 retried 标记（`tests/eval-dynamic-backends.test.mjs`）；
-19. getState 动态多后端路由排序：单后端排在动态多后端之前，输出动态标签字段。
+19. getState 动态多后端路由排序：单后端排在动态多后端之前，输出动态标签字段；
+20. 一键禁用/全部启用/显式批量/部分失败与路由冒烟（`tests/backends-bulk.test.mjs`、`tests/console-backends-route.test.mjs`）；
+21. 临时 allowlist：未选中快速失败不联网/不计统计/不改策略、清除恢复、选中集合内自动跳过、失败路径恢复；
+22. startEvaluation 透传选中后端集合并记录 selectedBackends/selectionLimited，不带 backends 旧请求向后兼容；
+23. 安全回归：abandoned 不误伤 2xx/在途后端、A 2xx 业务失败/B 在途 abort 不触发 autoSkip、排队已 abort 不执行 rawHandler、单后端+辅助 URL 不算动态多后端、observed 1→2 重试与总预算封顶。
 
 `tests/console-backends-route.test.mjs` 对控制台 `GET/POST /api/sources/backends` 与 `/reset` 做本地路由冒烟（随机端口 + 临时数据目录，不访问外网）。`tests/console-sources-state.test.mjs` 回归覆盖 `sourceManager.getState()` 在含音源数据时正确附加动态后端、不抛 `ReferenceError`，以及无 `listSourceBackends` 旧插件/调用异常时安全降级为空数组。
 
-全量 `node --test tests/*.mjs` 通过（90/90）。
+全量 `node --test tests/*.mjs` 通过（102/102）。

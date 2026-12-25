@@ -201,6 +201,19 @@
   .lx-backend-acts { display: flex; gap: 4px; flex-wrap: wrap; }
   .lx-backend-acts button { padding: 2px 6px; font-size: 9.5px; }
   .lx-backend-empty { color: var(--faint); font-size: 10px; margin-top: 5px; }
+  .lx-backend-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 5px 0 6px; }
+  .lx-backend-bulk .hint { color: var(--faint); font-size: 9.5px; }
+  .eval-source-item { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; }
+  .eval-source-backends { margin: 0 0 3px 22px; padding: 5px 7px; border: 1px dashed var(--line-soft); border-radius: 6px; background: rgba(255, 255, 255, .012); }
+  .eval-source-backends > summary { cursor: pointer; color: var(--muted); font-size: 10.5px; }
+  .eval-backend-actions { display: flex; gap: 5px; margin: 5px 0; }
+  .eval-backend-actions button { padding: 2px 6px; font-size: 9.5px; }
+  .eval-backend-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 3px 8px; }
+  .eval-backend-item { display: flex; align-items: flex-start; gap: 5px; font-size: 10px; color: var(--muted); cursor: pointer; }
+  .eval-backend-item input { margin: 2px 0 0; }
+  .eval-backend-main { display: flex; flex-direction: column; min-width: 0; }
+  .eval-backend-main b { font-family: ui-monospace, Consolas, monospace; font-size: 9.5px; font-weight: 500; color: var(--text); word-break: break-all; }
+  .eval-backend-main small { color: var(--faint); font-size: 9px; }
   button.cap-detail-item { align-items: center; justify-content: center; padding: 4px 6px; border-style: dashed; background: transparent; color: var(--muted); text-align: center; }
   button.cap-detail-item:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
   .merged-note { margin-top: 6px; padding: 6px 8px; border: 1px dashed var(--line); border-radius: 7px; color: var(--muted); font-size: 11px; }
@@ -992,10 +1005,24 @@ function lxRouteScoreInfo(lx, name) {
   return { score: Math.round(avg * 10) / 10, cells: scores.length };
 }
 
+function lxBackendObserved(backend) {
+  if (!backend) return false;
+  if (backend.routes && typeof backend.routes === 'object') {
+    for (const table of Object.values(backend.routes)) {
+      if (!table || typeof table !== 'object') continue;
+      for (const cell of Object.values(table)) {
+        if (cell && (Number(cell.calls) || 0) > 0) return true;
+      }
+    }
+    return false;
+  }
+  return (Number(backend.calls) || 0) > 0 || Number(backend.firstSeen) > 0 || Number(backend.lastSeen) > 0;
+}
+
 function lxBackendTag(script) {
   if (!script) return '';
   const backends = Array.isArray(script.backends) ? script.backends : [];
-  const observed = backends.filter((b) => b && ((Number(b.calls) || 0) > 0 || Number(b.firstSeen) > 0 || Number(b.lastSeen) > 0)).length;
+  const observed = backends.filter(lxBackendObserved).length;
   const count = Math.max(Number(script.dynamicBackendCount) || 0, observed);
   if (script.dynamicMultiBackend || count >= 2) {
     return '<span class="tag" title="动态发现 ' + count + ' 个后端，按多后端后置">动态多后端' + (count ? ' ' + count : '') + '</span>';
@@ -1170,6 +1197,18 @@ function lxBackendRoutes(routes) {
 
 function backendRowsHtml(backends) {
   if (!Array.isArray(backends) || !backends.length) return '';
+  const sourceName = (backends.find((item) => item && item.source) || {}).source || '';
+  const zeroOk = backends.filter((b) => b && Number(b.calls) > 0 && Number(b.ok) === 0);
+  const zeroOkEnabled = zeroOk.filter((b) => b.enabled !== false);
+  const disabledBackends = backends.filter((b) => b && b.enabled === false);
+  const bulkHtml = sourceName
+    ? '<div class="lx-backend-bulk">' +
+        '<button class="ghost sm" data-act="lx-backend-disable-zero" data-source="' + esc(sourceName) + '" type="button" title="只禁用已实际调用且成功数为 0 的后端，绝不触碰从未调用的后端"' + (zeroOkEnabled.length ? '' : ' disabled') + '>一键禁用 0 成功后端（' + zeroOkEnabled.length + '）</button>' +
+        '<button class="ghost sm" data-act="lx-backend-enable-all" data-source="' + esc(sourceName) + '" type="button"' + (disabledBackends.length ? '' : ' disabled') + '>全部启用（' + disabledBackends.length + '）</button>' +
+        '<button class="ghost sm" data-act="eval-source" data-name="' + esc(sourceName) + '" type="button" title="前往音源评测，可为该源勾选后端">去评测此源</button>' +
+        '<span class="hint">一键禁用只针对已调用且 0 成功后端；自动跳过按平台·档位生效</span>' +
+      '</div>'
+    : '';
   const rows = backends.map((backend) => {
     const key = backend.key || backend.backendKey || '';
     const status = lxBackendStatus(backend);
@@ -1191,6 +1230,7 @@ function backendRowsHtml(backends) {
     '</tr>';
   }).join('');
   return '<details class="lx-backends" open><summary>动态后端（' + backends.length + '）<span class="hint">黑盒发现 · 策略持久化 · 优先级仅作排序/语义，屏蔽其它后端可在固定串行链中近似优先</span></summary>' +
+    bulkHtml +
     '<div class="lx-backend-wrap"><table class="lx-backend-table"><thead><tr>' +
       '<th>后端 host/path</th><th>调用 / 成功 / 失败 / 阻塞</th><th>平均耗时</th><th>平台·档位（成功/调用）</th><th>状态</th><th>操作</th>' +
     '</tr></thead><tbody>' + rows + '</tbody></table></div></details>';
@@ -1550,6 +1590,7 @@ const evalState = {
   qualitiesInitialized: false,
   sourcesTouched: false,
   selectedSources: new Set(),
+  backendSelections: {},
   sourceSig: '',
   job: null,
   pollTimer: null,
@@ -1569,6 +1610,31 @@ function evalSourceEntries() {
     !script.merged && !script.autoSkipped &&
     (!script.health || script.health.status !== 'removed') &&
     Array.isArray(script.sources) && script.sources.includes(evalState.platform));
+}
+
+function evalObservedBackends(script) {
+  const list = Array.isArray(script && script.backends) ? script.backends : [];
+  return list.filter(lxBackendObserved);
+}
+
+function evalEnsureBackendSelection(script) {
+  if (!script || !script.name) return null;
+  const list = evalObservedBackends(script);
+  if (!(script.dynamicMultiBackend || list.length >= 2)) return null;
+  const keys = list.map((b) => b.key || b.backendKey || '').filter(Boolean);
+  const sig = keys.join('\u0001') + '|' + list.map((b) => (b.enabled === false ? '0' : '1')).join('');
+  const prev = evalState.backendSelections[script.name];
+  if (!prev || prev.sig !== sig) {
+    const selected = new Set();
+    for (const b of list) {
+      if (b.enabled !== false) selected.add(b.key || b.backendKey || '');
+    }
+    evalState.backendSelections[script.name] = { sig, keys, selected };
+  } else {
+    prev.keys = keys;
+    prev.selected = new Set([...prev.selected].filter((key) => keys.includes(key)));
+  }
+  return evalState.backendSelections[script.name];
 }
 
 function renderEvalPlatform() {
@@ -1638,9 +1704,30 @@ function renderEvalSources() {
       degraded: '部分可用', healthy: '可用',
     })[stateKey] || '待检查';
     const checked = evalState.selectedSources.has(script.name);
-    return '<label class="check-chip"><input type="checkbox" data-eval-source value="' + esc(script.name) + '"' + (checked ? ' checked' : '') + '>' +
+    const backendList = evalObservedBackends(script);
+    const selection = evalEnsureBackendSelection(script);
+    let backendHtml = '';
+    if (selection && backendList.length) {
+      const items = backendList.map((backend) => {
+        const key = backend.key || backend.backendKey || '';
+        const status = lxBackendStatus(backend);
+        const selected = selection.selected.has(key);
+        return '<label class="eval-backend-item"><input type="checkbox" data-eval-backend data-source="' + esc(script.name) + '" data-key="' + esc(key) + '"' + (selected ? ' checked' : '') + '>' +
+          '<span class="eval-backend-main"><b title="' + esc(key) + '">' + esc(key) + '</b>' +
+          '<small>' + esc(lxBackendRoutes(backend.routes)) + ' · ' + esc(status.text) + (backend.enabled === false ? ' · 已禁用策略' : '') + '</small></span></label>';
+      }).join('');
+      backendHtml = '<details class="eval-source-backends" open data-source="' + esc(script.name) + '">' +
+        '<summary>选择评测后端（已选 ' + selection.selected.size + ' / ' + backendList.length + '）</summary>' +
+        '<div class="eval-backend-actions">' +
+          '<button class="ghost sm" data-act="eval-backend-all" data-source="' + esc(script.name) + '" type="button">全选已启用</button>' +
+          '<button class="ghost sm" data-act="eval-backend-none" data-source="' + esc(script.name) + '" type="button">清空</button>' +
+        '</div>' +
+        '<div class="eval-backend-list">' + items + '</div>' +
+      '</details>';
+    }
+    return '<div class="eval-source-item"><label class="check-chip"><input type="checkbox" data-eval-source value="' + esc(script.name) + '"' + (checked ? ' checked' : '') + '>' +
       '<span class="check-text"><span class="check-name">' + esc(script.name) + lxBackendTag(script) + '</span>' +
-      '<small>' + esc(lxPlatformsLabel(script.sources)) + ' · ' + esc(state) + '</small></span></label>';
+      '<small>' + esc(lxPlatformsLabel(script.sources)) + ' · ' + esc(state) + '</small></span></label>' + backendHtml + '</div>';
   }).join('');
 }
 
@@ -1653,14 +1740,30 @@ function renderEvalControls() {
   const entries = evalSourceEntries();
   const selectedSources = entries.filter((entry) => evalState.selectedSources.has(entry.name));
   const qualities = CORE_QUALITIES.filter((quality) => evalState.qualities.has(quality));
+  for (const entry of selectedSources) evalEnsureBackendSelection(entry);
+  const emptyBackendSources = selectedSources.filter((entry) => {
+    const sel = evalState.backendSelections[entry.name];
+    return sel && sel.selected.size === 0;
+  });
+  const limitedBackendSources = selectedSources.filter((entry) => {
+    const sel = evalState.backendSelections[entry.name];
+    return sel && sel.selected.size !== sel.keys.length;
+  });
   if (!evalState.selectedTrack) estimate.textContent = '请先选择评测歌曲。';
   else if (!qualities.length) estimate.textContent = '请至少选择一个音质档位。';
   else if (!selectedSources.length) estimate.textContent = '请至少选择一个评测音源。';
+  else if (emptyBackendSources.length) estimate.textContent = '动态多后端音源未选择任何后端：' + emptyBackendSources.map((entry) => entry.name).join('、') + '，请至少选择一个后端。';
   else {
     estimate.textContent = '串行评测 ' + selectedSources.length + ' 个音源 × ' + qualities.length + ' 个档位，共 ' +
-      (selectedSources.length * qualities.length) + ' 步（' + qualities.map(lxQualityLabel).join(' / ') + '）。单步最长约 8 秒。';
+      (selectedSources.length * qualities.length) + ' 步（' + qualities.map(lxQualityLabel).join(' / ') + '）。单步最长约 8 秒。' +
+      (limitedBackendSources.length
+        ? ' 仅评测所选后端：' + limitedBackendSources.map((entry) => {
+          const sel = evalState.backendSelections[entry.name];
+          return entry.name + '（' + sel.selected.size + '/' + sel.keys.length + '）';
+        }).join('、') + '。'
+        : '');
   }
-  startBtn.disabled = running || evalState.starting || !evalState.selectedTrack || !qualities.length || !selectedSources.length;
+  startBtn.disabled = running || evalState.starting || !evalState.selectedTrack || !qualities.length || !selectedSources.length || emptyBackendSources.length > 0;
   startBtn.textContent = evalState.starting ? '提交中…' : running ? '评测中…' : '开始评测';
   cancelBtn.hidden = !running;
   cancelBtn.disabled = Boolean(evalState.job && evalState.job.cancelRequested);
@@ -1681,6 +1784,13 @@ function syncEvalSources(force = false) {
     $$('.eval-quality').forEach((input) => { input.checked = evalState.qualities.has(input.value); });
   }
   const entries = evalSourceEntries();
+  const seenBackendSources = new Set();
+  for (const entry of entries) {
+    if (evalEnsureBackendSelection(entry)) seenBackendSources.add(entry.name);
+  }
+  for (const sourceName of Object.keys(evalState.backendSelections)) {
+    if (!seenBackendSources.has(sourceName)) delete evalState.backendSelections[sourceName];
+  }
   const names = entries.map((entry) => entry.name);
   if (!evalState.sourcesTouched) {
     const enabledNames = entries.filter((entry) => !(entry.health && entry.health.enabled === false)).map((entry) => entry.name);
@@ -1689,8 +1799,12 @@ function syncEvalSources(force = false) {
     evalState.selectedSources = new Set([...evalState.selectedSources].filter((name) => names.includes(name)));
   }
   const sig = evalState.platform + '|' + JSON.stringify(entries.map((entry) => [
-    entry.name, entry.multiBackend ? 1 : 0, entry.health && entry.health.enabled,
+    entry.name, entry.multiBackend ? 1 : 0, entry.dynamicMultiBackend ? 1 : 0,
+    entry.dynamicBackendCount || 0, entry.health && entry.health.enabled,
     entry.health && entry.health.status, entry.sources,
+    evalObservedBackends(entry).map((b) => [
+      b.key, b.enabled, b.calls, b.ok, b.fail, b.autoSkipping ? 1 : 0, b.coolingDown ? 1 : 0,
+    ]),
   ]));
   if (force || sig !== evalState.sourceSig) {
     evalState.sourceSig = sig;
@@ -2103,9 +2217,13 @@ function renderEvaluation() {
     const score = itemSummary.score != null ? itemSummary.score : '—';
     const tier = itemSummary.tier || '';
     const tested = itemSummary.tested || 0;
+    const selectedN = Number(item.selectedBackendCount) || (Array.isArray(item.selectedBackends) ? item.selectedBackends.length : 0);
+    const retriedCell = (job.qualities || []).some((quality) => item.cells && item.cells[quality] && item.cells[quality].retried);
     const meta = '已测 ' + tested + '/' + (job.qualities || []).length + ' 档' +
       (itemSummary.avgOkMs != null ? ' · 均耗时 ' + fmtMs(itemSummary.avgOkMs) : '') +
-      (itemSummary.best ? ' · 最佳 ' + lxQualityLabel(itemSummary.best.quality) : '');
+      (itemSummary.best ? ' · 最佳 ' + lxQualityLabel(itemSummary.best.quality) : '') +
+      (item.selectionLimited ? ' · 仅评测所选 ' + selectedN + ' 个后端' : '') +
+      (retriedCell ? ' · 含超时自动跳过重试' : '');
     return '<div class="result-row"><div class="result-head"><span class="result-rank">' + (index + 1) + '</span>' +
       '<div class="grow"><div class="result-title">' + esc(item.name) + lxBackendTag(item) + '</div>' +
       '<div class="result-meta"><span class="badge ' + verdict.cls + '">' + verdict.label + '</span><span>' + esc(meta) + '</span></div></div>' +
@@ -2157,17 +2275,27 @@ async function startEvaluationJob() {
   const track = evalState.selectedTrack;
   const qualities = CORE_QUALITIES.filter((quality) => evalState.qualities.has(quality));
   const entries = evalSourceEntries();
-  const sources = entries.filter((entry) => evalState.selectedSources.has(entry.name)).map((entry) => entry.name);
+  const selectedEntries = entries.filter((entry) => evalState.selectedSources.has(entry.name));
+  const sources = selectedEntries.map((entry) => entry.name);
   if (!track) { toast('请先选择评测歌曲'); return; }
   if (!qualities.length) { toast('请至少选择一个音质档位'); return; }
   if (!sources.length) { toast('请至少选择一个评测音源'); return; }
+  const backends = {};
+  for (const entry of selectedEntries) {
+    const sel = evalEnsureBackendSelection(entry);
+    if (!sel) continue;
+    if (!sel.selected.size) { toast('音源「' + entry.name + '」未选择任何后端，请至少选择一个后端'); return; }
+    backends[entry.name] = [...sel.selected];
+  }
   evalState.starting = true;
   renderEvalControls();
   try {
+    const body = { trackKey: track.key, platform: evalState.platform, qualities, sources };
+    if (Object.keys(backends).length) body.backends = backends;
     const data = await api('/api/evaluate/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trackKey: track.key, platform: evalState.platform, qualities, sources }),
+      body: JSON.stringify(body),
     });
     applyEvaluationJob(data.job);
     toast('评测已开始，结果会写入可用音源');
@@ -2440,6 +2568,22 @@ document.addEventListener('click', async (event) => {
   if (!btn) return;
   const act = btn.dataset.act;
   const name = btn.dataset.p;
+  if (act === 'eval-backend-all' || act === 'eval-backend-none') {
+    const sourceName = btn.dataset.source || '';
+    const script = evalSourceEntries().find((entry) => entry.name === sourceName);
+    const sel = script ? evalEnsureBackendSelection(script) : evalState.backendSelections[sourceName];
+    if (sel) {
+      if (act === 'eval-backend-all') {
+        const list = script ? evalObservedBackends(script) : [];
+        sel.selected = new Set(list.filter((b) => b.enabled !== false).map((b) => b.key || b.backendKey || ''));
+      } else {
+        sel.selected = new Set();
+      }
+    }
+    renderEvalSources();
+    renderEvalControls();
+    return;
+  }
   if (act === 'lx-import-toggle') {
     lxView.importOpen = !lxView.importOpen;
     const panel = $('#lx-import-panel');
@@ -2589,6 +2733,26 @@ document.addEventListener('click', async (event) => {
           body: JSON.stringify({ name: btn.dataset.source, backendKey: btn.dataset.key, patch: { enabled } }),
         });
         toast(enabled ? '后端已启用' : '后端已禁用：脚本再次请求该后端会立即失败并走回退');
+      } else if (act === 'lx-backend-disable-zero') {
+        if (!confirm('确定禁用该音源所有「已实际调用且成功数为 0」的后端？\n从未调用过的后端不会被触碰。')) {
+          btn.disabled = false;
+          return;
+        }
+        const res = await api('/api/sources/backends/bulk', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: btn.dataset.source, action: 'disable-zero-ok' }),
+        });
+        toast(res.changed ? '已禁用 ' + res.changed + ' 个 0 成功后端' : '没有需要禁用的 0 成功后端');
+      } else if (act === 'lx-backend-enable-all') {
+        if (!confirm('确定启用该音源全部已禁用后端？')) {
+          btn.disabled = false;
+          return;
+        }
+        const res = await api('/api/sources/backends/bulk', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: btn.dataset.source, action: 'enable-all' }),
+        });
+        toast(res.changed ? '已恢复启用 ' + res.changed + ' 个后端' : '没有被禁用的后端');
       } else if (act === 'lx-backend-autoskip') {
         const autoSkip = btn.dataset.enabled !== '1';
         await api('/api/sources/backends', {
@@ -2711,6 +2875,19 @@ document.addEventListener('change', async (event) => {
   if (event.target.id === 'lx-filter-state') {
     lxView.status = event.target.value || 'all';
     applyLxFilter();
+    return;
+  }
+  const backendInput = event.target.closest('input[data-eval-backend]');
+  if (backendInput) {
+    const sourceName = backendInput.dataset.source;
+    const key = backendInput.dataset.key || '';
+    const sel = evalState.backendSelections[sourceName];
+    if (sel) {
+      if (backendInput.checked) sel.selected.add(key);
+      else sel.selected.delete(key);
+    }
+    renderEvalSources();
+    renderEvalControls();
     return;
   }
   const sourceInput = event.target.closest('input[data-eval-source]');
