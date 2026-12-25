@@ -144,4 +144,90 @@ test('控制台 /api/sources/backends 列表、策略设置与重置路由冒烟
   const badRes = await post('/api/sources/backends', { name: 'route-smoke' });
   assert.equal(badRes.status, 400);
   assert.ok((await badRes.json()).error);
+
+  // 跨源去重汇总与跨源批量路由冒烟
+  const keepKey = 'api.route-smoke.test/music/keep';
+  const secondSet = await post('/api/sources/backends', {
+    name: 'route-smoke-2',
+    backendKey: key,
+    patch: { enabled: false },
+  });
+  assert.equal(secondSet.status, 200);
+  const secondKeep = await post('/api/sources/backends', {
+    name: 'route-smoke-2',
+    backendKey: keepKey,
+    patch: { enabled: true },
+  });
+  assert.equal(secondKeep.status, 200);
+
+  const sharedRes = await fetch(base + '/api/sources/backends/shared');
+  assert.equal(sharedRes.status, 200);
+  const sharedJson = await sharedRes.json();
+  assert.equal(sharedJson.ok, true);
+  assert.ok(Array.isArray(sharedJson.backends));
+  const sharedEntry = sharedJson.backends.find((item) => item.key === key);
+  assert.ok(sharedEntry, '共享 key 应出现在跨源去重汇总中');
+  assert.equal(sharedEntry.shared, true);
+  assert.ok(sharedEntry.sourceCount >= 2);
+  assert.ok(sharedEntry.sources.some((item) => item.name === 'route-smoke'));
+  assert.ok(sharedEntry.sources.some((item) => item.name === 'route-smoke-2'));
+  assert.equal(sharedEntry.mixed, true, 'route-smoke 启用/route-smoke-2 禁用应为混合');
+  const keepEntry = sharedJson.backends.find((item) => item.key === keepKey);
+  assert.ok(keepEntry);
+  assert.equal(keepEntry.sourceCount, 1);
+
+  const stateRes = await fetch(base + '/api/sources/luoxue');
+  assert.equal(stateRes.status, 200);
+  const stateJson = await stateRes.json();
+  assert.ok(Array.isArray(stateJson.sharedBackends));
+  assert.ok(stateJson.sharedBackends.some((item) => item.key === key));
+
+  const crossDisable = await post('/api/sources/backends/bulk', {
+    scope: 'all-sources', action: 'disable', keys: [key],
+  });
+  assert.equal(crossDisable.status, 200);
+  const crossDisableJson = await crossDisable.json();
+  assert.equal(crossDisableJson.ok, true);
+  assert.equal(crossDisableJson.scope, 'all-sources');
+  assert.equal(crossDisableJson.action, 'disable');
+  assert.ok(crossDisableJson.changed >= 2, '应同时作用到包含该 key 的所有源');
+  assert.ok(crossDisableJson.changedSources >= 2);
+  assert.deepEqual(crossDisableJson.keys, [key]);
+  const afterDisable2 = await (await fetch(base + '/api/sources/backends?name=route-smoke-2')).json();
+  assert.equal(afterDisable2.backends.find((b) => b.key === key).enabled, false);
+  assert.equal(afterDisable2.backends.find((b) => b.key === keepKey).enabled, true, '未选中的 key 不应被修改');
+
+  const crossEnable = await post('/api/sources/backends/bulk', {
+    scope: 'all-sources', action: 'enable', keys: [key],
+  });
+  assert.equal(crossEnable.status, 200);
+  assert.equal((await crossEnable.json()).ok, true);
+
+  const crossToggle = await post('/api/sources/backends/bulk', {
+    scope: 'all-sources', action: 'toggle-auto-skip', keys: [key],
+  });
+  assert.equal(crossToggle.status, 200);
+  assert.equal((await crossToggle.json()).ok, true);
+
+  const crossResetStats = await post('/api/sources/backends/bulk', {
+    scope: 'all-sources', action: 'reset-stats', keys: [key],
+  });
+  assert.equal(crossResetStats.status, 200);
+  assert.equal((await crossResetStats.json()).ok, true);
+
+  const crossResetCooldown = await post('/api/sources/backends/bulk', {
+    scope: 'all-sources', action: 'reset-cooldown', keys: [key],
+  });
+  assert.equal(crossResetCooldown.status, 200);
+  assert.equal((await crossResetCooldown.json()).ok, true);
+
+  const crossBadAction = await post('/api/sources/backends/bulk', {
+    scope: 'all-sources', action: 'nope', keys: [key],
+  });
+  assert.equal(crossBadAction.status, 400);
+  const crossNoKeys = await post('/api/sources/backends/bulk', {
+    scope: 'all-sources', action: 'disable', keys: [],
+  });
+  assert.equal(crossNoKeys.status, 400);
+  assert.ok((await crossNoKeys.json()).error);
 });

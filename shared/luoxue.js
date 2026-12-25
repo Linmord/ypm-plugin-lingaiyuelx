@@ -2693,6 +2693,21 @@ export function listSourceBackends(name) {
   return backendManager.listAll([...names]);
 }
 
+/** 跨源归纳去重后的后端列表：按归一化 key 聚合所有音源的策略、统计与路由，并排序（硬成功优先）。 */
+export function listSharedBackends() {
+  syncFromDisk();
+  const names = new Set();
+  for (const key of loaded.keys()) names.add(key);
+  for (const { item } of lazyItems) {
+    const n = scriptNameOf(item);
+    if (n) names.add(n);
+  }
+  for (const [key, item] of preservedScripts) {
+    if (item && typeof item.source === 'string') names.add(key);
+  }
+  return backendManager.listSharedBackends([...names]);
+}
+
 /** 设置某个源某个后端的策略；变更写入 luoxue/backends.json 并立即对本进程下一次 lx.request 生效。 */
 export function setSourceBackendPolicy(nameOrObj, backendKey, patch) {
   const args = backendArgs(nameOrObj, backendKey, patch);

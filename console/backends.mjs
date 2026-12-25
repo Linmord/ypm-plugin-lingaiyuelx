@@ -1,6 +1,21 @@
 // 控制台动态后端批量操作与评测选中校验（纯逻辑，供 server 路由与测试共用）。
 
+import { normalizeBackendKey } from '../shared/lx-backends.js';
+
 export const BACKEND_BULK_ACTIONS = ['disable-zero-ok', 'enable-all', 'enable', 'disable'];
+export const CROSS_SOURCE_BULK_ACTIONS = ['enable', 'disable', 'toggle-auto-skip', 'reset-cooldown', 'reset-stats'];
+export function normalizeCrossSourceBulkAction(action) {
+  const raw = String(action || '').trim().toLowerCase();
+  const aliases = {
+    'auto-skip': 'toggle-auto-skip',
+    'toggle-autoskip': 'toggle-auto-skip',
+    'autoskip': 'toggle-auto-skip',
+    'resetcooldown': 'reset-cooldown',
+    'clear-stats': 'reset-stats',
+    'resetstats': 'reset-stats',
+  };
+  return aliases[raw] || raw;
+}
 
 // 最后一次请求是否仍处于失败态：瞬时失败后已恢复 2xx 的后端不再算 0 成功后端（避免误禁辅助/令牌接口）
 export function backendLastRequestFailed(b) {
@@ -134,6 +149,104 @@ export function bulkBackendAction(api, { name, action, backendKeys } = {}) {
     keys: targets.map((target) => target.key),
     errors,
     source,
+  };
+}
+
+/**
+ * 跨源批量管理：按唯一 backend key 在所有包含该 key 的音源上执行同一操作。
+ * 只处理显式传入的 keys，绝不触碰未选中的 key；逐项收集错误并继续。
+ */
+export function bulkSharedBackendsAction(api, { action, keys, backendKeys } = {}) {
+  const cleanAction = normalizeCrossSourceBulkAction(action);
+  if (!CROSS_SOURCE_BULK_ACTIONS.includes(cleanAction)) throw new Error('不支持的跨源批量操作');
+  if (!api || typeof api.listSourceBackends !== 'function') {
+    throw new Error('当前插件版本不支持动态后端管理');
+  }
+  const rawKeys = keys !== undefined ? keys : backendKeys;
+  if (!Array.isArray(rawKeys)) throw new Error('keys 必须为后端 key 数组');
+  const cleanKeys = [];
+  const wanted = new Set();
+  for (const item of rawKeys) {
+    const raw = String(item == null ? '' : item).trim();
+    if (!raw) throw new Error('keys 包含空后端 key');
+    const key = /^https?:\/\//i.test(raw) ? normalizeBackendKey('GET', raw) : raw;
+    if (wanted.has(key)) continue;
+    wanted.add(key);
+    cleanKeys.push(key);
+  }
+  if (!cleanKeys.length) throw new Error('缺少 keys');
+  if (cleanAction !== 'toggle-auto-skip' && typeof api.setSourceBackendPolicy !== 'function'
+    && typeof api.resetSourceBackendStats !== 'function' && typeof api.resetSourceBackendCooldown !== 'function') {
+    throw new Error('当前插件版本不支持动态后端管理');
+  }
+  const listed = api.listSourceBackends();
+  const sources = Array.isArray(listed) ? listed : [];
+  const errors = [];
+  const changes = [];
+  let matched = 0;
+  let changed = 0;
+  let matchedSources = 0;
+  let changedSources = 0;
+  for (const item of sources) {
+    if (!item || !item.name || !Array.isArray(item.backends)) continue;
+    const targets = item.backends.filter((b) => {
+      if (!b) return false;
+      const key = String(b.key || b.backendKey || '').trim();
+      return key && wanted.has(key);
+    });
+    if (!targets.length) continue;
+    matchedSources++;
+    matched += targets.length;
+    let sourceChanged = 0;
+    const sourceKeys = [];
+    for (const target of targets) {
+      const key = String(target.key || target.backendKey || '').trim();
+      try {
+        if (cleanAction === 'enable' || cleanAction === 'disable') {
+          if (typeof api.setSourceBackendPolicy !== 'function') throw new Error('当前插件版本不支持动态后端管理');
+          api.setSourceBackendPolicy({ name: item.name, backendKey: key, patch: { enabled: cleanAction === 'enable' } });
+        } else if (cleanAction === 'toggle-auto-skip') {
+          if (typeof api.setSourceBackendPolicy !== 'function') throw new Error('当前插件版本不支持动态后端管理');
+          api.setSourceBackendPolicy({ name: item.name, backendKey: key, patch: { autoSkip: target.autoSkip === false } });
+        } else if (cleanAction === 'reset-cooldown') {
+          if (typeof api.resetSourceBackendCooldown === 'function') {
+            api.resetSourceBackendCooldown({ name: item.name, backendKey: key });
+          } else if (typeof api.resetSourceBackendStats === 'function') {
+            api.resetSourceBackendStats({ name: item.name, backendKey: key, mode: 'cooldown' });
+          } else {
+            throw new Error('当前插件版本不支持动态后端管理');
+          }
+        } else if (cleanAction === 'reset-stats') {
+          if (typeof api.resetSourceBackendStats !== 'function') throw new Error('当前插件版本不支持动态后端管理');
+          api.resetSourceBackendStats({ name: item.name, backendKey: key });
+        }
+        sourceChanged++;
+        changed++;
+        sourceKeys.push(key);
+      } catch (e) {
+        errors.push({ name: item.name, key, error: e && e.message ? e.message : String(e) });
+      }
+    }
+    if (sourceChanged) {
+      changedSources++;
+      changes.push({ name: item.name, changed: sourceChanged, keys: sourceKeys });
+    }
+    if (sourceKeys.length < targets.length) {
+      // 部分失败时仍保留已成功修改的条目
+    }
+  }
+  return {
+    ok: errors.length === 0,
+    scope: 'all-sources',
+    action: cleanAction,
+    matched,
+    changed,
+    skipped: Math.max(0, matched - changed),
+    matchedSources,
+    changedSources,
+    keys: cleanKeys,
+    sources: changes,
+    errors,
   };
 }
 

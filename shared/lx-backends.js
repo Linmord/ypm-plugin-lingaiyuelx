@@ -6,6 +6,9 @@
 
 export const BACKENDS_FILE = 'luoxue/backends.json';
 export const BACKENDS_VERSION = 1;
+export const BACKEND_STATS_FILE = 'luoxue/backend-stats.json';
+export const BACKEND_STATS_VERSION = 1;
+export const STATS_DEBOUNCE_MS = 1200;
 export const MAX_BACKENDS_PER_SOURCE = 80;
 export const MAX_TRACE_HISTORY = 30;
 export const MAX_TRACE_REQUESTS = 40;
@@ -150,6 +153,271 @@ export function splitBackendKey(key) {
   return { host: text.slice(0, idx), path: text.slice(idx) || '/' };
 }
 
+function statsInt(value, max = 1e9) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.min(max, Math.round(num));
+}
+
+function normalizePersistedRoutes(raw) {
+  const out = nullDict();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  let platformCount = 0;
+  for (const [platform, table] of Object.entries(raw)) {
+    if (!platform || isForbiddenKey(platform) || !table || typeof table !== 'object' || Array.isArray(table)) continue;
+    if (platformCount >= MAX_ROUTE_PLATFORMS) break;
+    const qs = nullDict();
+    let qualityCount = 0;
+    for (const [quality, cell] of Object.entries(table)) {
+      if (!quality || isForbiddenKey(quality) || !cell || typeof cell !== 'object' || Array.isArray(cell)) continue;
+      if (qualityCount >= MAX_ROUTE_QUALITIES) break;
+      const calls = statsInt(cell.calls);
+      const ok = statsInt(cell.ok);
+      const fail = statsInt(cell.fail);
+      if (!calls && !ok && !fail) continue;
+      qs[quality] = {
+        calls, ok, fail,
+        lastSeen: statsInt(cell.lastSeen, Number.MAX_SAFE_INTEGER),
+        lastSuccessAt: statsInt(cell.lastSuccessAt, Number.MAX_SAFE_INTEGER),
+        lastResultOk: cell.lastResultOk !== false,
+      };
+      qualityCount++;
+    }
+    if (qualityCount) {
+      out[platform] = qs;
+      platformCount++;
+    }
+  }
+  return out;
+}
+
+function normalizeBackendSnapshot(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const calls = statsInt(raw.calls);
+  const ok = statsInt(raw.ok);
+  const fail = statsInt(raw.fail);
+  const httpOk = statsInt(raw.httpOk);
+  const httpFail = statsInt(raw.httpFail);
+  const blocked = statsInt(raw.blocked);
+  const unattributed = statsInt(raw.unattributed);
+  const timeouts = statsInt(raw.timeouts);
+  const routes = normalizePersistedRoutes(raw.routes);
+  const lastSeen = statsInt(raw.lastSeen, Number.MAX_SAFE_INTEGER);
+  if (!calls && !ok && !fail && !httpOk && !httpFail && !blocked && !unattributed && !timeouts && !lastSeen && !Object.keys(routes).length) {
+    return null;
+  }
+  const completed = statsInt(raw.completed);
+  const totalMs = statsInt(raw.totalMs, 1e12);
+  return {
+    calls, ok, fail, timeouts, blocked, unattributed, httpOk, httpFail,
+    totalMs, completed,
+    lastMs: statsInt(raw.lastMs),
+    lastStatus: statsInt(raw.lastStatus),
+    lastError: String(raw.lastError || '').slice(0, 240),
+    lastRequestOk: raw.lastRequestOk !== false,
+    firstSeen: statsInt(raw.firstSeen, Number.MAX_SAFE_INTEGER),
+    lastSeen,
+    lastOkAt: statsInt(raw.lastOkAt, Number.MAX_SAFE_INTEGER),
+    consecutiveFailures: statsInt(raw.consecutiveFailures),
+    musicCandidate: raw.musicCandidate === true,
+    autoReenabled: raw.autoReenabled === true,
+    lastAutoReenabledAt: statsInt(raw.lastAutoReenabledAt, Number.MAX_SAFE_INTEGER),
+    autoSkipped: statsInt(raw.autoSkipped),
+    lateCompletions: statsInt(raw.lateCompletions),
+    abandonedFailures: statsInt(raw.abandonedFailures),
+    routes,
+  };
+}
+
+function emptyStatsState() {
+  return { version: BACKEND_STATS_VERSION, updatedAt: 0, sources: nullDict() };
+}
+
+function normalizeStatsState(raw) {
+  const state = emptyStatsState();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return state;
+  if (Number(raw.version) !== BACKEND_STATS_VERSION) return state;
+  if (Number.isFinite(Number(raw.updatedAt))) state.updatedAt = Number(raw.updatedAt);
+  const sources = raw.sources && typeof raw.sources === 'object' && !Array.isArray(raw.sources) ? raw.sources : null;
+  if (!sources) return state;
+  for (const [source, table] of Object.entries(sources)) {
+    if (!source || isForbiddenKey(source) || !table || typeof table !== 'object' || Array.isArray(table)) continue;
+    const entries = [];
+    for (const [key, snapshot] of Object.entries(table)) {
+      if (!key || isForbiddenKey(key)) continue;
+      const made = normalizeBackendSnapshot(snapshot);
+      if (made) entries.push([key, made]);
+    }
+    entries.sort((a, b) => ((b[1].lastSeen || b[1].lastOkAt || 0) - (a[1].lastSeen || a[1].lastOkAt || 0)) || String(a[0]).localeCompare(String(b[0])));
+    const out = nullDict();
+    let kept = 0;
+    for (const [key, snapshot] of entries) {
+      if (kept >= MAX_BACKENDS_PER_SOURCE) break;
+      out[key] = snapshot;
+      kept++;
+    }
+    if (kept) state.sources[source] = out;
+  }
+  return state;
+}
+
+/**
+ * 跨源归纳去重：按归一化 backend key（host+path）聚合多个音源的后端记录。
+ * 输入为 listAll()/listSourceBackends() 形状：[{ name, backends: [...] }]。
+ */
+export function summarizeSharedBackends(sourceList = []) {
+  const grouped = new Map();
+  const list = Array.isArray(sourceList) ? sourceList : [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || !Array.isArray(item.backends)) continue;
+    const sourceName = String(item.name || '').trim();
+    if (!sourceName) continue;
+    for (const backend of item.backends) {
+      if (!backend || typeof backend !== 'object') continue;
+      const rawKey = String(backend.key || backend.backendKey || '').trim();
+      if (!rawKey || isForbiddenKey(rawKey)) continue;
+      const key = /^https?:\/\//i.test(rawKey) ? normalizeBackendKey('GET', rawKey) : rawKey;
+      if (!key || isForbiddenKey(key)) continue;
+      const { host, path } = splitBackendKey(key);
+      let bucket = grouped.get(key);
+      if (!bucket) {
+        bucket = { key, host, path, sources: [], calls: 0, ok: 0, fail: 0, routes: nullDict() };
+        grouped.set(key, bucket);
+      }
+      const calls = Number(backend.calls) || 0;
+      const ok = Number(backend.ok) || 0;
+      const fail = Number(backend.fail) || 0;
+      const enabled = backend.enabled !== false;
+      const routes = backend.routes && typeof backend.routes === 'object' ? backend.routes : {};
+      let lastSuccessAt = Number(backend.lastSuccessAt || backend.lastOkAt) || 0;
+      const sourceRoutes = nullDict();
+      for (const [platform, table] of Object.entries(routes)) {
+        if (isForbiddenKey(platform) || !table || typeof table !== 'object') continue;
+        const qs = nullDict();
+        for (const [quality, cell] of Object.entries(table)) {
+          if (isForbiddenKey(quality) || !cell || typeof cell !== 'object') continue;
+          const cellCalls = Number(cell.calls) || 0;
+          const cellOk = Number(cell.ok) || 0;
+          const cellFail = Number(cell.fail) || 0;
+          if (!cellCalls && !cellOk && !cellFail) continue;
+          const cellSeen = Number(cell.lastSeen) || 0;
+          const cellSuccess = Number(cell.lastSuccessAt) || 0;
+          if (cellSuccess > lastSuccessAt) lastSuccessAt = cellSuccess;
+          qs[quality] = {
+            calls: cellCalls, ok: cellOk, fail: cellFail,
+            lastSeen: cellSeen, lastSuccessAt: cellSuccess,
+            lastResultOk: cell.lastResultOk !== false,
+            ...(cellOk > 0 ? { success: true } : {}),
+          };
+          if (!bucket.routes[platform]) bucket.routes[platform] = nullDict();
+          const target = bucket.routes[platform];
+          if (!target[quality]) {
+            target[quality] = { calls: 0, ok: 0, fail: 0, lastSeen: 0, lastSuccessAt: 0, success: false };
+          }
+          const mergedCell = target[quality];
+          mergedCell.calls += cellCalls;
+          mergedCell.ok += cellOk;
+          mergedCell.fail += cellFail;
+          if (cellSeen > mergedCell.lastSeen) mergedCell.lastSeen = cellSeen;
+          if (cellSuccess > mergedCell.lastSuccessAt) mergedCell.lastSuccessAt = cellSuccess;
+          if (cellOk > 0) mergedCell.success = true;
+        }
+        if (Object.keys(qs).length) sourceRoutes[platform] = qs;
+      }
+      const autoSkipping = backend.autoSkipping === true || Number(backend.autoSkipUntil) > Date.now();
+      const coolingDown = backend.coolingDown === true || Number(backend.cooldownUntil) > Date.now();
+      const sourceEntry = {
+        name: sourceName,
+        enabled,
+        policy: backend.policy ? { ...backend.policy } : undefined,
+        calls, ok, fail,
+        lastStatus: Number(backend.lastStatus) || 0,
+        lastError: String(backend.lastError || ''),
+        lastSeen: Number(backend.lastSeen) || 0,
+        lastSuccessAt,
+        historical: backend.historical === true,
+        autoSkip: backend.autoSkip !== false,
+        autoSkipping,
+        coolingDown,
+        routes: sourceRoutes,
+      };
+      const existing = bucket.sources.find((s) => s.name === sourceName);
+      if (existing) {
+        existing.calls += calls;
+        existing.ok += ok;
+        existing.fail += fail;
+        existing.enabled = existing.enabled || enabled;
+        existing.lastSeen = Math.max(existing.lastSeen, sourceEntry.lastSeen);
+        existing.lastSuccessAt = Math.max(existing.lastSuccessAt, lastSuccessAt);
+        existing.historical = existing.historical && sourceEntry.historical;
+        existing.autoSkipping = existing.autoSkipping || autoSkipping;
+        existing.coolingDown = existing.coolingDown || coolingDown;
+        existing.autoSkip = existing.autoSkip && sourceEntry.autoSkip;
+        for (const [platform, table] of Object.entries(sourceRoutes)) {
+          if (!existing.routes[platform]) existing.routes[platform] = nullDict();
+          for (const [quality, cell] of Object.entries(table)) {
+            const dst = existing.routes[platform][quality] || (existing.routes[platform][quality] = { calls: 0, ok: 0, fail: 0, lastSeen: 0, lastSuccessAt: 0, lastResultOk: true, success: false });
+            dst.calls += cell.calls; dst.ok += cell.ok; dst.fail += cell.fail;
+            dst.lastSeen = Math.max(dst.lastSeen, cell.lastSeen);
+            dst.lastSuccessAt = Math.max(dst.lastSuccessAt, cell.lastSuccessAt);
+            dst.lastResultOk = dst.lastResultOk && cell.lastResultOk !== false;
+            if (cell.success || cell.ok > 0) dst.success = true;
+          }
+        }
+      } else {
+        bucket.sources.push(sourceEntry);
+      }
+      bucket.calls += calls;
+      bucket.ok += ok;
+      bucket.fail += fail;
+    }
+  }
+  const out = [];
+  for (const bucket of grouped.values()) {
+    const sources = bucket.sources;
+    const enabledCount = sources.filter((s) => s.enabled).length;
+    const enabledEverywhere = enabledCount === sources.length;
+    const disabledEverywhere = enabledCount === 0;
+    const mixed = !enabledEverywhere && !disabledEverywhere;
+    const routeCoverage = Object.values(bucket.routes).reduce((sum, table) => {
+      return sum + Object.values(table || {}).filter((cell) => cell && (Number(cell.ok) || 0) > 0).length;
+    }, 0);
+    out.push({
+      key: bucket.key,
+      host: bucket.host,
+      path: bucket.path,
+      sources,
+      sourceCount: sources.length,
+      shared: sources.length > 1,
+      calls: bucket.calls,
+      ok: bucket.ok,
+      fail: bucket.fail,
+      routes: bucket.routes,
+      hasSuccess: bucket.ok > 0,
+      routeCoverage,
+      enabledEverywhere,
+      disabledEverywhere,
+      mixed,
+      autoSkipDisabled: sources.some((s) => s.autoSkip === false),
+      autoSkipping: sources.some((s) => s.autoSkipping),
+      coolingDown: sources.some((s) => s.coolingDown),
+      historicalOnly: sources.length > 0 && sources.every((s) => s.historical),
+      historical: sources.some((s) => s.historical),
+    });
+  }
+  out.sort((a, b) => {
+    const sa = a.ok > 0 ? 1 : 0;
+    const sb = b.ok > 0 ? 1 : 0;
+    if (sb !== sa) return sb - sa;
+    if (b.sourceCount !== a.sourceCount) return b.sourceCount - a.sourceCount;
+    if (b.ok !== a.ok) return b.ok - a.ok;
+    if (b.routeCoverage !== a.routeCoverage) return b.routeCoverage - a.routeCoverage;
+    if (b.calls !== a.calls) return b.calls - a.calls;
+    return String(a.key).localeCompare(String(b.key));
+  });
+  return out;
+}
+
 function basePolicy() {
   return { ...DEFAULT_POLICY };
 }
@@ -209,6 +477,8 @@ function emptyRuntime() {
     autoReenabled: false,
     firstSeen: 0,
     lastSeen: 0,
+    restored: false,
+    liveCalls: 0,
     lastPolicy: basePolicy(),
     consecutiveFailures: 0,
     routes: nullDict(),
@@ -365,7 +635,7 @@ function makeResp(statusCode) {
 /**
  * 创建后端管理器。files/store 是惰性 getter（由 luoxue.js 注入宿主文件 / storage）。
  */
-export function createBackendManager({ files = () => null, store = null, now = () => Date.now() } = {}) {
+export function createBackendManager({ files = () => null, store = null, now = () => Date.now(), persistDebounceMs = STATS_DEBOUNCE_MS } = {}) {
   const runtimes = new Map();
   let policyCache = null;
   let policyCacheRaw = undefined;
@@ -373,6 +643,10 @@ export function createBackendManager({ files = () => null, store = null, now = (
   const traceStack = [];
   const sourceAllowlists = new Map();
   let allowSeq = 0;
+  let statsHydrated = false;
+  let persistTimer = null;
+  let statsDirty = false;
+  const statsDelay = Number.isFinite(Number(persistDebounceMs)) ? Math.max(0, Number(persistDebounceMs)) : STATS_DEBOUNCE_MS;
 
   function filesApi() {
     try {
@@ -429,7 +703,226 @@ export function createBackendManager({ files = () => null, store = null, now = (
     policyCacheRaw = null;
   }
 
+  function readStatsFile() {
+    const fp = filesApi();
+    if (fp) {
+      let raw = undefined;
+      try { raw = fp.readText(BACKEND_STATS_FILE); } catch (_) { raw = undefined; }
+      if (!raw) return emptyStatsState();
+      try { return normalizeStatsState(JSON.parse(String(raw))); } catch (_) { return emptyStatsState(); }
+    }
+    if (store && typeof store.get === 'function') {
+      let raw = null;
+      try { raw = store.get('backendStats'); } catch (_) { raw = null; }
+      return normalizeStatsState(raw);
+    }
+    return emptyStatsState();
+  }
+
+  function applySnapshotToRuntime(b, snapshot) {
+    b.calls = snapshot.calls;
+    b.ok = snapshot.ok;
+    b.fail = snapshot.fail;
+    b.timeouts = snapshot.timeouts;
+    b.blocked = snapshot.blocked;
+    b.unattributed = snapshot.unattributed;
+    b.httpOk = snapshot.httpOk;
+    b.httpFail = snapshot.httpFail;
+    b.totalMs = snapshot.totalMs;
+    b.completed = snapshot.completed;
+    b.avgMs = snapshot.completed ? Math.round((snapshot.totalMs / snapshot.completed) * 10) / 10 : 0;
+    b.lastMs = snapshot.lastMs;
+    b.lastStatus = snapshot.lastStatus;
+    b.lastError = snapshot.lastError;
+    b.lastRequestOk = snapshot.lastRequestOk;
+    b.firstSeen = snapshot.firstSeen;
+    b.lastSeen = snapshot.lastSeen;
+    b.lastOkAt = snapshot.lastOkAt;
+    b.consecutiveFailures = snapshot.consecutiveFailures;
+    b.musicCandidate = snapshot.musicCandidate;
+    b.autoReenabled = snapshot.autoReenabled;
+    b.lastAutoReenabledAt = snapshot.lastAutoReenabledAt;
+    b.autoSkipped = snapshot.autoSkipped;
+    b.lateCompletions = snapshot.lateCompletions;
+    b.abandonedFailures = snapshot.abandonedFailures;
+    const routes = nullDict();
+    for (const [platform, table] of Object.entries(snapshot.routes || {})) {
+      if (isForbiddenKey(platform)) continue;
+      const qs = nullDict();
+      for (const [quality, cell] of Object.entries(table || {})) {
+        if (isForbiddenKey(quality)) continue;
+        qs[quality] = {
+          calls: cell.calls || 0,
+          ok: cell.ok || 0,
+          fail: cell.fail || 0,
+          lastSeen: cell.lastSeen || 0,
+          lastSuccessAt: cell.lastSuccessAt || 0,
+          lastResultOk: cell.lastResultOk !== false,
+          autoSkipUntil: 0,
+          autoSkipProbeActive: false,
+          autoSkipBypass: false,
+        };
+      }
+      if (Object.keys(qs).length) routes[platform] = qs;
+    }
+    b.routes = routes;
+  }
+
+  function ensureHydrated() {
+    if (statsHydrated) return;
+    statsHydrated = true;
+    const state = readStatsFile();
+    for (const [source, table] of Object.entries(state.sources || {})) {
+      if (isForbiddenKey(source)) continue;
+      let rt = runtimes.get(source);
+      if (!rt) {
+        rt = emptySourceRuntime();
+        runtimes.set(source, rt);
+      }
+      for (const [key, snapshot] of Object.entries(table || {})) {
+        if (isForbiddenKey(key) || rt.backends.has(key)) continue;
+        const b = emptyRuntime();
+        b.key = key;
+        b.restored = true;
+        b.liveCalls = 0;
+        applySnapshotToRuntime(b, snapshot);
+        rt.backends.set(key, b);
+      }
+    }
+  }
+
+  function shouldPersistBackend(b) {
+    if (!b) return false;
+    if ((Number(b.calls) || 0) > 0 || (Number(b.ok) || 0) > 0 || (Number(b.fail) || 0) > 0
+      || (Number(b.httpOk) || 0) > 0 || (Number(b.httpFail) || 0) > 0
+      || (Number(b.timeouts) || 0) > 0 || (Number(b.blocked) || 0) > 0
+      || (Number(b.unattributed) || 0) > 0 || (Number(b.lastSeen) || 0) > 0) return true;
+    for (const table of Object.values(b.routes || {})) {
+      for (const cell of Object.values(table || {})) {
+        if (cell && ((Number(cell.calls) || 0) > 0 || (Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) > 0)) return true;
+      }
+    }
+    return false;
+  }
+
+  function snapshotBackend(b) {
+    const routes = nullDict();
+    for (const [platform, table] of Object.entries(b.routes || {})) {
+      if (isForbiddenKey(platform) || !table || typeof table !== 'object') continue;
+      const qs = nullDict();
+      for (const [quality, cell] of Object.entries(table)) {
+        if (isForbiddenKey(quality) || !cell || typeof cell !== 'object') continue;
+        const calls = Number(cell.calls) || 0;
+        const ok = Number(cell.ok) || 0;
+        const fail = Number(cell.fail) || 0;
+        if (!calls && !ok && !fail) continue;
+        qs[quality] = {
+          calls, ok, fail,
+          lastSeen: Number(cell.lastSeen) || 0,
+          lastSuccessAt: Number(cell.lastSuccessAt) || 0,
+          lastResultOk: cell.lastResultOk !== false,
+        };
+      }
+      if (Object.keys(qs).length) routes[platform] = qs;
+    }
+    return {
+      calls: Number(b.calls) || 0,
+      ok: Number(b.ok) || 0,
+      fail: Number(b.fail) || 0,
+      timeouts: Number(b.timeouts) || 0,
+      blocked: Number(b.blocked) || 0,
+      unattributed: Number(b.unattributed) || 0,
+      httpOk: Number(b.httpOk) || 0,
+      httpFail: Number(b.httpFail) || 0,
+      totalMs: Number(b.totalMs) || 0,
+      completed: Number(b.completed) || 0,
+      lastMs: Number(b.lastMs) || 0,
+      lastStatus: Number(b.lastStatus) || 0,
+      lastError: String(b.lastError || '').slice(0, 240),
+      lastRequestOk: b.lastRequestOk !== false,
+      firstSeen: Number(b.firstSeen) || 0,
+      lastSeen: Number(b.lastSeen) || 0,
+      lastOkAt: Number(b.lastOkAt) || 0,
+      consecutiveFailures: Number(b.consecutiveFailures) || 0,
+      musicCandidate: b.musicCandidate === true,
+      autoReenabled: b.autoReenabled === true,
+      lastAutoReenabledAt: Number(b.lastAutoReenabledAt) || 0,
+      autoSkipped: Number(b.autoSkipped) || 0,
+      lateCompletions: Number(b.lateCompletions) || 0,
+      abandonedFailures: Number(b.abandonedFailures) || 0,
+      routes,
+    };
+  }
+
+  function collectStatsState() {
+    const sources = nullDict();
+    for (const [source, rt] of runtimes.entries()) {
+      if (!source || isForbiddenKey(source) || !rt || !rt.backends) continue;
+      const entries = [];
+      for (const [key, b] of rt.backends.entries()) {
+        if (!key || isForbiddenKey(key) || !shouldPersistBackend(b)) continue;
+        entries.push([key, snapshotBackend(b)]);
+      }
+      entries.sort((a, b) => ((b[1].lastSeen || b[1].lastOkAt || 0) - (a[1].lastSeen || a[1].lastOkAt || 0)) || String(a[0]).localeCompare(String(b[0])));
+      const table = nullDict();
+      let kept = 0;
+      for (const [key, snapshot] of entries) {
+        if (kept >= MAX_BACKENDS_PER_SOURCE) break;
+        table[key] = snapshot;
+        kept++;
+      }
+      if (kept) sources[source] = table;
+    }
+    return normalizeStatsState({ version: BACKEND_STATS_VERSION, updatedAt: now(), sources });
+  }
+
+  function writeStatsNow() {
+    if (persistTimer) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    const state = collectStatsState();
+    const hasEntries = Object.keys(state.sources).length > 0;
+    const fp = filesApi();
+    if (!hasEntries) {
+      let existing = '';
+      if (fp) { try { existing = fp.readText(BACKEND_STATS_FILE) || ''; } catch (_) { existing = ''; } }
+      else if (store && typeof store.get === 'function') { try { existing = store.get('backendStats'); } catch (_) { existing = null; } }
+      if (!existing) { statsDirty = false; return state; }
+    }
+    const text = JSON.stringify(state, null, 2);
+    try {
+      if (fp) {
+        fp.write(BACKEND_STATS_FILE, text);
+      } else if (store && typeof store.set === 'function') {
+        store.set('backendStats', state);
+      }
+    } catch (_) { /* 统计落盘失败不得影响请求/播放 */ }
+    statsDirty = false;
+    return state;
+  }
+
+  function schedulePersistStats() {
+    statsDirty = true;
+    if (statsDelay === 0) {
+      writeStatsNow();
+      return;
+    }
+    if (persistTimer) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      writeStatsNow();
+    }, statsDelay);
+    if (persistTimer && typeof persistTimer.unref === 'function') persistTimer.unref();
+  }
+
+  function flushStats() {
+    if (persistTimer || statsDirty) return writeStatsNow();
+    return collectStatsState();
+  }
+
   function runtimeSource(source) {
+    ensureHydrated();
     const name = String(source || '');
     let rt = runtimes.get(name);
     if (!rt) {
@@ -440,6 +933,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
   }
 
   function peekRuntime(source) {
+    ensureHydrated();
     return runtimes.get(String(source || '')) || null;
   }
 
@@ -522,6 +1016,12 @@ export function createBackendManager({ files = () => null, store = null, now = (
       lastError: rt.lastError || '',
       lastRequestOk: rt.lastRequestOk !== false,
       lastOkAt: rt.lastOkAt || 0,
+      lastSuccessAt: rt.lastOkAt || 0,
+      historical: rt.restored === true && !(Number(rt.liveCalls) > 0),
+      restored: rt.restored === true,
+      liveCalls: Number(rt.liveCalls) || 0,
+      policyUpdatedAt: rawPolicy && Number.isFinite(Number(rawPolicy.updatedAt)) ? Number(rawPolicy.updatedAt) : 0,
+      hasPolicy: Boolean(rawPolicy),
       musicCandidate: rt.musicCandidate === true,
       disabledProbeInFlight: Boolean(rt.disabledProbeInFlight),
       lastAutoReenabledAt: rt.lastAutoReenabledAt || 0,
@@ -564,6 +1064,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
   }
 
   function listAll(sourceNames = []) {
+    ensureHydrated();
     const names = new Set();
     for (const name of sourceNames) names.add(String(name));
     for (const name of runtimes.keys()) names.add(name);
@@ -591,6 +1092,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
   }
 
   function setPolicy(source, backendKey, patch = {}) {
+    ensureHydrated();
     const name = String(source || '').trim();
     const keyInput = String(backendKey || '').trim();
     if (!name) throw new Error('缺少音源名称');
@@ -668,6 +1170,8 @@ export function createBackendManager({ files = () => null, store = null, now = (
         }
       }
     }
+    if (resetStatsFlag) writeStatsNow();
+    else if (changed || resetCooldown || remove) schedulePersistStats();
     const listed = listSource(name);
     return listed.backends.find((b) => b.key === key) || null;
   }
@@ -678,6 +1182,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     if (!name || !keyInput) throw new Error('缺少音源名称或后端 key');
     const key = /^https?:\/\//i.test(keyInput) ? normalizeBackendKey('GET', keyInput) : keyInput;
     const updated = setPolicy(name, key, { enabled: true });
+    ensureHydrated();
     const rt = peekRuntime(name);
     const b = rt && rt.backends.get(key);
     if (b) {
@@ -701,6 +1206,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
           }
         }
       }
+      schedulePersistStats();
     }
     return updated;
   }
@@ -726,6 +1232,8 @@ export function createBackendManager({ files = () => null, store = null, now = (
     b.lastError = '';
     b.firstSeen = 0;
     b.lastSeen = 0;
+    b.restored = false;
+    b.liveCalls = 0;
     b.consecutiveFailures = 0;
     b.autoSkipped = 0;
     b.lateCompletions = 0;
@@ -748,6 +1256,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       for (const b of rt.backends.values()) resetRuntimeStats(b);
       rt.traces = [];
     }
+    writeStatsNow();
     return listSource(name);
   }
 
@@ -771,6 +1280,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
         clearAutoSkip(b);
       }
     }
+    schedulePersistStats();
     return listSource(name);
   }
 
@@ -828,6 +1338,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
   function removeSource(source) {
     const name = String(source || '').trim();
     if (!name) return;
+    ensureHydrated();
     sourceAllowlists.delete(name);
     const rt = runtimes.get(name);
     if (rt) {
@@ -848,6 +1359,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       }
       writePolicies(next);
     }
+    writeStatsNow();
   }
 
   function clearAll() {
@@ -857,7 +1369,9 @@ export function createBackendManager({ files = () => null, store = null, now = (
     }
     runtimes.clear();
     sourceAllowlists.clear();
+    statsHydrated = true;
     writePolicies(emptyPolicyState());
+    writeStatsNow();
   }
 
   function clearRuntime() {
@@ -867,6 +1381,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     }
     runtimes.clear();
     sourceAllowlists.clear();
+    statsHydrated = true;
   }
 
   // ---- trace / 上下文关联 ----
@@ -1090,6 +1605,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       rt.traces.push(trace);
       if (rt.traces.length > MAX_TRACE_HISTORY) rt.traces.splice(0, rt.traces.length - MAX_TRACE_HISTORY);
     }
+    schedulePersistStats();
     return trace;
   }
 
@@ -1173,8 +1689,10 @@ export function createBackendManager({ files = () => null, store = null, now = (
     const trace = givenTrace || traceForRequest(name) || null;
     if (!b.firstSeen) b.firstSeen = current;
     b.lastSeen = current;
+    if (b.restored) b.liveCalls = (Number(b.liveCalls) || 0) + 1;
     if (!b.musicCandidate && isMusicCandidateKey(key, url)) b.musicCandidate = true;
     b.calls++;
+    schedulePersistStats();
     const record = {
       backendKey: key,
       method: verb,
@@ -1219,6 +1737,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     }
     const block = (message, code) => {
       b.blocked++;
+      schedulePersistStats();
       record.blocked = true;
       record.finished = true;
       record.finishedAt = now();
@@ -1452,6 +1971,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     }
     b.inFlight = Math.max(0, b.inFlight - 1);
     pumpBackend(b);
+    schedulePersistStats();
   }
 
   function summarizeTrace(trace) {
@@ -1529,6 +2049,13 @@ export function createBackendManager({ files = () => null, store = null, now = (
     listAll,
     observedBackendCount,
     abandonedFailureCount,
+    listSharedBackends(sourceNames = []) {
+      return summarizeSharedBackends(listAll(sourceNames));
+    },
+    summarizeSharedBackends(sourceNames = []) {
+      return summarizeSharedBackends(listAll(sourceNames));
+    },
+    flushStats,
     setPolicy,
     resetStats,
     resetAllCooldowns,
@@ -1553,5 +2080,6 @@ export function createBackendManager({ files = () => null, store = null, now = (
     // 辅助（测试/调试）
     version: BACKENDS_VERSION,
     file: BACKENDS_FILE,
+    statsFile: BACKEND_STATS_FILE,
   };
 }

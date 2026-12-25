@@ -13,7 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { installHost } from './host-shim.mjs';
 import { manualCommand, planTerminalWindow } from './logcmd.mjs';
 import { createSourceManager } from './sources.mjs';
-import { bulkBackendAction, bulkAllBackendAction, validateEvaluationBackends } from './backends.mjs';
+import { bulkBackendAction, bulkSharedBackendsAction, bulkAllBackendAction, validateEvaluationBackends, CROSS_SOURCE_BULK_ACTIONS, normalizeCrossSourceBulkAction } from './backends.mjs';
+import { summarizeSharedBackends } from '../shared/lx-backends.js';
 import { withRemoved } from '../shared/accounts.js';
 import { normalizeQualityMode } from '../shared/audio-probe.js';
 import { unmaskText } from '../shared/unmask.js';
@@ -726,6 +727,23 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (url.pathname === '/api/sources/backends/shared' && req.method === 'GET') {
+      try {
+        const api = await pluginApi();
+        let backends = [];
+        if (typeof api.listSharedBackends === 'function') {
+          backends = api.listSharedBackends() || [];
+        } else if (typeof api.listSourceBackends === 'function') {
+          backends = summarizeSharedBackends(api.listSourceBackends() || []);
+        } else {
+          return json(res, 400, { error: '当前插件版本不支持动态后端管理' });
+        }
+        return json(res, 200, { ok: true, backends: Array.isArray(backends) ? backends : [] });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
     if (url.pathname === '/api/sources/backends' && req.method === 'POST') {
       const body = (await readBody(req)) || {};
       const name = String(body.name || '').trim();
@@ -795,6 +813,27 @@ const server = http.createServer(async (req, res) => {
       const body = (await readBody(req)) || {};
       const name = String(body.name || '').trim();
       const action = String(body.action || '').trim().toLowerCase();
+      const scope = String(body.scope || '').trim().toLowerCase();
+      if (scope === 'all-sources') {
+        const normalizedAction = normalizeCrossSourceBulkAction(action);
+        if (!CROSS_SOURCE_BULK_ACTIONS.includes(normalizedAction)) {
+          return json(res, 400, { error: '不支持的跨源批量操作' });
+        }
+        try {
+          const api = await pluginApi();
+          const result = bulkSharedBackendsAction(api, { action: normalizedAction, keys: body.keys, backendKeys: body.backendKeys });
+          if (result.changed) {
+            log('跨源批量后端操作「' + normalizedAction + '」：' + result.changedSources + ' 个音源 / ' + result.changed + ' 处，keys：' + result.keys.slice(0, 4).join('、'));
+          }
+          const state = await sourceManager.getState();
+          if (!result.ok) {
+            return json(res, 400, { ...result, error: '部分后端操作失败（已成功 ' + result.changed + ' 处）', state });
+          }
+          return json(res, 200, { ...result, state });
+        } catch (e) {
+          return json(res, 400, { error: e && e.message ? e.message : String(e) });
+        }
+      }
       if (!name) return json(res, 400, { error: '缺少音源名称' });
       if (!['disable-zero-ok', 'enable-all', 'enable', 'disable'].includes(action)) {
         return json(res, 400, { error: '不支持的批量操作' });

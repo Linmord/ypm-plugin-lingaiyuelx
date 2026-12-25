@@ -3035,6 +3035,10 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
       else if (h.status === 'healthy') summary.healthy++;
       else summary.unchecked++;
     }
+    let sharedBackends = [];
+    try {
+      if (typeof api.listSharedBackends === 'function') sharedBackends = api.listSharedBackends() || [];
+    } catch (_) { /* 旧插件没有跨源汇总接口或调用失败时保持空列表 */ }
     const configuredCustom = normalizeCustomRepoList(sub.customRepos);
     const rawRepoStates = Array.isArray(sub.repos) && sub.repos.length
       ? sub.repos
@@ -3063,6 +3067,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     ];
     return {
       scripts: merged,
+      sharedBackends: Array.isArray(sharedBackends) ? sharedBackends : [],
       subscription: {
         repo: repoStates.length ? repoStates.map((item) => item.id || item.repo).join(' + ') : sub.repo,
         branch: sub.branch || SUBSCRIPTION_REPOS[0].branch,

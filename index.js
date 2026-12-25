@@ -1693,6 +1693,10 @@ export function clearSources() {
 export function listSourceBackends(name) {
   return luoxue.listSourceBackends(name);
 }
+
+export function listSharedBackends() {
+  return luoxue.listSharedBackends();
+}
 export function setSourceBackendPolicy(nameOrObj, backendKey, patch) {
   return luoxue.setSourceBackendPolicy(nameOrObj, backendKey, patch);
 }
