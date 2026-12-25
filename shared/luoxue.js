@@ -1721,18 +1721,34 @@ async function readyScripts(deadline) {
   return sortedLoaded();
 }
 
-function pickQuality(supported, requested) {
+/**
+ * 同一 core 档位的候选类型序列：用户/步骤请求的目标类型优先，其次同档位其它别名
+ * （按 QUALITY_ORDER 从高到低），例如 flac 失败后可回退 flac24bit，反向亦然。
+ * 无损档默认只返回无损类别名，不混入 320k/128k；调用方需要旧式跨档兜底时显式关闭 strictLossless。
+ */
+function pickQualityCandidates(supported, requested, options = {}) {
   const values = Array.isArray(supported) ? supported.map(String) : [];
-  if (!values.length || values.includes(requested)) return requested;
+  if (!values.length) return [requested];
+  const out = [];
+  const add = (value) => {
+    const text = String(value ?? '');
+    if (text && !out.includes(text)) out.push(text);
+  };
+  if (values.includes(requested)) add(requested);
   const wantedCore = normalizeCoreQuality(requested);
   if (wantedCore) {
     const sameTier = values
       .filter((value) => normalizeCoreQuality(value) === wantedCore)
-      .sort((a, b) => QUALITY_ORDER.indexOf(a) - QUALITY_ORDER.indexOf(b));
-    if (sameTier.length) return sameTier[0];
+      .sort((a, b) => QUALITY_ORDER.indexOf(b) - QUALITY_ORDER.indexOf(a));
+    for (const value of sameTier) add(value);
+    if (wantedCore === 'flac' && options.strictLossless !== false) return out;
+    if (out.length) return out;
+  } else if (out.length) {
+    return out;
   }
-  if (requested === 'flac24bit' && values.includes('hires')) return 'hires';
-  if (requested === 'hires' && values.includes('flac24bit')) return 'flac24bit';
+  // 旧式跨档兜底：仅用于非无损档或明确允许跨档的自动回落候选
+  if (requested === 'flac24bit' && values.includes('hires')) return ['hires'];
+  if (requested === 'hires' && values.includes('flac24bit')) return ['flac24bit'];
   const requestAt = QUALITY_ORDER.indexOf(requested);
   if (requestAt >= 0) {
     const lower = values
@@ -1741,13 +1757,17 @@ function pickQuality(supported, requested) {
         return at >= 0 && at <= requestAt;
       })
       .sort((a, b) => QUALITY_ORDER.indexOf(b) - QUALITY_ORDER.indexOf(a));
-    if (lower.length) return lower[0];
+    if (lower.length) return [lower[0]];
     const higher = values
       .filter((q) => QUALITY_ORDER.indexOf(q) > requestAt)
       .sort((a, b) => QUALITY_ORDER.indexOf(a) - QUALITY_ORDER.indexOf(b));
-    if (higher.length) return higher[0];
+    if (higher.length) return [higher[0]];
   }
-  return values[0];
+  return [values[0]];
+}
+
+function pickQuality(supported, requested, options = {}) {
+  return pickQualityCandidates(supported, requested, options)[0] || requested;
 }
 
 function effectiveSourceType(type, url) {
@@ -2338,11 +2358,16 @@ function routeTableScriptNames(health) {
  * 路由候选：优先按控制台实测路由表排序，表内只包含可用源；
  * 旧版无 routeTable 的健康表回退到用户顺序 + 能力过滤。
  */
-function collectSequentialCandidates(scripts, health, source, requestedQuality) {
+function collectSequentialCandidates(scripts, health, source, requestedQuality, options = {}) {
   const primary = [];
   const aggregate = [];
   const skipped = [];
   const eligible = new Map();
+  const makeEntry = (script, cap) => {
+    const types = pickQualityCandidates(script.qualities?.[source], requestedQuality, options);
+    if (!types.length) return null;
+    return { script, type: types[0], types, cap };
+  };
   for (const script of scripts) {
     if (!script || script.managed) continue;
     if (!Array.isArray(script.sources) || !script.sources.includes(source)) continue;
@@ -2373,11 +2398,11 @@ function collectSequentialCandidates(scripts, health, source, requestedQuality) 
         reason: '',
         cell: row,
       };
-      const entry = {
-        script,
-        type: pickQuality(script.qualities?.[source], requestedQuality),
-        cap,
-      };
+      const entry = makeEntry(script, cap);
+      if (!entry) {
+        skipped.push({ name, state: 'incapable', reason: '脚本不支持该档位' });
+        continue;
+      }
       if (script.multiBackend) aggregate.push(entry);
       else primary.push(entry);
     }
@@ -2405,11 +2430,11 @@ function collectSequentialCandidates(scripts, health, source, requestedQuality) 
       skipped.push({ name: script.name, state: cap.state, reason: cap.reason || '路由表判定不可用' });
       continue;
     }
-    const entry = {
-      script,
-      type: pickQuality(script.qualities?.[source], requestedQuality),
-      cap,
-    };
+    const entry = makeEntry(script, cap);
+    if (!entry) {
+      skipped.push({ name: script.name, state: 'incapable', reason: '脚本不支持该档位' });
+      continue;
+    }
     if (script.multiBackend) aggregate.push(entry);
     else primary.push(entry);
   }
@@ -2419,7 +2444,7 @@ function collectSequentialCandidates(scripts, health, source, requestedQuality) 
 function collectPassedTiers(scripts, health, source) {
   const result = {};
   for (const tier of ['128k', '320k', 'flac']) {
-    const plan = collectSequentialCandidates(scripts, health, source, tier);
+    const plan = collectSequentialCandidates(scripts, health, source, tier, { strictLossless: true });
     const entries = plan.runnable.filter((entry) => {
       const cap = entry && entry.cap;
       if (!cap) return false;
@@ -2599,7 +2624,8 @@ export async function getLoadedSources() {
         if (entry.blockedBy && entry.blockedBy.length > 0) {
           return Promise.reject(new Error('内嵌子源「' + entry.blockedBy.join('、') + '」已禁用，已自动跳过'));
         }
-        const type = pickQuality(entry.qualities?.[source], requestedQuality);
+        const types = pickQualityCandidates(entry.qualities?.[source], requestedQuality);
+        const candidates = types.length ? types : [requestedQuality];
         let latestTrace = null;
         const requestOptions = { ...(options || {}) };
         const originalOnTrace = typeof requestOptions.onTrace === 'function' ? requestOptions.onTrace : null;
@@ -2609,20 +2635,30 @@ export async function getLoadedSources() {
             try { originalOnTrace(latestTrace); } catch (_) { /* ignore */ }
           }
         };
-        return Promise.resolve()
-          .then(() => entry.handler({
-            action: 'musicUrl',
-            source,
-            info: { type, musicInfo },
-          }, requestOptions))
-          .then((rawUrl) => {
-            const url = unwrapMaskedUrl(rawUrl);
-            return {
-              url,
-              type: effectiveSourceType(type, url),
-              ...(latestTrace ? { backendTrace: latestTrace } : {}),
-            };
-          });
+        const tryType = (index) => {
+          const type = candidates[index];
+          latestTrace = null;
+          return Promise.resolve()
+            .then(() => entry.handler({
+              action: 'musicUrl',
+              source,
+              info: { type, musicInfo },
+            }, requestOptions))
+            .then((rawUrl) => {
+              const url = unwrapMaskedUrl(rawUrl);
+              const valid = typeof url === 'string' && /^https?:\/\//i.test(url);
+              if (!valid && index + 1 < candidates.length) return tryType(index + 1);
+              return {
+                url,
+                type: effectiveSourceType(type, url),
+                ...(latestTrace ? { backendTrace: latestTrace } : {}),
+              };
+            }, (err) => {
+              if (index + 1 < candidates.length) return tryType(index + 1);
+              throw err;
+            });
+        };
+        return tryType(0);
       },
     };
   });
@@ -2800,6 +2836,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   let attempted = 0;
   let skipped = 0;
   const tried = new Set();
+  const tierOrder = ['flac', '320k', '128k'];
 
   const finishResolve = async (hit, note = '') => {
     console.warn('[luoxue] 取址完成：使用「' + hit.from + '」(' + qualityLabel(hit.type) + ')' +
@@ -2908,6 +2945,19 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     return { status: 'below' };
   };
 
+  const attemptEntry = async (entry, targetQuality, phaseNote = '', options = {}) => {
+    const types = Array.isArray(entry.types) && entry.types.length ? entry.types : [entry.type];
+    let lastResult = { status: 'failed' };
+    for (const type of types) {
+      if (deadline - Date.now() < 1000) return { status: 'budget' };
+      if (tried.has(entry.script.name + '\u0000' + type)) continue;
+      const result = await attemptOne({ ...entry, type }, targetQuality, phaseNote, options);
+      lastResult = result;
+      if (result.status === 'hit' || result.status === 'budget') return result;
+    }
+    return lastResult;
+  };
+
   const selection = readSourceSelection();
   if (selection.mode === 'manual') {
     const candidates = scripts.filter((script) => script && !script.managed);
@@ -2927,20 +2977,24 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
       return null;
     }
     const supported = Array.isArray(script.qualities?.[source]) ? script.qualities[source] : [];
-    const tierOrder = ['flac', '320k', '128k'];
     const attempts = autoMode
       ? tierOrder
           .filter((tier) => !supported.length || supported.some((value) => normalizeCoreQuality(value) === tier))
-          .map((tier) => ({ tier, type: pickQuality(supported, tier) }))
-      : [{ tier: requested, type: pickQuality(supported, requested) }];
+          .flatMap((tier) => {
+            const types = pickQualityCandidates(supported, tier, { strictLossless: true });
+            return (types.length ? types : [tier]).map((type) => ({ tier, type }));
+          })
+      : pickQualityCandidates(supported, requested, { strictLossless: true })
+          .map((type) => ({ tier: requested, type }));
     if (autoMode && !attempts.length) {
       for (const tier of tierOrder) attempts.push({ tier, type: tier });
     }
+    const planTiers = [...new Set(attempts.map((step) => step.tier))];
     if (autoMode && !playerRuntime) {
-      deadline = Math.max(deadline, Date.now() + attempts.length * TIMEOUT);
+      deadline = Math.max(deadline, Date.now() + Math.max(1, planTiers.length) * TIMEOUT);
     }
     const planLabel = autoMode
-      ? '自动音质依次尝试 ' + attempts.map((step) => qualityLabel(step.tier)).join(' → ')
+      ? '自动音质依次尝试 ' + planTiers.map((tier) => qualityLabel(tier)).join(' → ')
       : '固定档位 ' + qualityLabel(requested) + ' 不降级';
     console.warn('[luoxue] 接入方式「指定」：只尝试「' + script.name + '」(' + source + ' · ' + planLabel + ')');
     let lastAttempted = '';
@@ -2992,9 +3046,9 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
           group.entries.map((entry) => entry.script.name).join(' → ') + '）');
         for (const entry of group.entries) {
           if (deadline - Date.now() < 1000) break;
-          if (tried.has(entry.script.name + '\u0000' + entry.type)) continue;
-          const result = await attemptOne(entry, group.tier, group.label + '·' + qualityLabel(group.tier));
+          const result = await attemptEntry(entry, group.tier, group.label + '·' + qualityLabel(group.tier));
           if (result.status === 'hit') return finishResolve(result.hit, group.label + '·' + qualityLabel(group.tier));
+          if (result.status === 'budget') break;
         }
         if (deadline - Date.now() < 1000) break;
         console.warn('[luoxue] 自动回落：' + group.label + '未命中' + (i + 1 < groups.length ? '，继续下一组' : ''));
@@ -3002,16 +3056,22 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     } else {
       // 没有任何 ok 路由（从未在控制台检查、或路由表未收录该平台）时不要空手返回：
       // 按用户顺序逐个尝试已加载音源，自动档接受实际可达档位。健康表传 null 表示不按路由过滤。
-      const fallbackPlan = collectSequentialCandidates(scripts, null, source, requested);
-      if (fallbackPlan.runnable.length) {
+      const fallbackTiers = tierOrder.map((tier) => ({
+        tier,
+        plan: collectSequentialCandidates(scripts, null, source, tier, { strictLossless: true }),
+      }));
+      const fallbackCount = fallbackTiers.reduce((sum, item) => sum + item.plan.runnable.length, 0);
+      if (fallbackCount) {
         console.warn('[luoxue] 自动模式无可用路由（' + (health ? '路由表未收录该平台' : '尚未检查音源') +
-          '），回落按用户顺序尝试 ' + fallbackPlan.runnable.length + ' 个音源（' +
-          fallbackPlan.runnable.map((entry) => entry.script.name).join(' → ') + '）');
-        for (const entry of fallbackPlan.runnable) {
+          '），回落按用户顺序逐档尝试（无损别名 → 320k → 128k）');
+        for (const { tier, plan: fallbackPlan } of fallbackTiers) {
+          for (const entry of fallbackPlan.runnable) {
+            if (deadline - Date.now() < 1000) break;
+            const result = await attemptEntry(entry, tier, '无路由顺序尝试', { acceptBelow: true });
+            if (result.status === 'hit') return finishResolve(result.hit, '无路由顺序尝试 · ' + qualityLabel(result.hit.type));
+            if (result.status === 'budget') break;
+          }
           if (deadline - Date.now() < 1000) break;
-          if (tried.has(entry.script.name + '\u0000' + entry.type)) continue;
-          const result = await attemptOne(entry, requested, '无路由顺序尝试', { acceptBelow: true });
-          if (result.status === 'hit') return finishResolve(result.hit, '无路由顺序尝试 · ' + qualityLabel(result.hit.type));
         }
         if (!lastErrorText) lastErrorText = '自动模式无可用路由，已按顺序尝试全部音源仍未命中';
       } else {
@@ -3025,7 +3085,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     return null;
   }
 
-  const plan = collectSequentialCandidates(scripts, health, source, routeTier);
+  const plan = collectSequentialCandidates(scripts, health, source, requested, { strictLossless: true });
   skipped = plan.skipped.length;
   for (const item of plan.skipped) {
     console.warn('[luoxue] 路由表跳过「' + item.name + '」(' + source + ' ' + qualityLabel(requested) + '): ' + item.reason);
@@ -3034,23 +3094,23 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     plan.runnable.length + ' 个' + (plan.runnable.length ? '（' + plan.runnable.map((entry) => entry.script.name).join(' → ') + '）' : ''));
   for (const entry of plan.runnable) {
     if (deadline - Date.now() < 1000) break;
-    if (tried.has(entry.script.name + '\u0000' + entry.type)) continue;
-    const result = await attemptOne(entry, requested, '固定 ' + qualityLabel(requested) + ' 不降级');
+    const result = await attemptEntry(entry, requested, '固定 ' + qualityLabel(requested) + ' 不降级');
     if (result.status === 'hit') {
       return finishResolve(result.hit, '固定 ' + qualityLabel(requested) + ' 不降级');
     }
+    if (result.status === 'budget') break;
   }
   if (!plan.runnable.length) {
     // 固定档同样不能因路由表为空直接空手：顺序尝试全部音源，但仍按实际档位校验，不降级语义不变
-    const fallbackPlan = collectSequentialCandidates(scripts, null, source, routeTier);
+    const fallbackPlan = collectSequentialCandidates(scripts, null, source, requested, { strictLossless: true });
     if (fallbackPlan.runnable.length) {
       console.warn('[luoxue] 固定档位路由表为空，回落按用户顺序尝试 ' + fallbackPlan.runnable.length +
         ' 个音源（仍校验实际档位）：' + fallbackPlan.runnable.map((entry) => entry.script.name).join(' → '));
       for (const entry of fallbackPlan.runnable) {
         if (deadline - Date.now() < 1000) break;
-        if (tried.has(entry.script.name + '\u0000' + entry.type)) continue;
-        const result = await attemptOne(entry, requested, '无路由顺序尝试');
+        const result = await attemptEntry(entry, requested, '无路由顺序尝试');
         if (result.status === 'hit') return finishResolve(result.hit, '无路由顺序尝试 · ' + qualityLabel(requested));
+        if (result.status === 'budget') break;
       }
       if (!lastErrorText) lastErrorText = '固定档位无可用路由，已按顺序尝试全部音源仍未达标';
     }
@@ -3188,8 +3248,10 @@ function pickAutoCheckJob(entries) {
 async function runAutoCheckJob({ entry, platform, quality }) {
   const startedAt = Date.now();
   const sample = AUTO_SAMPLES[platform];
-  const pickedType = pickQuality(entry.qualities && entry.qualities[platform], quality);
-  const failCell = (state, reason, extra = {}) => ({
+  const candidates = pickQualityCandidates(entry.qualities && entry.qualities[platform], quality);
+  const types = candidates.length ? candidates : [quality];
+  const overallDeadline = startedAt + TIMEOUT + PREFLIGHT_TIMEOUT;
+  const failCell = (pickedType, state, reason, extra = {}) => ({
     ok: false,
     usable: false,
     confirmed: false,
@@ -3204,71 +3266,91 @@ async function runAutoCheckJob({ entry, platform, quality }) {
     error: reason,
     ...extra,
   });
-  let cell;
-  const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  try {
-    const rawUrl = await withTimeout(
-      Promise.resolve().then(() => entry.handler({
-        action: 'musicUrl',
-        source: platform,
-        info: { type: pickedType, musicInfo: sample.info },
-      }, controller ? { signal: controller.signal } : undefined)),
-      TIMEOUT,
-    );
-    const url = unwrapMaskedUrl(rawUrl);
-    if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
-      cell = failCell('unverified', '未返回播放地址');
-    } else {
-      const probe = await probePlaybackUrl(url, PREFLIGHT_TIMEOUT, {
-        durationSec: sample.info.duration,
-        quality,
-        claimedType: pickedType,
-      });
-      if (probe.ok) {
-        const actualType = probe.actualType || effectiveSourceType(pickedType, url) || pickedType;
-        const actualRank = qualityRank(actualType);
-        const targetRank = qualityRank(quality);
-        const satisfies = probe.qualitySatisfied !== false &&
-          (targetRank < 0 || (actualRank >= 0 && actualRank >= targetRank));
-        const common = {
-          requestedQuality: quality,
-          pickedQuality: pickedType,
-          actualType,
-          actualLabel: probe.actualLabel || '',
-          quality: actualType,
-          confirmed: actualRank >= 0,
-          httpStatus: probe.httpStatus || 0,
-          contentType: probe.contentType || '',
-          host: probe.host || '',
-          ...(probe.totalBytes > 0 ? { totalBytes: probe.totalBytes } : {}),
-          ...(probe.audioSeconds > 0 ? { audioSeconds: probe.audioSeconds } : {}),
-        };
-        cell = satisfies
-          ? { ok: true, usable: true, state: 'ok', status: 'ok', reason: '', error: '', ...common }
-          : {
-            ok: false,
-            usable: false,
-            state: 'incapable',
-            status: 'quality_mismatch',
-            reason: probe.qualityReason || ('实际为 ' + (probe.actualLabel || actualType) + '，低于请求的 ' + qualityLabel(quality)),
-            error: probe.qualityReason || '',
-            ...common,
-          };
+  const cellScore = (item) => {
+    if (!item) return -1;
+    if (item.ok) return 4;
+    if (item.state === 'incapable') return 3;
+    if (item.state === 'timeout') return 2;
+    if (item.confirmed) return 1;
+    return 0;
+  };
+  let cell = null;
+  let lastPicked = types[0] || quality;
+  for (let index = 0; index < types.length; index++) {
+    const pickedType = types[index];
+    lastPicked = pickedType;
+    const remaining = overallDeadline - Date.now();
+    if (index > 0 && remaining < 200) break;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    let attemptCell;
+    try {
+      const rawUrl = await withTimeout(
+        Promise.resolve().then(() => entry.handler({
+          action: 'musicUrl',
+          source: platform,
+          info: { type: pickedType, musicInfo: sample.info },
+        }, controller ? { signal: controller.signal } : undefined)),
+        Math.min(TIMEOUT, Math.max(100, remaining)),
+      );
+      const url = unwrapMaskedUrl(rawUrl);
+      if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
+        attemptCell = failCell(pickedType, 'unverified', '未返回播放地址');
       } else {
-        cell = failCell(probe.trial ? 'incapable' : 'unverified', probe.error || '播放地址不可用', {
-          httpStatus: probe.httpStatus || 0,
-          contentType: probe.contentType || '',
-          host: probe.host || '',
+        const probeLeft = overallDeadline - Date.now();
+        const probe = await probePlaybackUrl(url, Math.min(PREFLIGHT_TIMEOUT, Math.max(100, probeLeft)), {
+          durationSec: sample.info.duration,
+          quality,
+          claimedType: pickedType,
         });
+        if (probe.ok) {
+          const actualType = probe.actualType || effectiveSourceType(pickedType, url) || pickedType;
+          const actualRank = qualityRank(actualType);
+          const targetRank = qualityRank(quality);
+          const satisfies = probe.qualitySatisfied !== false &&
+            (targetRank < 0 || (actualRank >= 0 && actualRank >= targetRank));
+          const common = {
+            requestedQuality: quality,
+            pickedQuality: pickedType,
+            actualType,
+            actualLabel: probe.actualLabel || '',
+            quality: actualType,
+            confirmed: actualRank >= 0,
+            httpStatus: probe.httpStatus || 0,
+            contentType: probe.contentType || '',
+            host: probe.host || '',
+            ...(probe.totalBytes > 0 ? { totalBytes: probe.totalBytes } : {}),
+            ...(probe.audioSeconds > 0 ? { audioSeconds: probe.audioSeconds } : {}),
+          };
+          attemptCell = satisfies
+            ? { ok: true, usable: true, state: 'ok', status: 'ok', reason: '', error: '', ...common }
+            : {
+              ok: false,
+              usable: false,
+              state: 'incapable',
+              status: 'quality_mismatch',
+              reason: probe.qualityReason || ('实际为 ' + (probe.actualLabel || actualType) + '，低于请求的 ' + qualityLabel(quality)),
+              error: probe.qualityReason || '',
+              ...common,
+            };
+        } else {
+          attemptCell = failCell(pickedType, probe.trial ? 'incapable' : 'unverified', probe.error || '播放地址不可用', {
+            httpStatus: probe.httpStatus || 0,
+            contentType: probe.contentType || '',
+            host: probe.host || '',
+          });
+        }
       }
+    } catch (e) {
+      const message = cleanErrorText(e);
+      if (controller && /超时|timeout|timed out/i.test(message)) {
+        try { controller.abort(e); } catch (_) { /* 已放弃 */ }
+      }
+      attemptCell = failCell(pickedType, /超时|timeout/i.test(message) ? 'timeout' : 'unverified', message);
     }
-  } catch (e) {
-    const message = cleanErrorText(e);
-    if (controller && /超时|timeout|timed out/i.test(message)) {
-      try { controller.abort(e); } catch (_) { /* 已放弃 */ }
-    }
-    cell = failCell(/超时|timeout/i.test(message) ? 'timeout' : 'unverified', message);
+    if (!cell || cellScore(attemptCell) >= cellScore(cell)) cell = attemptCell;
+    if (cell.ok) break;
   }
+  if (!cell) cell = failCell(lastPicked, 'unverified', '检查超时');
   cell.elapsedMs = Date.now() - startedAt;
   cell.checkedAt = Date.now();
   cell.testSong = sample.title;
