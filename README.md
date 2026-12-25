@@ -65,7 +65,7 @@
 
 ### 洛雪音源
 
-- 内置订阅：[liuyunss/LX-source](https://github.com/liuyunss/LX-source)、[pdone/lx-music-source](https://github.com/pdone/lx-music-source)、[dialen2/lx-music-source](https://github.com/dialen2/lx-music-source)、[Miao-moe/Lumen-Music-Source](https://github.com/Miao-moe/Lumen-Music-Source)。
+- 内置订阅：[liuyunss/LX-source](https://github.com/liuyunss/LX-source)、[pdone/lx-music-source](https://github.com/pdone/lx-music-source)、[dialen2/lx-music-source](https://github.com/dialen2/lx-music-source)、[Miao-moe/Lumen-Music-Source](https://github.com/Miao-moe/Lumen-Music-Source)、[hebijunge/musicfree-plugins](https://github.com/hebijunge/musicfree-plugins)（六源合一，直连 `plugins/lx.plugin.js`）。
 - 支持自定义 GitHub 仓库、raw / jsDelivr 脚本直链和本地 lx-music 脚本；控制台可按平台 × 档位实测真实格式与速度。
 - 订阅每 6 小时静默同步，不自动执行健康检查；需要时在控制台手动「同步并检查」或「立即检查」。
 - 受上游收紧影响，公益 QQ（TX）源可能分时段开放或限流，建议优先网易云资源，或在控制台指定可靠音源。

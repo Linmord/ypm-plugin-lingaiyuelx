@@ -964,6 +964,8 @@ const OFFICIAL_ACCOUNT_FAILURE_TTL_MS = 60 * 1000;
 const OFFICIAL_ACCOUNT_FAILURE_LIMIT = 400;
 const officialAccountFailures = new Map();
 const inFlightStreams = new Map();
+const STREAM_RETRY_BACKOFF_MS = 400;
+const STREAM_RETRY_GRACE_MS = 5000;
 const STREAM_INFLIGHT_LIMIT = 64;
 
 function officialAccountFailureKey(label, params, account) {
@@ -1176,7 +1178,9 @@ function orderedTryAccounts(accounts, preferredId) {
   return [accounts[at], ...accounts.slice(0, at), ...accounts.slice(at + 1)];
 }
 
-async function tryStreamAccounts(api, params, accounts, deadline, preferredId = '', label = '') {
+async function tryStreamAccounts(api, params, accounts, deadline, preferredId = '', label = '', options = {}) {
+  const bypassFailureCache = options.bypassFailureCache === true;
+  const prefetch = options.prefetch === true;
   const ordered = orderedTryAccounts(accounts, preferredId);
   let firstError = null;
   let unavailableError = null;
@@ -1187,12 +1191,17 @@ async function tryStreamAccounts(api, params, accounts, deadline, preferredId = 
     const failureKey = officialAccountFailureKey(label, params, account);
     const recentFailure = recentOfficialAccountFailure(failureKey);
     if (recentFailure) {
-      const skipped = officialAccountSkipError(recentFailure);
-      if (!firstError) firstError = skipped;
-      if (!unavailableError && skipped.code === 'unavailable') unavailableError = skipped;
-      console.warn('[official-bridge] auto ' + label + ' 跳过刚失败的账号：第 ' + (index + 1) + '/' + ordered.length +
-        ' 个（' + skipped.code + '）');
-      continue;
+      if (bypassFailureCache) {
+        // live 播放重试：绕过该曲刚失败账号缓存，允许重新尝试官方链路
+        officialAccountFailures.delete(failureKey);
+      } else {
+        const skipped = officialAccountSkipError(recentFailure);
+        if (!firstError) firstError = skipped;
+        if (!unavailableError && skipped.code === 'unavailable') unavailableError = skipped;
+        console.warn('[official-bridge] auto ' + label + ' 跳过刚失败的账号：第 ' + (index + 1) + '/' + ordered.length +
+          ' 个（' + skipped.code + '）');
+        continue;
+      }
     }
     attempts++;
     const attemptDeadline = Math.min(deadline, Date.now() + OFFICIAL_ACCOUNT_ATTEMPT_MS);
@@ -1203,7 +1212,7 @@ async function tryStreamAccounts(api, params, accounts, deadline, preferredId = 
       const result = await api.stream(payload);
       return { result, account, position: index + 1, attempts, error: null, unavailableError };
     } catch (e) {
-      rememberOfficialAccountFailure(failureKey, e);
+      if (!prefetch) rememberOfficialAccountFailure(failureKey, e);
       if (!firstError) firstError = e;
       if (!unavailableError && e?.code === 'unavailable') unavailableError = e;
       console.warn('[official-bridge] auto ' + label + ' 第 ' + (index + 1) + '/' + ordered.length + ' 个账号失败：' + (e?.code || 'failed'));
@@ -1213,8 +1222,9 @@ async function tryStreamAccounts(api, params, accounts, deadline, preferredId = 
   return { result: null, account: null, position: 0, attempts, error: firstError, unavailableError };
 }
 
-async function tryAutoOfficial({ provider, id, quality, deadline, noticeId }) {
+async function tryAutoOfficial({ provider, id, quality, deadline, noticeId, prefetch = false, bypassFailureCache = false }) {
   const target = otherProvider(provider);
+  const accountOptions = { prefetch, bypassFailureCache };
   const reserve = enabled() ? Math.min(deadline, Date.now() + OFFICIAL_AUTO_BUDGET_MS) : deadline;
   let firstError = null;
   let unavailableError = null;
@@ -1227,6 +1237,7 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId }) {
     reserve,
     '',
     provider,
+    accountOptions,
   );
   if (sourceTry.result) {
     const usedAlternateAccount = sourceTry.account
@@ -1268,6 +1279,7 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId }) {
         reserve,
         cached.accountId,
         target,
+        accountOptions,
       );
       if (cachedTry.result) {
         rememberOfficialMatch(cacheKey, cached.targetId, cachedTry.account?.id || '');
@@ -1321,6 +1333,7 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId }) {
       reserve,
       '',
       target,
+      accountOptions,
     );
     if (targetTry.result) {
       rememberOfficialMatch(cacheKey, match.id, targetTry.account?.id || '');
@@ -1428,17 +1441,45 @@ function recentStreamResult(key) {
   return cloneStreamResult(entry.result);
 }
 
+async function streamNoticeLive(value, silent) {
+  if (silent) return false;
+  try {
+    if (typeof host === 'undefined' || !host.player || typeof host.player.current !== 'function') return false;
+    const state = await host.player.current();
+    const current = state && state.track && state.track.id;
+    if (current == null) return false;
+    return sameNoticeTrack(String(current), String(value ?? ''));
+  } catch (_) {
+    return false;
+  }
+}
+
+function streamRetryableError(err, id) {
+  if (String(id || '').startsWith('podcast-program:')) return false;
+  const code = String((err && err.code) || '');
+  if (code === 'signIn' || code === 'unsupported') return false;
+  if (code === 'unavailable' || code === 'failed' || code === 'timeout' || code === 'network') return true;
+  const message = String((err && err.message) || err || '');
+  return /超时|timeout|timed out|network|网络|all backends failed|取址失败|未找到可播|无可用|未返回/.test(message);
+}
+
+function sleepStreamRetry(ms) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+}
+
 export async function stream({ id: value, quality = 'high', reuse = false, silent = false } = {}) {
   const key = streamCacheKey(value, quality);
   if (reuse) {
     const cached = recentStreamResult(key);
     if (cached) return cached;
   }
-  const flightKey = key + (silent ? '|silent' : '');
+  // 预取与现场播放分开在途：live 请求不合并预取失败结果，且只有 live 才走现场重试
+  const live = await streamNoticeLive(value, silent);
+  const flightKey = key + (silent ? '|silent' : '') + (live ? '|live' : '|prefetch');
   const running = inFlightStreams.get(flightKey);
   if (running) return running.then(cloneStreamResult);
   let shared;
-  shared = streamOnce({ id: value, quality, silent }).then((result) => {
+  shared = streamOnce({ id: value, quality, silent, live }).then((result) => {
     rememberRecentStream(key, result);
     return result;
   }).finally(() => {
@@ -1456,135 +1497,154 @@ export async function stream({ id: value, quality = 'high', reuse = false, silen
 /**
  * 播放：先走官方链路，官方判为 unavailable 时才回落第三方。
  * 回落失败仍然抛原始错误，让用户看到「需要会员」而不是「未知错误」。
+ * 现场播放（当前曲=请求曲）首次解析失败后会在有限宽限预算内自动重试一次；
+ * 预取请求（当前曲≠请求曲或当前曲未知/silent）不重试、不弹错、不喂失败统计。
  */
-async function streamOnce({ id: value, quality = 'high', silent = false }) {
+async function streamOnce({ id: value, quality = 'high', silent = false, live = null }) {
   const { provider, api, id } = target(value);
   const noticeId = silent ? '' : value;
-  // 全局截止时间：官方取址与洛雪回落共用同一份墙钟预算，慢网络快速失败而不是久等到宿主的 60 秒调用上限
-  const deadline = enterCallBudget(HOST_STREAM_BUDGET_MS);
-  const startedAt = deadline - HOST_STREAM_BUDGET_MS;
-  // 歌曲 id 保留原平台身份；官方音源策略决定是否跨平台借用音频。
-  const bridgeMode = officialBridgeMode();
-  if (bridgeMode === 'auto' && !String(id).startsWith('podcast-program:')) {
-    const auto = await tryAutoOfficial({ provider, id, quality, deadline, noticeId }).catch((e) => ({
-      result: null, error: e, unavailableError: null,
-    }));
-    if (auto?.result) return { ...auto.result, url: auto.result.url };
-    const failure = auto?.unavailableError || auto?.error;
-    if (!failure) throw Object.assign(new Error(t('无法从官方音源取址')), { code: 'unavailable' });
-    if (!enabled() || failure.code !== 'unavailable') throw failure;
-    const officialError = failure.message || '';
-    const direct = await tryLuoxueWithId(provider, id, quality, officialError, deadline, startedAt).catch(async (err) => {
-      await luoxue.notifyFinalFailure({ trackId: value }, (err && err.message) || officialError);
-      return null;
-    });
-    if (direct) return direct;
-    throw failure;
-  }
-  const bridgeProvider = officialBridgeProvider();
-  const fallbackTarget = otherProvider(provider);
-  const preferPlatformFirst = bridgeMode === 'prefer' && bridgeProvider !== provider;
-  const tryBridge = async (budget, target) => {
-    if (bridgeMode === 'off' || !target) return null;
+  const notice = silent ? { trackId: value, silent: true } : { trackId: value };
+  const liveContext = typeof live === 'boolean' ? live : await streamNoticeLive(value, silent);
+  const startedAt = Date.now();
+  const initialDeadline = enterCallBudget(HOST_STREAM_BUDGET_MS);
+
+  const resolveAttempt = async ({ deadline, retryBypass = false }) => {
+    const prefetch = !liveContext;
+    const bridgeMode = officialBridgeMode();
+    if (bridgeMode === 'auto' && !String(id).startsWith('podcast-program:')) {
+      const auto = await tryAutoOfficial({
+        provider, id, quality, deadline, noticeId,
+        prefetch, bypassFailureCache: retryBypass,
+      }).catch((e) => ({
+        result: null, error: e, unavailableError: null,
+      }));
+      if (auto?.result) return { ...auto.result, url: auto.result.url };
+      const failure = auto?.unavailableError || auto?.error;
+      if (!failure) throw Object.assign(new Error(t('无法从官方音源取址')), { code: 'unavailable' });
+      if (!enabled() || failure.code !== 'unavailable') throw failure;
+      const officialError = failure.message || '';
+      const direct = await tryLuoxueWithId(provider, id, quality, officialError, deadline, startedAt, { retryBypass }).catch(() => null);
+      if (direct) return direct;
+      throw failure;
+    }
+    const bridgeProvider = officialBridgeProvider();
+    const fallbackTarget = otherProvider(provider);
+    const preferPlatformFirst = bridgeMode === 'prefer' && bridgeProvider !== provider;
+    const tryBridge = async (budget, target) => {
+      if (bridgeMode === 'off' || !target) return null;
+      try {
+        return await tryOtherOfficial({ provider, target, id, quality, deadline: budget, noticeId });
+      } catch (e) {
+        console.warn('[official-bridge] ' + target + ' 官方取址失败：' + (e?.message || e));
+        return null;
+      }
+    };
+
+    if (preferPlatformFirst) {
+      const bridged = await tryBridge(Math.min(deadline, Date.now() + 8000), bridgeProvider);
+      if (bridged) return { ...bridged, url: bridged.url };
+    }
+
     try {
-      return await tryOtherOfficial({ provider, target, id, quality, deadline: budget, noticeId });
+      const result = await api.stream({ id, quality, deadline });
+      return { ...result, url: result.url };
     } catch (e) {
-      console.warn('[official-bridge] ' + target + ' 官方取址失败：' + (e?.message || e));
-      return null;
+      // 播客节目没有可替代的第三方音源，失败直接返回。
+      if (String(id).startsWith('podcast-program:')) throw e;
+      const bridgeOnSourceFailure = bridgeMode === 'fallback'
+        || (bridgeMode === 'prefer' && !preferPlatformFirst);
+      if (bridgeOnSourceFailure && (e?.code === 'unavailable' || e?.code === 'signIn')) {
+        const bridged = await tryBridge(deadline, fallbackTarget);
+        if (bridged) return { ...bridged, url: bridged.url };
+      }
+      if (!enabled() || e?.code !== 'unavailable') throw e;
+
+      // 先用官方 ID 问第三方音源：当前平台有这首歌的 ID，
+      // 第三方音源往往支持同一个平台，能直接换到可播地址。
+      // 这条比「按歌名去别的平台搜」准确得多，不会搜错版本。
+      const officialError = e && e.message ? e.message : '';
+      const direct = await tryLuoxueWithId(provider, id, quality, officialError, deadline, startedAt, { retryBypass }).catch(() => null);
+      if (direct) return direct;
+
+      // 官方 ID 这条路也失败，直接报原始错误。
+      // 不再按歌名去酷我搜（内置那条路命中率低，而且容易匹配到翻唱）。
+      throw e;
+    }
+
+    /** 用当前平台的官方 ID 直接向洛雪音源要地址 */
+    async function tryLuoxueWithId(provider, id, quality, officialError = '', deadline, startedAt, attemptOptions = {}) {
+      if (!luoxue.listScripts().length) return null;
+      const detail = await describe(provider, id, deadline).catch((e) => {
+        console.warn('[luoxue] 读取歌曲详情失败：' + cleanErrorText(e));
+        return null;
+      });
+      if (!detail) return null;
+      // 洛雪音源的平台代号：网易云 wy / QQ tx / 酷我 kw / 酷狗 kg
+      const code = { netease: 'wy', qq: 'tx' }[provider];
+      if (!code) return null;
+      const musicInfo = {
+        name: detail.title, singer: detail.artist, title: detail.title, artist: detail.artist,
+        interval: detail.duration, duration: detail.duration,
+        songmid: id, id, musicId: id, rid: id, hash: id, FileHash: id,
+        HQFileHash: '', SQFileHash: '',
+        source: code,
+      };
+      // 回落跟随设置：自动档进入策略判断，固定档位只走对应档位的路由表且不降级。
+      const mode = readQuality(provider, quality);
+      const band = qualityModeBand(mode);
+      const hit = await luoxue.resolveUrlWithId({
+        musicInfo, source: code, quality: band, mode,
+        notice,
+        officialError,
+        deadline,
+        startedAt,
+        live: liveContext,
+        suppressFailureNotice: true,
+        retryBypass: attemptOptions.retryBypass === true,
+      });
+      if (!hit) return null;
+      const losslessBands = ['flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'];
+      const knownBands = ['low', '128k', '192k', '320k', ...losslessBands];
+      const effective = knownBands.includes(hit.type) ? hit.type : band;
+      const ext = (String(hit.url).split('?')[0].match(/\.(flac|mp3|m4a|ogg|aac)$/i) || [])[1] || '';
+      const lossless = ext.toLowerCase() === 'flac' || losslessBands.includes(effective);
+      const type = ext ? ext.toLowerCase() : (lossless ? 'flac' : 'mp3');
+      const actualCore = normalizeCoreQuality(effective);
+      const sameBand = actualCore === normalizeCoreQuality(band);
+      const downgradeNote = !sameBand && hit.type ? '，请求 ' + qualityLabel(band) + '，实际 ' + qualityLabel(hit.type) : '';
+      console.warn('[fallback] ' + detail.title + ' 用官方 ID 从「' + hit.from + '」取到地址（' +
+        qualityLabel(effective) + downgradeNote + '）');
+      return {
+        url: hit.url,
+        type,
+        quality: lossless ? 'lossless' : (actualCore === '128k' ? 'standard' : 'high'),
+        bitRate: lossless ? 1411200
+          : (effective === 'low' ? 64000 : effective === '128k' ? 128000 : effective === '192k' ? 192000 : 320000),
+      };
     }
   };
 
-  if (preferPlatformFirst) {
-    const bridged = await tryBridge(Math.min(deadline, Date.now() + 8000), bridgeProvider);
-    if (bridged) return { ...bridged, url: bridged.url };
-  }
-
   try {
-    const result = await api.stream({ id, quality, deadline });
-    return { ...result, url: result.url };
-  } catch (e) {
-    // 播客节目没有可替代的第三方音源，失败直接返回。
-    if (String(id).startsWith('podcast-program:')) throw e;
-    const bridgeOnSourceFailure = bridgeMode === 'fallback'
-      || (bridgeMode === 'prefer' && !preferPlatformFirst);
-    if (bridgeOnSourceFailure && (e?.code === 'unavailable' || e?.code === 'signIn')) {
-      const bridged = await tryBridge(deadline, fallbackTarget);
-      if (bridged) return { ...bridged, url: bridged.url };
+    return await resolveAttempt({ deadline: initialDeadline, retryBypass: false });
+  } catch (firstError) {
+    if (!liveContext || !streamRetryableError(firstError, id)) {
+      if (liveContext) await luoxue.notifyFinalFailure(notice, (firstError && firstError.message) || '');
+      throw firstError;
     }
-    if (!enabled() || e?.code !== 'unavailable') throw e;
-
-    // 先用官方 ID 问第三方音源：当前平台有这首歌的 ID，
-    // 第三方音源往往支持同一个平台，能直接换到可播地址。
-    // 这条比「按歌名去别的平台搜」准确得多，不会搜错版本。
-    const officialError = e && e.message ? e.message : '';
-    const direct = await tryLuoxueWithId(provider, id, quality, officialError, deadline, startedAt).catch(async (err) => {
-      await luoxue.notifyFinalFailure({ trackId: value }, (err && err.message) || officialError);
-      return null;
-    });
-    if (direct) return direct;
-
-    // 官方 ID 这条路也失败，直接报原始错误。
-    // 不再按歌名去酷我搜（内置那条路命中率低，而且容易匹配到翻唱）。
-    throw e;
-  }
-
-  /** 用当前平台的官方 ID 直接向洛雪音源要地址 */
-  async function tryLuoxueWithId(provider, id, quality, officialError = '', deadline, startedAt) {
-    const notice = silent ? { trackId: value, silent: true } : { trackId: value };
-    if (!luoxue.listScripts().length) {
-      await luoxue.notifyFinalFailure(notice, officialError);
-      return null;
+    await sleepStreamRetry(STREAM_RETRY_BACKOFF_MS);
+    const retryDeadline = Math.min(startedAt + HOST_STREAM_BUDGET_MS + STREAM_RETRY_GRACE_MS, Date.now() + STREAM_RETRY_GRACE_MS);
+    const retryBudget = retryDeadline - Date.now();
+    if (retryBudget < 800) {
+      await luoxue.notifyFinalFailure(notice, (firstError && firstError.message) || '');
+      throw firstError;
     }
-    const detail = await describe(provider, id, deadline).catch((e) => {
-      console.warn('[luoxue] 读取歌曲详情失败：' + cleanErrorText(e));
-      return null;
-    });
-    if (!detail) {
-      await luoxue.notifyFinalFailure(notice, officialError);
-      return null;
+    enterCallBudget(retryBudget);
+    try {
+      return await resolveAttempt({ deadline: retryDeadline, retryBypass: true });
+    } catch (retryError) {
+      await luoxue.notifyFinalFailure(notice, (retryError && retryError.message) || (firstError && firstError.message) || '');
+      throw retryError;
     }
-    // 洛雪音源的平台代号：网易云 wy / QQ tx / 酷我 kw / 酷狗 kg
-    const code = { netease: 'wy', qq: 'tx' }[provider];
-    if (!code) {
-      await luoxue.notifyFinalFailure(notice, officialError);
-      return null;
-    }
-    const musicInfo = {
-      name: detail.title, singer: detail.artist, title: detail.title, artist: detail.artist,
-      interval: detail.duration, duration: detail.duration,
-      songmid: id, id, musicId: id, rid: id, hash: id, FileHash: id,
-      HQFileHash: '', SQFileHash: '',
-      source: code,
-    };
-    // 回落跟随设置：自动档进入策略判断，固定档位只走对应档位的路由表且不降级。
-    const mode = readQuality(provider, quality);
-    const band = qualityModeBand(mode);
-    const hit = await luoxue.resolveUrlWithId({
-      musicInfo, source: code, quality: band, mode,
-      notice,
-      officialError,
-      deadline,
-      startedAt,
-    });
-    if (!hit) return null;
-    const losslessBands = ['flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'];
-    const knownBands = ['low', '128k', '192k', '320k', ...losslessBands];
-    const effective = knownBands.includes(hit.type) ? hit.type : band;
-    const ext = (String(hit.url).split('?')[0].match(/\.(flac|mp3|m4a|ogg|aac)$/i) || [])[1] || '';
-    const lossless = ext.toLowerCase() === 'flac' || losslessBands.includes(effective);
-    const type = ext ? ext.toLowerCase() : (lossless ? 'flac' : 'mp3');
-    const actualCore = normalizeCoreQuality(effective);
-    const sameBand = actualCore === normalizeCoreQuality(band);
-    const downgradeNote = !sameBand && hit.type ? '，请求 ' + qualityLabel(band) + '，实际 ' + qualityLabel(hit.type) : '';
-    console.warn('[fallback] ' + detail.title + ' 用官方 ID 从「' + hit.from + '」取到地址（' +
-      qualityLabel(effective) + downgradeNote + '）');
-    return {
-      url: hit.url,
-      type,
-      quality: lossless ? 'lossless' : (actualCore === '128k' ? 'standard' : 'high'),
-      bitRate: lossless ? 1411200
-        : (effective === 'low' ? 64000 : effective === '128k' ? 128000 : effective === '192k' ? 192000 : 320000),
-    };
   }
 }
 

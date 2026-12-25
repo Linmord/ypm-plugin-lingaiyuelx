@@ -1296,6 +1296,9 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       platform: payload && payload.source ? payload.source : '',
       quality: payload && payload.info && payload.info.type ? payload.info.type : '',
       probe: Boolean(options && (options.backendProbe === true || options.probe === true)),
+      live: options && options.live === false ? false : true,
+      prefetch: Boolean(options && (options.prefetch === true || options.live === false)),
+      retryBypass: Boolean(options && options.retryBypass === true),
     });
     const job = {
       trace,
@@ -2033,7 +2036,8 @@ async function noticeIsLive(notice) {
   const wanted = notice && notice.trackId != null ? String(notice.trackId) : '';
   if (!wanted) return true;
   const current = await currentTrackId();
-  return !current || sameNoticeTrack(current, wanted);
+  // 当前曲未知（如预取、宿主尚未回报）时按非 live 处理，避免预取失败误弹 toast；实时播放时当前曲 id 必定存在
+  return Boolean(current) && sameNoticeTrack(current, wanted);
 }
 
 async function notifySourceHit(name, source, notice, qualityInfo = null) {
@@ -2763,8 +2767,13 @@ export function getSourceBackendAllowlist(nameOrObj) {
  * 自动模式：自动档按三档全通组（无损）→ 两档全通组（320k）→ 128k 组逐级尝试；
  * 固定档只走对应档位的可用音源，不降级。运行期失败只写日志并继续，不改 health.json。
  */
-async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best', musicInfo, notice = null, officialError = '', startedAt = 0, deadline: globalDeadline }) {
+async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best', musicInfo, notice = null, officialError = '', startedAt = 0, deadline: globalDeadline, live = null, suppressFailureNotice = false, retryBypass = false }) {
   const playerRuntime = !isConsoleRuntime();
+  const liveContext = typeof live === 'boolean' ? live : (notice ? await noticeIsLive(notice) : true);
+  const notifyFailure = async (reason) => {
+    if (suppressFailureNotice || !liveContext) return;
+    await notifyFailure( reason);
+  };
   const resolveStartedAt = startedAt || Date.now();
   let deadline = Number.isFinite(globalDeadline) ? globalDeadline : resolveStartedAt + (playerRuntime ? PLAYER_RESOLVE_BUDGET : RESOLVE_BUDGET);
   resolveActiveUntil = deadline;
@@ -2811,12 +2820,18 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     let url;
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     try {
+      const handlerOptions = {
+        live: liveContext,
+        prefetch: !liveContext,
+        ...(retryBypass || options.retryBypass ? { retryBypass: true } : {}),
+        ...(controller ? { signal: controller.signal } : {}),
+      };
       url = await withTimeout(
         Promise.resolve().then(() => script.handler({
           action: 'musicUrl',
           source,
           info: { type: pickedType, musicInfo },
-        }, controller ? { signal: controller.signal } : undefined)),
+        }, handlerOptions)),
         Math.min(TIMEOUT, remaining),
       );
     } catch (e) {
@@ -2889,13 +2904,13 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     if (!script) {
       lastErrorText = '指定音源未加载';
       console.warn('[luoxue] 接入方式「指定」：没有已加载的指定音源');
-      await notifyResolutionFailure(notice, lastErrorText || officialError);
+      await notifyFailure( lastErrorText || officialError);
       return null;
     }
     if (!Array.isArray(script.sources) || !script.sources.includes(source)) {
       lastErrorText = '指定音源「' + script.name + '」不支持平台 ' + platformLabel(source);
       console.warn('[luoxue] ' + lastErrorText);
-      await notifyResolutionFailure(notice, lastErrorText || officialError);
+      await notifyFailure( lastErrorText || officialError);
       return null;
     }
     const supported = Array.isArray(script.qualities?.[source]) ? script.qualities[source] : [];
@@ -2940,7 +2955,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     console.warn('[luoxue] 指定音源取址失败：尝试 ' + attempted + ' 次' +
       (lastAttempted ? '，最后一档 ' + lastAttempted : '') + '，耗时 ' +
       (Date.now() - resolveStartedAt) + 'ms' + (lastErrorText ? '，原因：' + lastErrorText : ''));
-    await notifyResolutionFailure(notice, lastErrorText || officialError);
+    await notifyFailure( lastErrorText || officialError);
     return null;
   }
 
@@ -2993,7 +3008,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     console.warn('[luoxue] 自动回落全部失败：尝试 ' + attempted + ' 个，三档全通组 ' + groups[0].entries.length +
       ' 个，两档全通组 ' + groups[1].entries.length + ' 个，128k 路由组 ' + groups[2].entries.length +
       ' 个，耗时 ' + (Date.now() - resolveStartedAt) + 'ms');
-    await notifyResolutionFailure(notice, lastErrorText || officialError);
+    await notifyFailure( lastErrorText || officialError);
     return null;
   }
 
@@ -3029,7 +3044,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   }
   console.warn('[luoxue] 路由表取址全部失败：尝试 ' + attempted + ' 个，路由表跳过 ' + skipped + ' 个，耗时 ' +
     (Date.now() - resolveStartedAt) + 'ms（固定档位 ' + qualityLabel(requested) + '，不降级）');
-  await notifyResolutionFailure(notice, lastErrorText || officialError);
+  await notifyFailure( lastErrorText || officialError);
   return null;
 }
 
@@ -3262,7 +3277,11 @@ const BOOTSTRAP_REPOS = [
   { id: 'pdone/lx-music-source', slug: 'pdone/lx-music-source', branch: 'main', healthBranch: 'health-status', detection: 'health-state', priority: 1 },
   { id: 'dialen2/lx-music-source', slug: 'dialen2/lx-music-source', branch: 'main', detection: 'direct-script', file: 'lx-source.js', label: 'Dialen音源', priority: 2 },
   { id: 'Miao-moe/Lumen-Music-Source', slug: 'Miao-moe/Lumen-Music-Source', branch: 'main', detection: 'direct-script', file: 'lumen.js', label: '拾光音源', priority: 3 },
+  { id: 'hebijunge/musicfree-plugins', slug: 'hebijunge/musicfree-plugins', branch: 'master', detection: 'direct-script', file: 'plugins/lx.plugin.js', label: '六源合一', priority: 4 },
 ];
+export function listBootstrapRepos() {
+  return BOOTSTRAP_REPOS.map((item) => ({ ...item }));
+}
 const BOOTSTRAP_RETRY_MS = 10 * 60 * 1000;
 
 function cleanMarkdownLabel(value) {
@@ -3291,7 +3310,7 @@ function expandSourceUrls(url) {
   return urls;
 }
 
-function directScriptUrls(spec, fileName) {
+export function directScriptUrls(spec, fileName) {
   const raw = `https://raw.githubusercontent.com/${spec.slug}/${spec.branch}/${fileName}`;
   return [
     `https://fastly.jsdelivr.net/gh/${spec.slug}@${spec.branch}/${fileName}`,
@@ -3604,16 +3623,17 @@ export function kickAutoMaintenance() {
     .finally(() => { autoRunning = false; });
 }
 
-export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mode = 'auto_best', notice = null, officialError = '', deadline, startedAt: givenStartedAt }) {
+export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mode = 'auto_best', notice = null, officialError = '', deadline, startedAt: givenStartedAt, live = null, suppressFailureNotice = false, retryBypass = false }) {
   const startedAt = givenStartedAt || Date.now();
   resolveActiveUntil = Number.isFinite(deadline) ? deadline : startedAt + PLAYER_RESOLVE_BUDGET;
   kickAutoMaintenance();
   const scripts = await readyScripts(deadline);
   if (!scripts.length) return null;
-  if (notice && !notice.silent && notice.trackId != null && await noticeIsLive(notice)) {
+  const liveContext = typeof live === 'boolean' ? live : (notice ? await noticeIsLive(notice) : true);
+  if (notice && !notice.silent && notice.trackId != null && liveContext) {
     clearPendingNotice(notice.trackId);
   }
-  return resolveFromScripts({ scripts, source, quality, mode, musicInfo, notice, officialError, startedAt, deadline });
+  return resolveFromScripts({ scripts, source, quality, mode, musicInfo, notice, officialError, startedAt, deadline, live: liveContext, suppressFailureNotice, retryBypass });
 }
 
 export async function resolveUrl({ title, artist, duration, quality = '320k' }) {

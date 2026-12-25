@@ -896,7 +896,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return null;
   }
 
-  function beginTrace({ source, platform, quality, probe } = {}) {
+  function beginTrace({ source, platform, quality, probe, live, prefetch, retryBypass } = {}) {
     const name = String(source || '');
     const rt = runtimeSource(name);
     const trace = {
@@ -911,6 +911,9 @@ export function createBackendManager({ files = () => null, store = null, now = (
       winnerBackend: '',
       resultUrl: '',
       probe: probe === true,
+      live: live !== false && prefetch !== true,
+      prefetch: prefetch === true,
+      retryBypass: retryBypass === true,
       requests: [],
       sawRequest: false,
     };
@@ -1036,7 +1039,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
           if (cell) cell.autoSkipProbeActive = false;
         }
       }
-    } else {
+    } else if (!trace.prefetch) {
       const failGroups = abandoned ? byAttemptKey : byKey;
       const reason = (outcome && outcome.error) ? safeErrorMessage(outcome.error) : 'musicUrl unresolved';
       for (const [key, recs] of failGroups) {
@@ -1189,6 +1192,8 @@ export function createBackendManager({ files = () => null, store = null, now = (
       autoSkipProbe: false,
       autoSkipped: false,
       disabledProbe: false,
+      prefetch: false,
+      retryBypass: false,
       attributed: false,
       error: '',
       contentType: '',
@@ -1196,6 +1201,10 @@ export function createBackendManager({ files = () => null, store = null, now = (
       preview: '',
       previewTruncated: false,
     };
+    if (trace) {
+      if (trace.prefetch) record.prefetch = true;
+      if (trace.retryBypass) record.retryBypass = true;
+    }
     let routeCell = null;
     if (trace) {
       trace.sawRequest = true;
@@ -1229,7 +1238,8 @@ export function createBackendManager({ files = () => null, store = null, now = (
       b.disabledProbeInFlight = true;
     }
     let cooldownExpired = false;
-    if (!disabledProbe) {
+    const retryBypass = Boolean(trace && trace.retryBypass === true);
+    if (!disabledProbe && !retryBypass) {
       if (b.cooldownUntil && b.cooldownUntil > current) {
         return block('backend cooling down', 'BACKEND_COOLDOWN');
       }
@@ -1239,7 +1249,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       }
     }
     // 动态多后端源：某后端在某路由「从未成功且已真实失败」时按路由自动跳过（TTL 内快速失败，到期/手动重置允许一次试探）
-    if (!disabledProbe && policy.autoSkip !== false && policy.autoSkipTtlMs > 0 && trace && trace.platform && routeCell
+    if (!disabledProbe && !retryBypass && !(trace && trace.prefetch) && policy.autoSkip !== false && policy.autoSkipTtlMs > 0 && trace && trace.platform && routeCell
       && b.musicCandidate === true
       && observedRuntimeBackendCount(rt, trace.platform) >= 2
       && routeCell.lastResultOk !== true
@@ -1290,6 +1300,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       routeCell,
       isProbe,
       disabledProbe,
+      prefetch: Boolean(trace && trace.prefetch),
       started: false,
     };
   }
@@ -1425,6 +1436,9 @@ export function createBackendManager({ files = () => null, store = null, now = (
           b.cooldownUntil = 0;
         }
       }
+    } else if (plan.prefetch || (plan.trace && plan.trace.prefetch)) {
+      // 预取失败只记录 HTTP 失败，不污染后端 fail/连续失败/冷却/autoSkip 路由统计
+      b.httpFail++;
     } else {
       b.httpFail++;
       b.lastRequestOk = false;
@@ -1503,6 +1517,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
         notSelected: Boolean(r.notSelected),
         autoSkipped: Boolean(r.autoSkipped),
         disabledProbe: Boolean(r.disabledProbe),
+        prefetch: Boolean(r.prefetch),
         contentType: String(r.contentType || ''),
       };
     });

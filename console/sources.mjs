@@ -1,7 +1,7 @@
 // 洛雪音源订阅、真实播放检查与自动禁用。
 //
 // 订阅来源为 liuyunss/LX-source、pdone/lx-music-source、
-// dialen2/lx-music-source 与 Miao-moe/Lumen-Music-Source；
+// dialen2/lx-music-source、Miao-moe/Lumen-Music-Source 与 hebijunge/musicfree-plugins（六源合一）；
 // 按仓库检测结果或直连主脚本导入音源并去重。
 // 同步后对每条实际播放地址发 Range 请求，确认
 // 返回的是音频字节而不是 522/HTML/空响应，再把结果写到
@@ -53,10 +53,20 @@ const SUBSCRIPTION_REPOS = [
     label: '拾光音源',
     priority: 3,
   },
+  {
+    id: 'hebijunge/musicfree-plugins',
+    repo: 'https://github.com/hebijunge/musicfree-plugins',
+    slug: 'hebijunge/musicfree-plugins',
+    branch: 'master',
+    detection: 'direct-script',
+    file: 'plugins/lx.plugin.js',
+    label: '六源合一',
+    priority: 4,
+  },
 ];
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36';
 
-function allSubscriptionSpecs(sub) {
+export function allSubscriptionSpecs(sub) {
   return [
     ...SUBSCRIPTION_REPOS.map((item) => ({ ...item, custom: false })),
     ...normalizeCustomRepoList(sub && sub.customRepos),
@@ -300,7 +310,7 @@ function expandSourceUrls(url) {
 }
 
 /** 直连主脚本仓库的下载镜像顺序 */
-function directScriptUrls(spec, fileName) {
+export function directScriptUrls(spec, fileName) {
   const slug = spec.slug;
   const branch = spec.branch;
   const raw = `https://raw.githubusercontent.com/${slug}/${branch}/${fileName}`;

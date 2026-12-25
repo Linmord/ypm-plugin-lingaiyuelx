@@ -189,4 +189,7 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 35. 7ebfecf 评审 P1/P2：musicu.fcg 等官方 JSON 接口按路径段/后缀归为辅助不计候选/多后端/autoSkip；不透明路径产出成功后提升 musicCandidate；trace 整体失败不给 HTTP 200 辅助接口记失败/清 lastRequestOk；`backendSuccesses`/前端成功汇总计入 media-ok 直链成功；评测持久化与轮询统一 8×16×120 字上限并保留 900KB 软上限；
 36. 已禁用/失效状态与平台测试：`tests/eval-platform-selection.test.mjs`、`tests/backend-probe-reenable.test.mjs`、`tests/eval-storage-trim.test.mjs`，全局 bulk 纯逻辑与路由冒烟，异步 UI 源码断言。
 
-全量 `node --test tests/*.mjs` 通过（131/131）。
+37. 播放预取 vs 现场播放：`stream()` 基于 `host.player.current()` 判断当前曲是否等于请求曲（silent/当前曲未知按预取）；预取失败不弹错误 toast、不重试、不记后端 fail/route.fail/autoSkip/冷却；预取 live 分开在途合并且成功仍缓存；live 指定源/自动源首次可重试失败（unavailable/network/timeout/chain failed 等，排除 signIn/unsupported/podcast）后短暂退避 400ms 重试一次，重试宽限最多 5s 并受总预算约束；重试时 `retryBypass` 放行 autoSkip/冷却一次但保留手动 enabled=false 阻断；自动官方链路重试绕过该曲 `officialAccountFailures` 缓存；失败提示仅在最终失败时出现一次，成功不提示错误；
+38. 内置订阅 `hebijunge/musicfree-plugins`（`master` 分支 `plugins/lx.plugin.js`，label 六源合一，priority 4，direct-script）：同时加入 `console/sources.mjs` `SUBSCRIPTION_REPOS` 与 `shared/luoxue.js` `BOOTSTRAP_REPOS`，沿用 raw/jsDelivr/gh-proxy 镜像链，不复制脚本源码；README 同步列出五个内置订阅。
+
+全量 `node --test tests/*.mjs` 通过（139/139）。

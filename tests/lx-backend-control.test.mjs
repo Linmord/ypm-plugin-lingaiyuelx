@@ -1815,3 +1815,38 @@ test('评审 7ebfecf P2：trace 整体失败时 HTTP 200 辅助接口不被记�
   assert.equal(candB.lastRequestOk, false);
   assert.equal(candB.lastError, 'backend 200');
 });
+
+test('live 重试探测：retryBypass 可绕过 autoSkip/冷却一次，但 enabled=false 仍保持阻断', async () => {
+  resetAll();
+  const name = 'live重试放行源';
+  const bad = 'https://api.live-bad.test/music/url';
+  const good = 'https://api.live-good.test/music/url';
+  const cdn = 'https://cdn.example.test/live-bypass.flac';
+  makeFetchMap({
+    [bad]: { status: 500, body: 'bad' },
+    [good]: { status: 200, body: JSON.stringify({ url: cdn }) },
+  });
+  await importScript(name, makeBackendSource(name, [bad, good]));
+  const entry = (await getLoadedSources()).find((item) => item.name === name);
+  const badKey = 'api.live-bad.test/music/url';
+  setSourceBackendPolicy(name, badKey, { failureThreshold: 1, cooldownMs: 10000, autoSkipTtlMs: 10000 });
+
+  // 首次 live 失败：进入冷却 + 路由 fail，下一次普通请求被 autoSkip/冷却快速跳过
+  fetchLog = [];
+  assert.equal((await entry.request('tx', '320k', { songmid: 'l1' })).url, cdn);
+  assert.deepEqual(fetchLog, [bad, good]);
+  fetchLog = [];
+  assert.equal((await entry.request('tx', '320k', { songmid: 'l2' })).url, cdn);
+  assert.deepEqual(fetchLog, [good], '冷却/autoSkip 生效，普通请求跳过坏后端');
+
+  // live 重试上下文：绕过 autoSkip/冷却，允许重新真实探测 bad 一次
+  fetchLog = [];
+  assert.equal((await entry.request('tx', '320k', { songmid: 'l3' }, { live: true, retryBypass: true })).url, cdn);
+  assert.deepEqual(fetchLog, [bad, good], 'live 重试应绕过 autoSkip/冷却试探一次');
+
+  // 用户手动 enabled=false 不受 retryBypass 影响
+  setSourceBackendPolicy(name, badKey, { enabled: false, resetCooldown: true });
+  fetchLog = [];
+  assert.equal((await entry.request('tx', '320k', { songmid: 'l4' }, { live: true, retryBypass: true })).url, cdn);
+  assert.deepEqual(fetchLog, [good], '手动禁用后端在 live 重试中仍被阻断');
+});
