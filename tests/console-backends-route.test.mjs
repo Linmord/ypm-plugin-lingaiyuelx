@@ -1,0 +1,103 @@
+// 控制台动态后端路由冒烟测试：本地起 console/server.mjs（临时数据目录 + 随机端口），
+// 只访问 127.0.0.1，不访问真实外网。
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+test('控制台 /api/sources/backends 列表、策略设置与重置路由冒烟', { timeout: 15000 }, async (t) => {
+  const root = path.resolve(import.meta.dirname, '..');
+  const dataDir = mkdtempSync(path.join(tmpdir(), 'lx-backend-route-'));
+  const port = 20000 + Math.floor(Math.random() * 30000);
+  const child = spawn(process.execPath, [
+    path.join(root, 'console', 'server.mjs'),
+    '--plugin-dir', root,
+    '--data-dir', dataDir,
+  ], {
+    env: { ...process.env, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  let exited = false;
+  const exitPromise = new Promise((resolve) => {
+    child.on('exit', () => { exited = true; resolve(); });
+  });
+  const cleanup = async () => {
+    if (!exited) {
+      try { child.kill('SIGKILL'); } catch (_) { /* ignore */ }
+      if (process.platform === 'win32') {
+        try { spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' }); } catch (_) { /* ignore */ }
+      }
+      await Promise.race([
+        exitPromise,
+        new Promise((resolve) => setTimeout(resolve, 500)),
+      ]);
+    }
+    try { rmSync(dataDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
+  };
+  t.after(cleanup);
+
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('控制台启动超时：' + output.slice(0, 500))), 8000);
+    const onData = (chunk) => {
+      output += chunk.toString();
+      if (output.includes('管理控制台已启动')) {
+        clearTimeout(timer);
+        resolve();
+      }
+    };
+    child.stdout.on('data', onData);
+    child.stderr.on('data', onData);
+    child.once('error', (err) => { clearTimeout(timer); reject(err); });
+  });
+
+  const base = 'http://127.0.0.1:' + port;
+  const post = (p, body) => fetch(base + p, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+  const listRes = await fetch(base + '/api/sources/backends');
+  assert.equal(listRes.status, 200);
+  const listJson = await listRes.json();
+  assert.equal(listJson.ok, true);
+  assert.ok(Array.isArray(listJson.sources));
+
+  const key = 'api.route-smoke.test/music/url';
+  const setRes = await post('/api/sources/backends', {
+    name: 'route-smoke',
+    backendKey: key,
+    patch: { enabled: false, priority: 5 },
+  });
+  assert.equal(setRes.status, 200);
+  const setJson = await setRes.json();
+  assert.equal(setJson.ok, true);
+  assert.equal(setJson.backend.enabled, false);
+  assert.equal(setJson.backend.priority, 5);
+
+  const singleRes = await fetch(base + '/api/sources/backends?name=route-smoke');
+  assert.equal(singleRes.status, 200);
+  const singleJson = await singleRes.json();
+  assert.equal(singleJson.ok, true);
+  assert.equal(singleJson.backends.length, 1);
+  assert.equal(singleJson.backends[0].key, key);
+  assert.equal(singleJson.backends[0].enabled, false);
+
+  const resetRes = await post('/api/sources/backends/reset', {
+    name: 'route-smoke',
+    backendKey: key,
+    mode: 'stats',
+  });
+  assert.equal(resetRes.status, 200);
+  const resetJson = await resetRes.json();
+  assert.equal(resetJson.ok, true);
+  assert.equal(resetJson.source.backends[0].enabled, false);
+  assert.equal(resetJson.source.backends[0].calls, 0);
+
+  const badRes = await post('/api/sources/backends', { name: 'route-smoke' });
+  assert.equal(badRes.status, 400);
+  assert.ok((await badRes.json()).error);
+});

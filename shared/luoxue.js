@@ -776,15 +776,18 @@ function createHost(name, sandbox, sourceText, options = {}) {
       if (plan && plan.policy && plan.policy.timeoutMs > 0) {
         requestTimeout = Math.min(requestTimeout, plan.policy.timeoutMs);
       }
-      const init = {
-        method,
-        headers: Object.fromEntries(Object.entries(opts.headers || {}).map(([key, value]) => [key, typeof value === 'string' ? unmaskText(value) : value])),
-        signal: AbortSignal.timeout(cappedTimeoutMs(requestTimeout)),
-      };
-      if (opts.body !== undefined) {
-        init.body = typeof opts.body === 'string' ? unmaskText(opts.body) : JSON.stringify(opts.body);
-      }
+      const headers = Object.fromEntries(Object.entries(opts.headers || {}).map(([key, value]) => [key, typeof value === 'string' ? unmaskText(value) : value]));
+      const bodyValue = opts.body !== undefined
+        ? (typeof opts.body === 'string' ? unmaskText(opts.body) : JSON.stringify(opts.body))
+        : undefined;
       const startFetch = () => {
+        // 超时从真正开始 fetch 起算：maxConcurrent / minIntervalMs 排队时间不计入请求超时
+        const init = {
+          method,
+          headers,
+          signal: AbortSignal.timeout(cappedTimeoutMs(requestTimeout)),
+        };
+        if (bodyValue !== undefined) init.body = bodyValue;
         try {
           fetch(unwrapMaskedUrl(requestUrl), init)
             .then(async (res) => {
@@ -1257,7 +1260,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     if (typeof value !== 'string') return '';
     try { return unwrapMaskedUrl(value).trim(); } catch (_) { return value.trim(); }
   };
-  const handler = (payload) => {
+  const runHandler = (payload) => {
     if (timerRuntime) timerRuntime.activeRequests++;
     const trace = backendManager.beginTrace({
       source: key,
@@ -1293,6 +1296,48 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     backendManager.finishTrace(trace, { ok: Boolean(url), url });
     if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
     return result;
+  };
+  // 同源 musicUrl 调用串行执行：异步脚本（await 后才发 lx.request）并发时不会把 A 的请求归到 B 的 trace
+  let handlerActive = false;
+  const handlerWaiters = [];
+  const thenable = (value) => Boolean(value && typeof value.then === 'function');
+  const drainHandlers = () => {
+    while (!handlerActive && handlerWaiters.length) {
+      const job = handlerWaiters.shift();
+      let result;
+      try {
+        result = runHandler(job.payload);
+      } catch (e) {
+        job.reject(e);
+        continue;
+      }
+      if (thenable(result)) {
+        handlerActive = true;
+        Promise.resolve(result).then(
+          (value) => { handlerActive = false; job.resolve(value); drainHandlers(); },
+          (err) => { handlerActive = false; job.reject(err); drainHandlers(); },
+        );
+        return;
+      }
+      job.resolve(result);
+    }
+  };
+  const handler = (payload) => {
+    if (!handlerActive && handlerWaiters.length === 0) {
+      const result = runHandler(payload);
+      if (thenable(result)) {
+        handlerActive = true;
+        Promise.resolve(result).then(
+          () => { handlerActive = false; drainHandlers(); },
+          () => { handlerActive = false; drainHandlers(); },
+        );
+      }
+      return result;
+    }
+    return new Promise((resolve, reject) => {
+      handlerWaiters.push({ payload, resolve, reject });
+      drainHandlers();
+    });
   };
   const wrapperPlan = extra.wrapperPlan || null;
   const backendProfile = wrapperPlan

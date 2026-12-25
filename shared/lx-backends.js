@@ -21,7 +21,7 @@ export const DEFAULT_POLICY = Object.freeze({
   preferred: false,
   tier: 0,
   failureThreshold: 3,
-  cooldownMs: 5 * 60 * 1000,
+  cooldownMs: 0,
   timeoutMs: 0,
   maxConcurrent: 0,
   minIntervalMs: 0,
@@ -103,7 +103,7 @@ export function normalizePolicy(patch, base = DEFAULT_POLICY) {
   else if (Number.isFinite(Number(raw.tier))) priority = Number(raw.tier);
   else priority = Number.isFinite(Number(safeBase.priority)) ? Number(safeBase.priority) : 0;
   return {
-    enabled: merged.enabled !== false,
+    enabled: merged.enabled === false ? false : true,
     priority: Number.isFinite(priority) ? priority : 0,
     preferred: merged.preferred === true,
     tier: clampInt(merged.tier, -1e6, 1e6, 0),
@@ -319,20 +319,22 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return runtimes.get(String(source || '')) || null;
   }
 
-  function backendRuntime(rt, key) {
+  function backendRuntime(rt, rawKey) {
+    let key = rawKey;
     let b = rt.backends.get(key);
-    if (!b) {
-      if (rt.backends.size >= MAX_BACKENDS_PER_SOURCE - 1 && !rt.backends.has(OVERFLOW_BACKEND_KEY)) {
-        key = OVERFLOW_BACKEND_KEY;
-      } else if (rt.backends.size >= MAX_BACKENDS_PER_SOURCE && !rt.backends.has(key)) {
-        key = OVERFLOW_BACKEND_KEY;
+    if (!b && key !== OVERFLOW_BACKEND_KEY) {
+      // 80 个独立后端各自可命中策略；第 81 个起统一归入 overflow 桶（桶不计入 80 上限）
+      let ordinaryCount = 0;
+      for (const existing of rt.backends.keys()) {
+        if (existing !== OVERFLOW_BACKEND_KEY) ordinaryCount++;
       }
+      if (ordinaryCount >= MAX_BACKENDS_PER_SOURCE) key = OVERFLOW_BACKEND_KEY;
       b = rt.backends.get(key);
-      if (!b) {
-        b = emptyRuntime();
-        b.key = key;
-        rt.backends.set(key, b);
-      }
+    }
+    if (!b) {
+      b = emptyRuntime();
+      b.key = key;
+      rt.backends.set(key, b);
     }
     return b;
   }
@@ -429,6 +431,9 @@ export function createBackendManager({ files = () => null, store = null, now = (
     delete persistent.resetStats;
     delete persistent.remove;
     delete persistent.delete;
+    if (Object.prototype.hasOwnProperty.call(persistent, 'enabled') && typeof persistent.enabled !== 'boolean') {
+      throw new Error('enabled 必须是布尔值（true / false）');
+    }
     const hasPersistent = Object.keys(persistent).some((k) => (
       k === 'enabled' || k === 'priority' || k === 'preferred' || k === 'tier' ||
       k === 'failureThreshold' || k === 'cooldownMs' || k === 'timeoutMs' ||
@@ -452,7 +457,8 @@ export function createBackendManager({ files = () => null, store = null, now = (
       }
       if (!Object.keys(table).length) delete next.sources[name];
     } else if (hasPersistent) {
-      if (!table[key] && Object.keys(table).length >= MAX_BACKENDS_PER_SOURCE) {
+      const ordinaryPolicies = Object.keys(table).filter((item) => item !== OVERFLOW_BACKEND_KEY).length;
+      if (!table[key] && key !== OVERFLOW_BACKEND_KEY && ordinaryPolicies >= MAX_BACKENDS_PER_SOURCE) {
         throw new Error('单源后端策略已达上限 ' + MAX_BACKENDS_PER_SOURCE);
       }
       const base = table[key] ? normalizePolicy(table[key]) : basePolicy();
@@ -727,6 +733,10 @@ export function createBackendManager({ files = () => null, store = null, now = (
         }
       }
     }
+    // 归因结束即释放响应体，历史只保留请求元信息，避免 30×40×64KB 常驻内存
+    for (const r of trace.requests) {
+      if (r && r.body) r.body = '';
+    }
     if (rt) {
       rt.traces.push(trace);
       if (rt.traces.length > MAX_TRACE_HISTORY) rt.traces.splice(0, rt.traces.length - MAX_TRACE_HISTORY);
@@ -929,10 +939,13 @@ export function createBackendManager({ files = () => null, store = null, now = (
     b.lastSeen = end;
     if (ok) {
       b.httpOk++;
-      if (plan.isProbe && !plan.trace) {
-        b.consecutiveFailures = 0;
-        b.cooldownUntil = 0;
+      if (plan.isProbe) {
+        // 网络试探已完成即释放半开锁；带 trace 时最终归因由 finishTrace 决定，避免 handler 永不 settle 时永久卡死
         b.halfOpenInFlight = false;
+        if (!plan.trace) {
+          b.consecutiveFailures = 0;
+          b.cooldownUntil = 0;
+        }
       }
     } else {
       b.httpFail++;

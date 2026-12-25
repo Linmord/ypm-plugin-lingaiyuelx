@@ -116,6 +116,88 @@ function makeBackendSource(name, urls, platform = 'tx') {
   return source;
 }
 
+/**
+ * 同一 handler 内并发发起多个 lx.request 的源，用来验证后端级排队/半开/handler 挂起。
+ * hangOnSuccess 时若任一请求返回 url，则 handler 永不 settle（模拟异常脚本）。
+ */
+function makeMultiRequestSource(name, urls, platform = 'tx', options = {}) {
+  const urlList = urls.map((u) => lit(u)).join(', ');
+  const source = `/* @name ${name} */
+(function () {
+  var _d = function (raw) { return String.fromCharCode.apply(null, raw.split(',').map(Number)); };
+  var _lx = globalThis[${lit('lx')}];
+  var _urls = [${urlList}];
+  var _hang = ${options.hangOnSuccess ? 'true' : 'false'};
+  _lx[${lit('on')}](${lit('request')}, function (payload) {
+    if (payload.action !== ${lit('musicUrl')}) return Promise.reject(new Error('unsupported'));
+    return new Promise(function (resolve, reject) {
+      var left = _urls.length;
+      var first = null;
+      var errors = [];
+      var finish = function () {
+        if (left > 0) return;
+        if (first) { if (_hang) return; resolve(first); return; }
+        reject(errors[0] || new Error('all backends failed'));
+      };
+      _urls.forEach(function (target) {
+        _lx[${lit('request')}](target, { method: ${lit('GET')}, timeout: 1500 }, function (err, resp, body) {
+          if (!err && resp && resp.statusCode >= 200 && resp.statusCode < 300) {
+            var parsed = null;
+            try { parsed = JSON.parse(body || ''); } catch (e) { parsed = null; }
+            if (parsed && parsed.url && !first) first = parsed.url;
+          } else {
+            errors.push(err || new Error('backend ' + (resp && resp.statusCode)));
+          }
+          left--;
+          finish();
+        });
+      });
+    });
+  });
+  var _sources = {};
+  _sources[${lit(platform)}] = { name: ${lit(platform)}, qualitys: [${lit('128k')}, ${lit('320k')}, ${lit('flac')}] };
+  _lx[${lit('send')}](${lit('inited')}, { status: true, sources: _sources });
+})();
+`;
+  assert.doesNotMatch(source, /globalThis\.lx|\.request\(/);
+  assert.doesNotMatch(source, /https?:\/\//);
+  return source;
+}
+
+/** 异步 await 之后才发 lx.request 的源：320k 走 goodUrl，flac 走 badUrl */
+function makeAsyncRaceSource(name, goodUrl, badUrl, platform = 'tx') {
+  const source = `/* @name ${name} */
+(function () {
+  var _d = function (raw) { return String.fromCharCode.apply(null, raw.split(',').map(Number)); };
+  var _lx = globalThis[${lit('lx')}];
+  var _good = ${lit(goodUrl)};
+  var _bad = ${lit(badUrl)};
+  _lx[${lit('on')}](${lit('request')}, function (payload) {
+    if (payload.action !== ${lit('musicUrl')}) return Promise.reject(new Error('unsupported'));
+    return new Promise(function (resolve) { setTimeout(resolve, 20); }).then(function () {
+      var target = payload && payload.info && payload.info.type === ${lit('flac')} ? _bad : _good;
+      return new Promise(function (resolve, reject) {
+        _lx[${lit('request')}](target, { method: ${lit('GET')}, timeout: 1500 }, function (err, resp, body) {
+          if (!err && resp && resp.statusCode >= 200 && resp.statusCode < 300) {
+            var parsed = null;
+            try { parsed = JSON.parse(body || ''); } catch (e) { parsed = null; }
+            if (parsed && parsed.url) { resolve(parsed.url); return; }
+          }
+          reject(err || new Error('backend ' + (resp && resp.statusCode)));
+        });
+      });
+    });
+  });
+  var _sources = {};
+  _sources[${lit(platform)}] = { name: ${lit(platform)}, qualitys: [${lit('128k')}, ${lit('320k')}, ${lit('flac')}] };
+  _lx[${lit('send')}](${lit('inited')}, { status: true, sources: _sources });
+})();
+`;
+  assert.doesNotMatch(source, /globalThis\.lx|\.request\(/);
+  assert.doesNotMatch(source, /https?:\/\//);
+  return source;
+}
+
 async function callSource(name, platform = 'tx', quality = '320k') {
   const loaded = await getLoadedSources();
   const entry = loaded.find((item) => item.name === name);
@@ -338,6 +420,13 @@ test('策略持久化：按文件文本重读立即生效，删除音源清理�
   assert.equal(reread.enabled, true);
   assert.equal(reread.priority, 9);
 
+  // enabled 只认布尔值：字符串/数字拒绝；外部文件里的 "false" 也只按非 false 处理（视为启用）
+  assert.throws(() => setSourceBackendPolicy(name, key, { enabled: 'false' }), /enabled|布尔/);
+  assert.throws(() => setSourceBackendPolicy(name, key, { enabled: 0 }), /enabled|布尔/);
+  disk.sources[name][key].enabled = 'false';
+  files.set(BACKENDS_FILE, JSON.stringify(disk));
+  assert.equal(backendOf(name, key).enabled, true);
+
   // 默认无策略：不生成 backends.json，正常串联调用
   clearScripts();
   files.clear();
@@ -360,7 +449,7 @@ test('策略持久化：按文件文本重读立即生效，删除音源清理�
   assert.equal(defTwo.enabled, true);
   assert.equal(defTwo.ok, 1);
   assert.equal(defTwo.failureThreshold, 3);
-  assert.equal(defTwo.cooldownMs, 300000);
+  assert.equal(defTwo.cooldownMs, 0);
 
   // 删除音源清理该源策略
   setSourceBackendPolicy(defaultName, 'api.default-one.test/api/music/url', { priority: 3 });
@@ -402,11 +491,20 @@ test('边界：后端数量封顶 80 且超出归入 overflow；异常 URL 不�
   await assert.rejects(callSource(name));
   assert.equal(fetchLog.length, 90, '隐藏在脚本里的后端都应被尝试');
   const listed = listSourceBackends(name);
-  assert.ok(listed.backends.length <= 80, '单源后端数量必须有上限，实际 ' + listed.backends.length);
-  assert.equal(listed.backends.length, 80);
+  const realListed = listed.backends.filter((b) => b.key !== 'overflow:other');
+  assert.equal(realListed.length, 80, '应有 80 个独立后端可命中各自策略');
+  assert.equal(listed.backends.length, 81, '另有 1 个 overflow 桶承接超限');
+  assert.equal(backendOf(name, 'api.many.test/path/p0').calls, 1);
+  assert.equal(backendOf(name, 'api.many.test/path/p79').calls, 1, '第 80 个后端必须命中自己的 key 而非 overflow');
+  assert.equal(backendOf(name, 'api.many.test/path/p79').fail, 1);
   const overflow = backendOf(name, 'overflow:other');
-  assert.equal(overflow.calls, 11, '第 80~90 个不同后端应归入 overflow 桶（含策略项）');
+  assert.equal(overflow.calls, 10, '第 81~90 个不同后端应归入 overflow 桶');
   assert.ok(listed.backends.some((b) => b.key === 'overflow:other'));
+  // 策略上限与运行态一致：80 个普通后端可配且第 80 条可命中，第 81 个普通后端被拒绝；overflow 不占普通额度
+  setSourceBackendPolicy(name, 'api.many.test/path/p79', { priority: 7 });
+  assert.equal(backendOf(name, 'api.many.test/path/p79').priority, 7);
+  for (let i = 0; i < 80; i++) setSourceBackendPolicy(name, 'api.many.test/path/p' + i, { priority: 1 });
+  assert.throws(() => setSourceBackendPolicy(name, 'api.many.test/path/p80', { priority: 1 }), /上限/);
 
   const malformedName = '异常 URL 源';
   const malformed = ['', 'not a url', 'http://[bad', 'ftp://example.test/a'];
@@ -464,28 +562,26 @@ test('冷却到期半开只放行一个试探请求，其余并发请求快速�
   const url = 'https://api.halfopen.test/music/url';
   const cdn = 'https://cdn.example.test/half.flac';
   fetchImpl = async () => ({ status: 500, headers: new Map(), text: async () => 'err' });
-  await importScript(name, makeBackendSource(name, [url]));
+  await importScript(name, makeMultiRequestSource(name, [url, url]));
   setSourceBackendPolicy(name, url, { failureThreshold: 2, cooldownMs: 40 });
-  await assert.rejects(callSource(name));
   await assert.rejects(callSource(name));
   let b = backendOf(name, 'api.halfopen.test/music/url');
   assert.equal(b.coolingDown, true);
-  assert.equal(b.fail, 2);
+  assert.ok(b.fail >= 2);
 
   await new Promise((resolve) => setTimeout(resolve, 65));
   let release;
   fetchLog = [];
   fetchImpl = async () => new Promise((resolve) => { release = resolve; });
-  const p1 = callSource(name);
+  const pending = callSource(name);
   await new Promise((resolve) => setTimeout(resolve, 10));
-  const p2 = callSource(name);
-  await assert.rejects(p2);
   assert.equal(fetchLog.length, 1, '半开期间只允许一次真实试探请求');
   release({ status: 200, headers: new Map(), text: async () => JSON.stringify({ url: cdn }) });
-  const result = await p1;
+  const result = await pending;
   assert.equal(result.url, cdn);
   b = backendOf(name, 'api.halfopen.test/music/url');
   assert.equal(b.ok, 1);
+  assert.equal(b.blocked, 1);
   assert.equal(b.coolingDown, false);
   assert.equal(b.consecutiveFailures, 0);
   assert.equal(b.halfOpenInFlight, false);
@@ -496,7 +592,7 @@ test('后端级 maxConcurrent / minIntervalMs 限流生效，默认策略不改�
   const name = '限流源';
   const url = 'https://api.throttle.test/music/url';
   const cdn = 'https://cdn.example.test/throttle.flac';
-  await importScript(name, makeBackendSource(name, [url]));
+  await importScript(name, makeMultiRequestSource(name, [url, url]));
   const times = [];
   fetchImpl = async () => {
     times.push(Date.now());
@@ -504,13 +600,143 @@ test('后端级 maxConcurrent / minIntervalMs 限流生效，默认策略不改�
     return { status: 200, headers: new Map(), text: async () => JSON.stringify({ url: cdn }) };
   };
   setSourceBackendPolicy(name, url, { maxConcurrent: 1, minIntervalMs: 50 });
-  const [r1, r2] = await Promise.all([callSource(name), callSource(name)]);
-  assert.equal(r1.url, cdn);
-  assert.equal(r2.url, cdn);
+  const result = await callSource(name);
+  assert.equal(result.url, cdn);
   assert.equal(times.length, 2);
   assert.ok(times[1] - times[0] >= 35, '第二个请求应等首个完成并满足最小间隔，实际间隔 ' + (times[1] - times[0]));
   const b = backendOf(name, 'api.throttle.test/music/url');
   assert.equal(b.calls, 2);
-  assert.equal(b.ok, 2);
+  assert.equal(b.ok, 1);
+  assert.equal(b.fail, 0);
   assert.equal(b.inFlight, 0);
+});
+
+test('默认策略不自动开启冷却：单后端连续失败 3 次后恢复立即可用', async () => {
+  resetAll();
+  const name = '默认冷却关闭源';
+  const url = 'https://api.default-cool.test/music/url';
+  const cdn = 'https://cdn.example.test/default-cool.flac';
+  let healthy = false;
+  fetchImpl = async () => healthy
+    ? { status: 200, headers: new Map(), text: async () => JSON.stringify({ url: cdn }) }
+    : { status: 500, headers: new Map(), text: async () => 'err' };
+  await importScript(name, makeBackendSource(name, [url]));
+  for (let i = 0; i < 3; i++) await assert.rejects(callSource(name));
+  let b = backendOf(name, 'api.default-cool.test/music/url');
+  assert.equal(b.calls, 3);
+  assert.equal(b.fail, 3);
+  assert.equal(b.cooldownMs, 0);
+  assert.equal(b.coolingDown, false);
+  assert.equal(b.cooldownUntil, 0);
+  assert.equal(b.consecutiveFailures, 3);
+
+  healthy = true;
+  fetchLog = [];
+  const result = await callSource(name);
+  assert.equal(result.url, cdn);
+  assert.equal(fetchLog.length, 1, '未显式配置冷却时恢复后应立即真实请求');
+  b = backendOf(name, 'api.default-cool.test/music/url');
+  assert.equal(b.ok, 1);
+  assert.equal(b.consecutiveFailures, 0);
+});
+
+test('P1-1 排队时间不计入请求超时：maxConcurrent 排队后第二请求仍获得完整超时预算', async () => {
+  resetAll();
+  const name = '排队超时源';
+  const url = 'https://api.queue.test/music/url';
+  const cdn = 'https://cdn.example.test/queue.flac';
+  const starts = [];
+  const durations = [];
+  let seq = 0;
+  fetchImpl = async (target, init) => {
+    const idx = ++seq;
+    starts.push(Date.now());
+    const startedAt = Date.now();
+    const delay = idx === 1 ? 1200 : 500;
+    try {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { durations[idx - 1] = Date.now() - startedAt; resolve(); }, delay);
+        if (init && init.signal) {
+          const abort = () => {
+            clearTimeout(timer);
+            durations[idx - 1] = Date.now() - startedAt;
+            reject(init.signal.reason || new DOMException('aborted', 'AbortError'));
+          };
+          if (init.signal.aborted) abort();
+          else init.signal.addEventListener('abort', abort, { once: true });
+        }
+      });
+    } catch (err) {
+      if (durations[idx - 1] === undefined) durations[idx - 1] = Date.now() - startedAt;
+      throw err;
+    }
+    return { status: 200, headers: new Map(), text: async () => JSON.stringify({ url: cdn }) };
+  };
+  await importScript(name, makeMultiRequestSource(name, [url, url]));
+  setSourceBackendPolicy(name, url, { maxConcurrent: 1 });
+  const started = Date.now();
+  const result = await callSource(name);
+  const elapsed = Date.now() - started;
+  assert.equal(result.url, cdn);
+  assert.equal(starts.length, 2);
+  assert.ok(starts[1] - starts[0] >= 1000, '第二个请求应等待第一个完成，实际间隔 ' + (starts[1] - starts[0]));
+  assert.ok(durations[1] >= 450, '第二个请求启动后应获得完整 1500ms 超时预算，实际仅 ' + durations[1] + 'ms');
+  assert.ok(elapsed >= 1600 && elapsed < 2600, '总耗时应约 1.7s，实际 ' + elapsed);
+  const b = backendOf(name, 'api.queue.test/music/url');
+  assert.equal(b.calls, 2);
+  assert.equal(b.timeouts, 0);
+  assert.equal(b.fail, 0);
+});
+
+test('并发归因：同源并发 musicUrl 串行 trace，不把成功后端记失败', async () => {
+  resetAll();
+  const name = '并发归因源';
+  const good = 'https://api.good.test/music/url';
+  const bad = 'https://api.bad.test/music/url';
+  const cdn = 'https://cdn.example.test/race.flac';
+  makeFetchMap({
+    [good]: { status: 200, body: JSON.stringify({ url: cdn }) },
+    [bad]: { status: 500, body: 'boom' },
+  });
+  await importScript(name, makeAsyncRaceSource(name, good, bad));
+  const p1 = callSource(name, 'tx', '320k');
+  const p2 = callSource(name, 'tx', 'flac');
+  const first = await p1;
+  await assert.rejects(p2);
+  assert.equal(first.url, cdn);
+  const x = backendOf(name, 'api.good.test/music/url');
+  const y = backendOf(name, 'api.bad.test/music/url');
+  assert.equal(x.calls, 1);
+  assert.equal(x.ok, 1);
+  assert.equal(x.fail, 0, '成功的健康后端不能被并发失败的 trace 记 fail');
+  assert.equal(x.consecutiveFailures, 0);
+  assert.equal(y.calls, 1);
+  assert.equal(y.fail, 1);
+  assert.equal(x.routes.tx['320k'].ok, 1);
+  assert.equal(y.routes.tx.flac.fail, 1);
+});
+
+test('半开探测在 handler 永不 settle 时也会释放 halfOpenInFlight', async () => {
+  resetAll();
+  const name = '半开挂起源';
+  const url = 'https://api.hang.test/music/url';
+  const cdn = 'https://cdn.example.test/hang.flac';
+  fetchImpl = async () => ({ status: 500, headers: new Map(), text: async () => 'err' });
+  await importScript(name, makeMultiRequestSource(name, [url, url], 'tx', { hangOnSuccess: true }));
+  setSourceBackendPolicy(name, url, { failureThreshold: 2, cooldownMs: 40 });
+  await assert.rejects(callSource(name));
+  let b = backendOf(name, 'api.hang.test/music/url');
+  assert.equal(b.coolingDown, true);
+
+  await new Promise((resolve) => setTimeout(resolve, 65));
+  fetchLog = [];
+  fetchImpl = async () => ({ status: 200, headers: new Map(), text: async () => JSON.stringify({ url: cdn }) });
+  const hanging = callSource(name);
+  assert.ok(hanging && typeof hanging.then === 'function');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(fetchLog.length, 1);
+  b = backendOf(name, 'api.hang.test/music/url');
+  assert.equal(b.halfOpenInFlight, false, 'handler 不 settle 时探测锁也应释放');
+  assert.equal(b.coolingDown, false);
+  assert.equal(b.ok, 0, 'trace 未结束前不应把业务结果记为成功');
 });
