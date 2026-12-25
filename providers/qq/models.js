@@ -110,6 +110,12 @@ function remember(id, raw) {
   while (songCache.size > 512) songCache.delete(songCache.keys().next().value);
 }
 
+function parseQQWikiDesc(wiki) {
+  if (typeof wiki !== "string" || !wiki) return "";
+  const match = /<desc><!\[CDATA\[([\s\S]*?)\]\]><\/desc>/i.exec(wiki) || /<desc>([\s\S]*?)<\/desc>/i.exec(wiki);
+  return match?.[1] ? cleanText(match[1]) : "";
+}
+
 export function artist(value = {}) {
   const source = value.basic_info || value;
   const name = clean(source.name || source.title || source.singerName || source.singer_name || source.nick) || t("未知歌手");
@@ -127,6 +133,8 @@ export function artist(value = {}) {
   if (images) result.images = images;
   if (typeof source.isFollow === "boolean") result.following = source.isFollow;
   else if (typeof source.isFollow === "number") result.following = source.isFollow === 1;
+  const desc = cleanText(value.ex_info?.desc || value.description || source.desc || source.description || "") || parseQQWikiDesc(value.wiki);
+  if (desc) result.description = desc;
   return result;
 }
 
@@ -161,6 +169,8 @@ export function album(value = {}) {
   };
   if (images) result.images = images;
   if (source.saved === true) result.saved = true;
+  const desc = cleanText(source.desc || source.description || source.albumDesc || "");
+  if (desc) result.description = desc;
   return result;
 }
 
@@ -294,10 +304,13 @@ const commentText = (value) => decodeEntities(
   String(value ?? "").replace(/<br\s*\/?>/gi, "\n").replace(/\[em\]e\d+\[\/em\]/g, "")
 ).trim();
 
-export function comment(x = {}) {
+export function comment(x = {}, depth = 0) {
   const subs = list(x.SubComments);
-  const replied = subs[0] || list(x.RepliedComments)[0] || null;
+  const parent = x.ParentComment && typeof x.ParentComment === "object" &&
+    (x.ParentComment.CmId || x.ParentComment.Content) ? x.ParentComment : null;
+  const replied = parent || subs[0] || list(x.RepliedComments)[0] || null;
   const rawTime = Number(x.PubTime ?? x.time ?? x.commenttime ?? 0);
+  const replyCount = Math.max(0, Number(x.ReplyCnt ?? x.replyCnt ?? x.subCommentCount ?? 0) || 0);
   const result = {
     id: String(x.CmId || x.commentid || x.commentId || x.id || ""),
     text: commentText(x.Content ?? x.content ?? x.rootcommentcontent),
@@ -309,6 +322,8 @@ export function comment(x = {}) {
     time: Number.isFinite(rawTime) && rawTime > 0 ? (rawTime < 1e11 ? rawTime * 1000 : rawTime) : 0,
     likes: Number(x.PraiseNum ?? x.praisenum ?? x.likeCount ?? 0) || 0,
     liked: x.IsPraised === 1 || x.IsPraised === true || x.ispraise === 1 || x.liked === true,
+    replyCount,
+    location: clean(x.Location || x.location || ""),
   };
   if (replied) {
     result.replyTo = {
@@ -316,6 +331,10 @@ export function comment(x = {}) {
       user: { name: clean(replied.Nick || replied.nick || replied.nickname || replied.replynick || replied.user?.name) || t("QQ音乐用户") },
       text: commentText(replied.Content ?? replied.content ?? replied.subcommentcontent),
     };
+  }
+  if (subs.length && depth < 2) {
+    result.replies = subs.map((item) => comment(item, depth + 1)).filter((item) => item.id || item.text);
+    if (result.replyCount < result.replies.length) result.replyCount = result.replies.length;
   }
   return result;
 }

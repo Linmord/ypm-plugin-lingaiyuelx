@@ -11,6 +11,7 @@ import { remainingMs } from '../../shared/deadline.js';
 import { cleanErrorText } from '../../shared/error-text.js';
 import { credGet } from '../../shared/credential-store.js';
 import { markQQSignInInvalid } from './login.js';
+import * as neteaseApi from '../netease/api.js';
 // 显式导出，便于宿主安装前静态识别能力。
 export { account, signIn, signOut, clearAll, accounts_, switchAccount, removeAccount, verifyAccounts } from './login.js';
 
@@ -42,6 +43,9 @@ const PAGE = 30;
 const LIKED_PAGE = 50;
 const ALBUM_PAGE = 100;
 const ALBUM_MAX = 2000;
+const ARTIST_ALBUM_PAGE = 100;
+const ARTIST_ALBUM_MAX = 500;
+const ARTIST_ALBUM_MAX_PAGES = 15;
 const RECENT_MAX = 100;
 const RADIO_ID = 99;
 const RADIO_BATCH = 5;
@@ -210,15 +214,15 @@ async function resolveArtistId(id) {
 
 export async function artist({ id }) {
   id = await resolveArtistId(id);
-  const [detail, songs, albums] = await Promise.all([
+  const [detail, songs, firstAlbums] = await Promise.all([
     cgi('music.musichallSinger.SingerInfoInter', 'GetSingerDetail', { singer_mids: [id], group_singer: 1, wiki_singer: 1, ex_singer: 1, pic: 1, photos: 0 }),
     cgi('musichall.song_list_server', 'GetSingerSongList', { singerMid: id, order: 1, number: 50, begin: 0 }),
-    cgi('music.musichallAlbum.AlbumListServer', 'GetAlbumList', { singerMid: id, order: 1, number: 100, begin: 0 }),
+    cgi('music.musichallAlbum.AlbumListServer', 'GetAlbumList', { singerMid: id, order: 1, number: ARTIST_ALBUM_PAGE, begin: 0 }),
   ]);
-  const singer = detail.singer_list?.[0]?.basic_info || detail.singerList?.[0]?.basicInfo ||
-    detail.singer_list?.[0] || detail.singerList?.[0] || detail;
+  const entry = detail.singer_list?.[0] || detail.singerList?.[0] || detail;
+  const singer = entry?.basic_info || entry?.basicInfo || entry;
   if (!singer || typeof singer !== 'object') fail('unavailable', '找不到这位歌手');
-  const info = model.artist({ ...singer, mid: id });
+  const info = model.artist({ ...singer, mid: id, ex_info: entry?.ex_info || detail.ex_info, wiki: entry?.wiki || detail.wiki });
   if (signedIn()) {
     try {
       const credential = currentCredential();
@@ -231,7 +235,43 @@ export async function artist({ id }) {
       console.warn('[qq] 读取歌手关注状态失败：' + cleanErrorText(e));
     }
   }
-  const artistAlbums = mapAlbums(albums.albumList || albums.list).map((album) =>
+  const rawAlbums = [...model.list(firstAlbums.albumList || firstAlbums.list)];
+  const totalAlbums = Number(firstAlbums.total ?? firstAlbums.totalNum ?? 0) || 0;
+  const albumKey = (item) => String(item?.albumMid || item?.albumMID || item?.mid || item?.albumID || item?.id || '');
+  const seenAlbums = new Set(rawAlbums.map(albumKey));
+  const hasMoreAlbums = (page, offset, count) => {
+    if (page?.hasMore != null) return Boolean(page.hasMore);
+    if (totalAlbums > 0) return offset + count < totalAlbums;
+    return count >= ARTIST_ALBUM_PAGE;
+  };
+  let moreAlbums = rawAlbums.length > 0 && hasMoreAlbums(firstAlbums, 0, rawAlbums.length);
+  let begin = rawAlbums.length;
+  for (let page = 1; moreAlbums && rawAlbums.length < ARTIST_ALBUM_MAX && page < ARTIST_ALBUM_MAX_PAGES; page++) {
+    if (totalAlbums > 0 && begin >= totalAlbums) break;
+    let next;
+    try {
+      next = await cgi('music.musichallAlbum.AlbumListServer', 'GetAlbumList', { singerMid: id, order: 1, number: ARTIST_ALBUM_PAGE, begin });
+    } catch (e) {
+      if (e?.code === 'signIn') markQQSignInInvalid(e);
+      console.warn('[qq] 读取歌手专辑分页失败：' + cleanErrorText(e));
+      break;
+    }
+    const items = model.list(next.albumList || next.list);
+    if (!items.length) break;
+    let added = 0;
+    for (const item of items) {
+      if (rawAlbums.length >= ARTIST_ALBUM_MAX) break;
+      const aid = albumKey(item);
+      if (aid && seenAlbums.has(aid)) continue;
+      if (aid) seenAlbums.add(aid);
+      rawAlbums.push(item);
+      added++;
+    }
+    begin += items.length;
+    if (added === 0) break;
+    moreAlbums = hasMoreAlbums(next, begin - items.length, items.length);
+  }
+  const artistAlbums = mapAlbums(rawAlbums).map((album) =>
     album.artists?.length ? album : { ...album, artists: [{ id: info.id, name: info.name, imageUrl: info.imageUrl }] });
   return {
     artist: info,
@@ -1275,57 +1315,276 @@ async function commentSongId(value) {
   return songId;
 }
 
-export async function comments({ id: value, sort = 'new', offset = 0 } = {}) {
-  const songId = await commentSongId(value);
-  const page = Math.floor(offsetOf(offset) / COMMENT_PAGE);
-  const hot = sort === 'hot';
+const qqAlbumNumericIdCache = new Map();
+
+async function commentAlbumId(value) {
+  const raw = resourceId(value);
+  if (/^\d+$/.test(raw)) return numeric(raw);
+  if (qqAlbumNumericIdCache.has(raw)) return qqAlbumNumericIdCache.get(raw);
+  const detail = await cgi('music.musichallAlbum.AlbumInfoServer', 'GetAlbumDetail', { albumMId: raw });
+  const meta = detail?.basicInfo || detail?.album || detail;
+  const albumId = Number(meta?.albumID ?? meta?.albumId ?? meta?.id ?? meta?.album_id);
+  if (!Number.isSafeInteger(albumId) || albumId <= 0) fail('unavailable', 'QQ 音乐未返回专辑的数字编号');
+  if (qqAlbumNumericIdCache.size > 200) qqAlbumNumericIdCache.clear();
+  qqAlbumNumericIdCache.set(raw, albumId);
+  return albumId;
+}
+
+function encodeQQCommentCursor(pageNo, seqNo) {
+  return `${pageNo}:${seqNo || ''}`;
+}
+
+function decodeQQCommentCursor(cursor, offset) {
+  const raw = String(cursor || '').trim();
+  const sep = raw.indexOf(':');
+  if (sep > 0 && /^\d+$/.test(raw.slice(0, sep))) {
+    return { page: Number(raw.slice(0, sep)), seqNo: raw.slice(sep + 1) };
+  }
+  return { page: Math.floor(offsetOf(offset) / COMMENT_PAGE), seqNo: raw };
+}
+
+function clearQQCommentCaches(bizType, bizId) {
+  const prefix = `${bizType}:`;
+  const suffix = `:${bizId}`;
+  for (const key of [...commentCursors.keys()]) {
+    if (key.startsWith(prefix) && key.endsWith(suffix)) commentCursors.delete(key);
+  }
+}
+
+// QQ 评论只认游标（上一页最后一条 SeqNo），单传 PageNum 会返回第一页。
+// 这里用 page 缓存把宿主传入的 offset 兼容为逐页游标；cursor 为 "下一页页码:SeqNo"。
+async function fetchQQComments(bizType, bizId, { sort = 'hot', offset = 0, cursor = '' } = {}) {
+  const mode = sort === 'recommend' ? 'recommend' : sort === 'new' ? 'new' : 'hot';
+  const decoded = decodeQQCommentCursor(cursor, offset);
+  const page = Math.max(0, decoded.page);
   const credential = currentCredential();
-  const fetchPage = async (pageNo, cursor) => cgi(
-    'music.globalComment.CommentRead',
-    hot ? 'GetHotCommentList' : 'GetNewCommentList',
-    hot
-      ? { BizType: 1, BizId: String(songId), LastCommentSeqNo: cursor, PageSize: COMMENT_PAGE, PageNum: pageNo, HotType: 1, WithAirborne: 0, PicEnable: 1 }
-      : { PageSize: COMMENT_PAGE, PageNum: pageNo, HashTagID: '', BizType: 1, PicEnable: 1, LastCommentSeqNo: cursor, SelfSeeEnable: 1, BizId: String(songId), AudioEnable: 1 },
-    { session: credential },
-  );
-  // QQ 评论只认游标（上一页最后一条 SeqNo），单传 PageNum 会返回第一页。
-  const cacheKey = `${hot ? 'hot' : 'new'}:${songId}`;
+  const fetchPageFor = async (modeToUse, pageNo, seqNo) => {
+    if (modeToUse === 'recommend') {
+      return cgi('music.globalComment.CommentRead', 'GetRecCommentList', {
+        BizType: bizType, BizId: String(bizId), LastCommentSeqNo: seqNo,
+        PageSize: COMMENT_PAGE, PageNum: pageNo, WithAirborne: 0, PicEnable: 1,
+      }, { session: credential });
+    }
+    if (modeToUse === 'hot') {
+      return cgi('music.globalComment.CommentRead', 'GetHotCommentList', {
+        BizType: bizType, BizId: String(bizId), LastCommentSeqNo: seqNo,
+        PageSize: COMMENT_PAGE, PageNum: pageNo, HotType: 1, WithAirborne: 0, PicEnable: 1,
+      }, { session: credential });
+    }
+    return cgi('music.globalComment.CommentRead', 'GetNewCommentList', {
+      PageSize: COMMENT_PAGE, PageNum: pageNo, HashTagID: '', BizType: bizType,
+      PicEnable: 1, LastCommentSeqNo: seqNo, SelfSeeEnable: 1, BizId: String(bizId), AudioEnable: 1,
+    }, { session: credential });
+  };
+  const fetchPage = async (pageNo, seqNo) => {
+    if (mode !== 'recommend') return fetchPageFor(mode, pageNo, seqNo);
+    try {
+      return await fetchPageFor('recommend', pageNo, seqNo);
+    } catch (e) {
+      // 推荐接口不可用时回落现有热门接口，不中断评论加载；登录失效仍交给上层处理。
+      if (e?.code === 'signIn') throw e;
+      return fetchPageFor('hot', pageNo, seqNo);
+    }
+  };
+  let seqNo = decoded.seqNo;
+  const cacheKey = `${bizType}:${mode}:${bizId}`;
   let cache = commentCursors.get(cacheKey);
   if (!cache || page === 0 || Date.now() - cache.at > COMMENT_CURSOR_TTL) {
     cache = { cursors: new Map(), at: Date.now() };
     commentCursors.set(cacheKey, cache);
   }
   cache.at = Date.now();
-  let cursor = page === 0 ? '' : cache.cursors.get(page);
-  if (page > 0 && cursor === undefined) {
-    let p = 0;
-    let walk = '';
-    while (p < page) {
-      const walked = await fetchPage(p, walk);
-      const rows = model.list(walked?.CommentList?.Comments);
-      const last = rows[rows.length - 1];
-      walk = last ? String(last.SeqNo || last.CmId || '') : '';
-      if (!walk) break;
-      cache.cursors.set(p + 1, walk);
-      p++;
+  if (!seqNo && page > 0) {
+    seqNo = cache.cursors.get(page);
+    if (seqNo === undefined) {
+      let p = 0;
+      let walk = '';
+      while (p < page) {
+        const walked = await fetchPage(p, walk);
+        const rows = model.list(walked?.CommentList?.Comments);
+        const last = rows[rows.length - 1];
+        walk = last ? String(last.SeqNo || last.CmId || '') : '';
+        if (!walk) break;
+        cache.cursors.set(p + 1, walk);
+        p++;
+      }
+      seqNo = cache.cursors.get(page) ?? '';
     }
-    cursor = cache.cursors.get(page) ?? '';
   }
-  const data = await fetchPage(page, cursor);
+  const data = await fetchPage(page, seqNo || '');
   const rows = model.list(data?.CommentList?.Comments);
   const last = rows[rows.length - 1];
-  const nextCursor = last ? String(last.SeqNo || last.CmId || '') : '';
-  if (nextCursor) cache.cursors.set(page + 1, nextCursor);
-  const total = Number(data?.TotalCmNum ?? data?.CommentList?.Total ?? 0) || 0;
+  const nextSeq = last ? String(last.SeqNo || last.CmId || '') : '';
+  if (nextSeq) cache.cursors.set(page + 1, nextSeq);
+  const total = Math.max(0, Number(data?.TotalCmNum ?? data?.CommentList?.Total ?? 0) || 0);
   const hasMoreField = data?.CommentList?.HasMore;
-  const more = hasMoreField !== undefined && hasMoreField !== null
+  const more = rows.length > 0 && (hasMoreField !== undefined && hasMoreField !== null
     ? Number(hasMoreField) === 1
-    : (total > 0 ? (page + 1) * COMMENT_PAGE < total : rows.length >= COMMENT_PAGE);
+    : (total > 0 ? (page + 1) * COMMENT_PAGE < total : rows.length >= COMMENT_PAGE));
   return {
     comments: rows.map(model.comment).filter((item) => item.id),
     total,
     more,
+    cursor: more && nextSeq ? encodeQQCommentCursor(page + 1, nextSeq) : '',
+    sorts: ['recommend', 'hot', 'new'],
   };
+}
+
+async function fetchQQCommentReplies(bizType, bizId, { commentId, offset = 0, cursor = '', context = '' } = {}) {
+  const rootId = String(commentId || '').trim();
+  if (!rootId) return { comments: [], total: 0, more: false, cursor: '' };
+  const decoded = decodeQQCommentCursor(cursor, offset);
+  const page = Math.max(0, decoded.page);
+  const fetchPage = async (pageNo, seqNo) => cgi('music.globalComment.CommentRead', 'GetReplyCommentList', {
+    BizType: bizType,
+    BizId: String(bizId),
+    RootCmId: rootId,
+    PageSize: COMMENT_PAGE,
+    PageNum: pageNo,
+    LastCommentSeqNo: seqNo || '',
+  }, { session: currentCredential() });
+  let seqNo = decoded.seqNo;
+  const cacheKey = `${bizType}:reply:${bizId}:${rootId}`;
+  let cache = commentCursors.get(cacheKey);
+  if (!cache || page === 0 || Date.now() - cache.at > COMMENT_CURSOR_TTL) {
+    cache = { cursors: new Map(), at: Date.now() };
+    commentCursors.set(cacheKey, cache);
+  }
+  cache.at = Date.now();
+  if (!seqNo && page > 0) {
+    seqNo = cache.cursors.get(page);
+    if (seqNo === undefined) {
+      let p = 0;
+      let walk = '';
+      while (p < page) {
+        const walked = await fetchPage(p, walk);
+        const rows = model.list(walked?.CommentList?.Comments);
+        const last = rows[rows.length - 1];
+        walk = last ? String(last.SeqNo || last.CmId || '') : '';
+        if (!walk) break;
+        cache.cursors.set(p + 1, walk);
+        p++;
+      }
+      seqNo = cache.cursors.get(page) ?? '';
+    }
+  }
+  const data = await fetchPage(page, seqNo || '');
+  const rows = model.list(data?.CommentList?.Comments);
+  const last = rows[rows.length - 1];
+  const nextSeq = last ? String(last.SeqNo || last.CmId || '') : '';
+  if (nextSeq) cache.cursors.set(page + 1, nextSeq);
+  const total = Math.max(0, Number(data?.TotalCmNum ?? data?.CommentList?.Total ?? 0) || 0) || rows.length;
+  const hasMoreField = data?.CommentList?.HasMore;
+  const more = rows.length > 0 && (hasMoreField !== undefined && hasMoreField !== null
+    ? Number(hasMoreField) === 1
+    : (total > 0 ? (page + 1) * COMMENT_PAGE < total : rows.length >= COMMENT_PAGE));
+  return {
+    comments: rows.map(model.comment).filter((item) => item.id),
+    total,
+    more,
+    cursor: more && nextSeq ? encodeQQCommentCursor(page + 1, nextSeq) : '',
+  };
+}
+
+export async function comments({ id: value, sort = 'hot', offset = 0, cursor = '' } = {}) {
+  const songId = await commentSongId(value);
+  return fetchQQComments(1, songId, { sort, offset, cursor });
+}
+
+export async function commentReplies({ id: value, commentId, offset = 0, cursor = '', context = '' } = {}) {
+  const songId = await commentSongId(value);
+  return fetchQQCommentReplies(1, songId, { commentId, offset, cursor, context });
+}
+
+export async function albumComments({ id: value, sort = 'hot', offset = 0, cursor = '' } = {}) {
+  const albumId = await commentAlbumId(value);
+  return fetchQQComments(2, albumId, { sort, offset, cursor });
+}
+
+export async function albumCommentReplies({ id: value, commentId, offset = 0, cursor = '', context = '' } = {}) {
+  const albumId = await commentAlbumId(value);
+  return fetchQQCommentReplies(2, albumId, { commentId, offset, cursor, context });
+}
+
+export async function trackStats({ id: value } = {}) {
+  try {
+    const songId = await commentSongId(value);
+    const data = await cgi('music.globalComment.CommentRead', 'GetCommentCount', {
+      request_list: [{ biz_type: 1, biz_id: String(songId) }],
+    }).catch(() => null);
+    const count = Number(data?.response_list?.[0]?.count || 0);
+    return { likes: 0, comments: Math.max(0, Number.isFinite(count) ? count : 0) };
+  } catch {
+    return { likes: 0, comments: 0 };
+  }
+}
+
+function normalizeQQSongText(value) {
+  return String(value || '').normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '');
+}
+
+/**
+ * QQ 官方接口没有可用的副歌时间戳（GetSongChorus/GetChorus 未开放），
+ * file.try_begin/try_end 只是试听片段，不能当副歌。
+ * 这里用歌名/歌手/时长到网易云搜索同一首歌：时长差必须 ≤2 秒，
+ * 歌名需完全一致（或包含且歌手匹配），再取网易云 /api/song/chorus。
+ * 匹配置信度不足或任何一步失败都返回 []，不报错、不给假数据。
+ */
+async function matchNeteaseChorus(song) {
+  const title = model.clean(song?.name || song?.title);
+  const qqTitle = normalizeQQSongText(title);
+  const durationSec = Number(song?.interval);
+  if (!title || !qqTitle || !Number.isFinite(durationSec) || durationSec <= 0) return [];
+  const artistNames = model.list(song?.singer).map((x) => model.clean(x?.name || '')).filter(Boolean);
+  const qqArtists = artistNames.map(normalizeQQSongText).filter(Boolean);
+  const query = [title, artistNames.slice(0, 2).join(' ')].filter(Boolean).join(' ').trim();
+  let result;
+  try {
+    result = await neteaseApi.search({ query, kind: 'tracks', offset: 0, deadline: Date.now() + 6000 });
+  } catch {
+    return [];
+  }
+  let best = null;
+  let bestScore = -Infinity;
+  for (const item of model.list(result?.tracks)) {
+    const candTitle = normalizeQQSongText(item?.name);
+    const candDurationSec = Number(item?.duration) > 0 ? Number(item.duration) / 1000 : 0;
+    if (!candTitle || !candDurationSec) continue;
+    const diff = Math.abs(candDurationSec - durationSec);
+    if (diff > 2) continue;
+    let score = 0;
+    if (candTitle === qqTitle) score += 3;
+    else if (candTitle.includes(qqTitle) || qqTitle.includes(candTitle)) score += 1;
+    else continue;
+    const candArtists = model.list(item?.artists).map((a) => normalizeQQSongText(a?.name)).filter(Boolean);
+    const artistHit = qqArtists.some((q) => candArtists.some((a) => a === q || a.includes(q) || q.includes(a)));
+    if (artistHit) score += 2;
+    // 歌名完全一致（3 分）或包含且歌手匹配（3 分）才接受；仅歌名包含且歌手不明（1 分）放弃。
+    if (score < 2) continue;
+    const rank = score - diff * 0.1;
+    if (rank > bestScore) {
+      bestScore = rank;
+      best = item;
+    }
+  }
+  if (!best?.id) return [];
+  const timestamps = await neteaseApi.chorus({ id: best.id }).catch(() => []);
+  return Array.isArray(timestamps) ? timestamps : [];
+}
+
+export async function chorus({ id: value } = {}) {
+  let song;
+  try {
+    song = await songDetail(value);
+  } catch {
+    return [];
+  }
+  if (!song) return [];
+  try {
+    return await matchNeteaseChorus(song);
+  } catch {
+    return [];
+  }
 }
 
 export async function postComment({ id: value, text, replyTo } = {}) {
@@ -1361,7 +1620,7 @@ export async function postComment({ id: value, text, replyTo } = {}) {
   }
   const addedId = String(data?.AddedCmId || data?.id || '');
   if (!addedId) fail('failed', 'QQ 音乐未返回评论编号，请刷新后确认评论是否已发表');
-  for (const key of [`new:${songId}`, `hot:${songId}`]) commentCursors.delete(key);
+  clearQQCommentCaches(1, songId);
   const account = accountStore.current('qq') || credGet('p:qq:account') || {};
   return model.comment({
     CmId: addedId,

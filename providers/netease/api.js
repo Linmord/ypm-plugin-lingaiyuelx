@@ -427,16 +427,23 @@ export async function album({ id: value }) {
   };
 }
 
+const ALBUM_PAGE = 100;
+const ALBUM_MAX = 500;
+const ALBUM_MAX_PAGES = 10;
+
+/**
+ * 歌手专辑列表：每页 100 张，最多取 500 张（5 页）。
+ * 接口报错时保留已拿到的页；空页、重复页或缺少 more 时及时停止，避免死循环与多余请求。
+ */
 export async function artist({ id: value }) {
   const artistId = id(value);
-  const albumsAt = (offset) => api(`/api/artist/albums/${artistId}`, { limit: 50, offset, total: true }, { timeoutMs: 8000 }).catch((e) => {
+  const albumsAt = (offset) => api(`/api/artist/albums/${artistId}`, { limit: ALBUM_PAGE, offset, total: true }, { timeoutMs: 8000 }).catch((e) => {
     console.warn('[netease] 读取歌手专辑失败：' + cleanErrorText(e));
-    return {};
+    return null;
   });
-  const [j, first, second, similarArtists] = await Promise.all([
+  const [j, first, similarArtists] = await Promise.all([
     api(`/api/v1/artist/${artistId}`),
     albumsAt(0),
-    albumsAt(50),
     api("/api/discovery/simiArtist", { artistid: artistId }, { timeoutMs: 5000 }).catch((e) => {
       console.warn('[netease] 读取相似歌手失败：' + cleanErrorText(e));
       return {};
@@ -444,10 +451,37 @@ export async function artist({ id: value }) {
   ]);
   const albums = [];
   const seen = new Set();
-  for (const x of [...(first.hotAlbums || []), ...(second.hotAlbums || [])]) {
-    if (!x || !x.id || seen.has(String(x.id))) continue;
-    seen.add(String(x.id));
-    albums.push(model.album(x));
+  const pushAlbums = (items) => {
+    let added = 0;
+    for (const x of Array.isArray(items) ? items : []) {
+      if (albums.length >= ALBUM_MAX) break;
+      if (!x || !x.id || seen.has(String(x.id))) continue;
+      seen.add(String(x.id));
+      albums.push(model.album(x));
+      added++;
+    }
+    return added;
+  };
+  const firstItems = Array.isArray(first?.hotAlbums) ? first.hotAlbums : [];
+  pushAlbums(firstItems);
+  const hasMore = (page, offset, count) => {
+    if (page?.more != null) return Boolean(page.more);
+    const total = Number(page?.total);
+    if (Number.isFinite(total) && total > 0) return offset + count < total;
+    return count >= ALBUM_PAGE;
+  };
+  let more = Boolean(first) && albums.length > 0 && hasMore(first, 0, firstItems.length);
+  let offset = firstItems.length;
+  for (let pageNo = 1; more && albums.length < ALBUM_MAX && pageNo < ALBUM_MAX_PAGES; pageNo++) {
+    const next = await albumsAt(offset);
+    if (!next) break;
+    const items = Array.isArray(next.hotAlbums) ? next.hotAlbums : [];
+    if (!items.length) break;
+    const added = pushAlbums(items);
+    if (albums.length >= ALBUM_MAX || added === 0) break;
+    more = hasMore(next, offset, items.length);
+    // 不足页（接口按版权过滤掉部分条目）时按实际返回数推进 offset，避免跳过后续专辑。
+    offset += items.length;
   }
   return {
     artist: withImages(model.artist(j.artist)),
@@ -1311,22 +1345,132 @@ export async function lyrics({ id: value }) {
   return result;
 }
 
+function encodeCommentCursor(pageNo, serverCursor) {
+  return `${pageNo}:${serverCursor || ""}`;
+}
+
+function decodeCommentCursor(cursor, offset) {
+  const raw = String(cursor || "").trim();
+  const sep = raw.indexOf(":");
+  if (sep > 0 && /^\d+$/.test(raw.slice(0, sep))) {
+    return { pageNo: Math.max(1, Number(raw.slice(0, sep))), serverCursor: raw.slice(sep + 1) };
+  }
+  return { pageNo: Math.floor(offsetOf(offset) / COMMENT_PAGE) + 1, serverCursor: raw };
+}
+
 /**
- * 歌曲评论：热门评论取接口返回的 hotComments（精选，不分页），最新评论按 offset 翻页。
+ * 评论统一走 /api/v2/resource/comments：
+ * sortType 2=热门、3=最新、99=推荐。pageNo 用于所有排序翻页，
+ * 最新排序后续页再附带服务端 cursor；返回的下一页 cursor 编码为 "页码:服务端cursor"。
+ */
+async function resourceComments(threadId, { sort = "hot", offset = 0, cursor = "" } = {}) {
+  const normalized = sort === "recommend" ? "recommend" : sort === "new" ? "new" : "hot";
+  const sortType = normalized === "recommend" ? 99 : normalized === "new" ? 3 : 2;
+  const { pageNo, serverCursor } = decodeCommentCursor(cursor, offset);
+  const params = { threadId, pageNo, pageSize: COMMENT_PAGE, sortType, showInner: true };
+  if (sortType === 3 && pageNo > 1 && serverCursor) params.cursor = serverCursor;
+  const j = await api("/api/v2/resource/comments", params);
+  const data = j?.data || {};
+  const list = Array.isArray(data.comments) ? data.comments : [];
+  const total = Math.max(0, Number(data.totalCount) || 0);
+  const nextServer = data.cursor !== undefined && data.cursor !== null ? String(data.cursor) : "";
+  const hasMore = data.hasMore != null
+    ? Boolean(data.hasMore)
+    : (total > 0 ? total > pageNo * COMMENT_PAGE : list.length >= COMMENT_PAGE);
+  const more = Boolean(hasMore) && list.length > 0;
+  return {
+    comments: list.map(model.comment),
+    total,
+    more,
+    cursor: more ? encodeCommentCursor(pageNo + 1, nextServer) : "",
+    sorts: ["recommend", "hot", "new"],
+  };
+}
+
+/**
+ * 楼中楼回复：网易云 /api/v1/comment/floor 以 time 作为游标。
+ * offset/context 保留给宿主调用兼容；Cursor 传入数字时间戳时续页，否则从第一页取。
+ */
+async function resourceCommentReplies(threadId, { commentId, offset = 0, cursor = "", context = "" } = {}) {
+  const parentId = id(commentId);
+  const timeVal = /^\d+$/.test(String(cursor || "").trim()) ? Number(String(cursor).trim()) : -1;
+  const j = await api("/api/v1/comment/floor", {
+    parentCommentId: parentId,
+    threadId,
+    time: timeVal,
+    limit: COMMENT_PAGE,
+  });
+  const data = j?.data || {};
+  const list = Array.isArray(data.comments) ? data.comments : [];
+  const total = Math.max(0, Number(data.totalCount) || list.length);
+  const nextTime = data.time !== undefined && data.time !== null ? String(data.time) : "";
+  const hasMore = data.hasMore != null
+    ? Boolean(data.hasMore)
+    : (total > 0 ? list.length < total : list.length >= COMMENT_PAGE);
+  const more = Boolean(hasMore) && list.length > 0;
+  return {
+    comments: list.map(model.comment),
+    total,
+    more,
+    cursor: more ? nextTime : "",
+  };
+}
+
+/**
+ * 歌曲评论。宿主评论页默认「热门」，热门/推荐/最新都可通过 cursor（或 offset）翻页。
  * 支持发布、回复与点赞。
  */
-export async function comments({ id: value, sort = "new", offset = 0 }) {
+export async function comments({ id: value, sort = "hot", offset = 0, cursor = "" } = {}) {
   if (isPodcastTrack(value)) return { comments: [], total: 0, more: false };
+  return resourceComments(`R_SO_4_${id(value)}`, { sort, offset, cursor });
+}
+
+export async function commentReplies({ id: value, commentId, offset = 0, cursor = "", context = "" } = {}) {
+  if (isPodcastTrack(value)) return { comments: [], total: 0, more: false };
+  return resourceCommentReplies(`R_SO_4_${id(value)}`, { commentId, offset, cursor, context });
+}
+
+export async function albumComments({ id: value, sort = "hot", offset = 0, cursor = "" } = {}) {
+  return resourceComments(`R_AL_3_${id(value)}`, { sort, offset, cursor });
+}
+
+export async function albumCommentReplies({ id: value, commentId, offset = 0, cursor = "", context = "" } = {}) {
+  return resourceCommentReplies(`R_AL_3_${id(value)}`, { commentId, offset, cursor, context });
+}
+
+/** 歌曲统计：点赞/收藏数取 /api/song/red/count，评论总数取评论接口 totalCount。单边失败回退 0。 */
+export async function trackStats({ id: value } = {}) {
+  if (isPodcastTrack(value)) return { likes: 0, comments: 0 };
   const songId = id(value);
-  const start = offsetOf(offset);
-  const hot = sort === "hot";
-  const j = await api(`/api/v1/resource/comments/R_SO_4_${songId}`, { rid: songId, limit: COMMENT_PAGE, offset: start });
-  const list = hot ? j.hotComments : j.comments;
-  return {
-    comments: (Array.isArray(list) ? list : []).map(model.comment),
-    total: Number(j.total) || 0,
-    more: hot ? false : Boolean(j.more),
-  };
+  const [red, cmt] = await Promise.all([
+    api("/api/song/red/count", { songId }).catch(() => null),
+    api("/api/v2/resource/comments", { threadId: `R_SO_4_${songId}`, pageNo: 1, pageSize: 1, sortType: 2 }).catch(() => null),
+  ]);
+  const likes = Math.max(0, Number(red?.data?.count) || 0);
+  const comments = Math.max(0, Number(cmt?.data?.totalCount) || 0);
+  return { likes, comments };
+}
+
+/**
+ * 副歌高亮：/api/song/chorus 返回毫秒区间。
+ * 仅保留格式合法（有限数值且 endTime > startTime）的区间，无数据或失败返回 []。
+ */
+export async function chorus({ id: value } = {}) {
+  if (isPodcastTrack(value)) return [];
+  const songId = Number(id(value));
+  if (!Number.isFinite(songId) || songId <= 0) return [];
+  const res = await api("/api/song/chorus", { ids: JSON.stringify([songId]) }, { timeoutMs: 6000 }).catch(() => null);
+  const list = Array.isArray(res?.chorus) ? res.chorus : (Array.isArray(res?.data) ? res.data : []);
+  const out = [];
+  for (const item of list) {
+    const startTime = Number(item?.startTime);
+    const endTime = Number(item?.endTime);
+    if (!Number.isFinite(startTime) || !Number.isFinite(endTime)) continue;
+    if (startTime < 0 || endTime <= startTime) continue;
+    out.push({ startTime, endTime });
+  }
+  out.sort((a, b) => a.startTime - b.startTime);
+  return out;
 }
 
 export async function postComment({ id: value, text, replyTo } = {}) {
