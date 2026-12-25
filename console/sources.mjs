@@ -1460,6 +1460,13 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     const api = await getApi();
     let scripts = [];
     try { scripts = typeof api.listSources === 'function' ? api.listSources() : []; } catch (_) { scripts = []; }
+    const backendMap = new Map();
+    try {
+      const backendList = typeof api.listSourceBackends === 'function' ? api.listSourceBackends() : [];
+      for (const item of Array.isArray(backendList) ? backendList : []) {
+        if (item && item.name) backendMap.set(item.name, Array.isArray(item.backends) ? item.backends : []);
+      }
+    } catch (_) { /* 旧插件没有后端代管接口时保持空列表 */ }
     const health = readHealth();
     health.version = HEALTH_VERSION;
     health.routeTable = buildRouteTable(health.sources, scripts);
@@ -2509,6 +2516,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
         autoSkipped: blockedBy.length > 0,
         autoSkipReason: reason,
         managedNote,
+        backends: backendMap.get(script.name) || [],
       };
     });
     const summary = { total: merged.length, healthy: 0, degraded: 0, cooldown: 0, disabled: 0, merged: 0, unchecked: 0, removed: 0 };

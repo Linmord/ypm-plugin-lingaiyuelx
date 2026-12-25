@@ -707,6 +707,65 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, await sourceManager.getState());
     }
 
+    if (url.pathname === '/api/sources/backends' && req.method === 'GET') {
+      const name = String(url.searchParams.get('name') || '').trim();
+      try {
+        const api = await pluginApi();
+        if (typeof api.listSourceBackends !== 'function') {
+          return json(res, 400, { error: '当前插件版本不支持动态后端管理' });
+        }
+        if (name) {
+          const source = api.listSourceBackends(name);
+          return json(res, 200, { ok: true, source, backends: (source && source.backends) || [] });
+        }
+        const sources = api.listSourceBackends();
+        return json(res, 200, { ok: true, sources: Array.isArray(sources) ? sources : [] });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    if (url.pathname === '/api/sources/backends' && req.method === 'POST') {
+      const body = (await readBody(req)) || {};
+      const name = String(body.name || '').trim();
+      const backendKey = String(body.backendKey || body.key || '').trim();
+      if (!name || !backendKey) return json(res, 400, { error: '缺少音源名称或后端 key' });
+      const patch = body.patch && typeof body.patch === 'object' ? body.patch : body;
+      try {
+        const api = await pluginApi();
+        if (typeof api.setSourceBackendPolicy !== 'function') {
+          return json(res, 400, { error: '当前插件版本不支持动态后端管理' });
+        }
+        const backend = api.setSourceBackendPolicy({ name, backendKey, patch });
+        log('更新动态后端策略「' + name + ' / ' + backendKey + '」');
+        const source = typeof api.listSourceBackends === 'function' ? api.listSourceBackends(name) : null;
+        return json(res, 200, { ok: true, backend, source, state: await sourceManager.getState() });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    if (url.pathname === '/api/sources/backends/reset' && req.method === 'POST') {
+      const body = (await readBody(req)) || {};
+      const name = String(body.name || '').trim();
+      const backendKey = String(body.backendKey || body.key || '').trim();
+      const mode = String(body.mode || 'stats').toLowerCase();
+      if (!name) return json(res, 400, { error: '缺少音源名称' });
+      try {
+        const api = await pluginApi();
+        if (typeof api.resetSourceBackendStats !== 'function') {
+          return json(res, 400, { error: '当前插件版本不支持动态后端管理' });
+        }
+        const source = mode === 'cooldown' && typeof api.resetSourceBackendCooldown === 'function'
+          ? api.resetSourceBackendCooldown({ name, backendKey: backendKey || undefined })
+          : api.resetSourceBackendStats({ name, backendKey: backendKey || undefined });
+        log((mode === 'cooldown' ? '重置动态后端冷却「' : '清空动态后端统计「') + name + (backendKey ? ' / ' + backendKey : '') + '」');
+        return json(res, 200, { ok: true, source, state: await sourceManager.getState() });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
     if (url.pathname === '/api/sources/subscription') {
       return json(res, 200, await sourceManager.getState());
     }

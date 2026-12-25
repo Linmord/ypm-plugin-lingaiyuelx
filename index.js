@@ -1660,6 +1660,18 @@ export function clearSources() {
   luoxue.clearScripts();
   return [];
 }
+export function listSourceBackends(name) {
+  return luoxue.listSourceBackends(name);
+}
+export function setSourceBackendPolicy(nameOrObj, backendKey, patch) {
+  return luoxue.setSourceBackendPolicy(nameOrObj, backendKey, patch);
+}
+export function resetSourceBackendStats(nameOrObj, backendKey) {
+  return luoxue.resetSourceBackendStats(nameOrObj, backendKey);
+}
+export function resetSourceBackendCooldown(nameOrObj, backendKey) {
+  return luoxue.resetSourceBackendCooldown(nameOrObj, backendKey);
+}
 
 export function accounts() {
   return {

@@ -12,6 +12,7 @@ import { scoped } from './storage.js';
 import { findId } from './searchid.js';
 import { cappedTimeoutMs, pushAmbientDeadline, popAmbientDeadline } from './deadline.js';
 import { unmaskText, unwrapMaskedUrl } from './unmask.js';
+import { createBackendManager } from './lx-backends.js';
 import { cleanErrorText } from './error-text.js';
 import {
   currentNoticeMode, noticeSeen, clearPendingNotice, deferNotice, showLiveNotice, sameNoticeTrack,
@@ -55,6 +56,7 @@ const PLATFORM_LABEL = {
 /** 已加载的音源：key 是用户起的名字。脚本原文存 host.files，跨进程每次按磁盘同步 */
 const loaded = new Map();
 const store = scoped('luoxue');
+const backendManager = createBackendManager({ files: filesApi, store });
 const STORE_FILE = 'luoxue/scripts.json';
 const HEALTH_FILE = 'luoxue/health.json';
 const AUTO_STATE_FILE = 'luoxue/auto-maintenance.json';
@@ -722,7 +724,8 @@ function parseScriptInfo(sourceText, fallbackName) {
   return info;
 }
 
-function createHost(name, sandbox, sourceText) {
+function createHost(name, sandbox, sourceText, options = {}) {
+  const trackBackends = Boolean(options && options.trackBackends === true);
   const handlers = {};
   const hostCrypto = typeof host !== 'undefined' && host.crypto ? host.crypto : null;
   const scriptInfo = parseScriptInfo(sourceText, name);
@@ -744,31 +747,64 @@ function createHost(name, sandbox, sourceText) {
     request(url, options, callback) {
       // 洛雪脚本用的是回调风格：request(url, opts, (err, resp, body) => {})
       const opts = options || {};
+      const method = String(opts.method || 'GET');
+      const requestUrl = typeof url === 'string' ? url : String(url == null ? '' : url);
+      let activeTrace = null;
+      const done = (err, resp, body) => {
+        if (typeof callback !== 'function') return;
+        const invoke = () => {
+          try { callback(err, resp, body); }
+          catch (e) { console.warn('[luoxue] 脚本 request 回调异常: ' + (e && e.message ? e.message : String(e))); }
+        };
+        if (activeTrace) backendManager.withTrace(activeTrace, invoke);
+        else invoke();
+      };
+      let plan = null;
+      if (trackBackends) {
+        activeTrace = backendManager.traceForRequest(name);
+        plan = backendManager.beginRequest({ source: name, method, url: requestUrl, trace: activeTrace });
+        if (plan.trace) activeTrace = plan.trace;
+        if (plan.action === 'block') {
+          done(plan.error, plan.resp, plan.resp.body);
+          return;
+        }
+      }
       const scriptTimeout = Number(opts.timeout);
-      const requestTimeout = Number.isFinite(scriptTimeout) && scriptTimeout > 0
+      let requestTimeout = Number.isFinite(scriptTimeout) && scriptTimeout > 0
         ? Math.min(scriptTimeout, TIMEOUT)
         : TIMEOUT;
+      if (plan && plan.policy && plan.policy.timeoutMs > 0) {
+        requestTimeout = Math.min(requestTimeout, plan.policy.timeoutMs);
+      }
       const init = {
-        method: opts.method || 'GET',
+        method,
         headers: Object.fromEntries(Object.entries(opts.headers || {}).map(([key, value]) => [key, typeof value === 'string' ? unmaskText(value) : value])),
         signal: AbortSignal.timeout(cappedTimeoutMs(requestTimeout)),
       };
       if (opts.body !== undefined) {
         init.body = typeof opts.body === 'string' ? unmaskText(opts.body) : JSON.stringify(opts.body);
       }
-      const done = (err, resp, body) => {
-        if (typeof callback !== 'function') return;
-        try { callback(err, resp, body); }
-        catch (e) { console.warn('[luoxue] 脚本 request 回调异常: ' + (e && e.message ? e.message : String(e))); }
+      const startFetch = () => {
+        try {
+          fetch(unwrapMaskedUrl(requestUrl), init)
+            .then(async (res) => {
+              const text = await res.text();
+              const headers = {};
+              try { res.headers.forEach((v, k) => { headers[k] = v; }); } catch (_) { /* 有些实现不支持遍历 */ }
+              if (plan) backendManager.finishHttp(plan, { status: res.status, body: text });
+              done(null, { statusCode: res.status, headers, body: text }, text);
+            })
+            .catch((err) => {
+              if (plan) backendManager.finishHttp(plan, { status: 0, error: err });
+              done(err, null, null);
+            });
+        } catch (err) {
+          if (plan) backendManager.finishHttp(plan, { status: 0, error: err });
+          done(err, null, null);
+        }
       };
-      fetch(unwrapMaskedUrl(url), init)
-        .then(async (res) => {
-          const text = await res.text();
-          const headers = {};
-          try { res.headers.forEach((v, k) => { headers[k] = v; }); } catch (_) { /* 有些实现不支持遍历 */ }
-          done(null, { statusCode: res.status, headers, body: text }, text);
-        })
-        .catch((err) => done(err, null, null));
+      if (plan) backendManager.scheduleRequest(plan, startFetch);
+      else startFetch();
     },
     env: 'desktop',
     version: '2.0.0',
@@ -835,7 +871,7 @@ function loadInto(name, source, importedAt, extra = {}) {
   };
 
   const sandbox = { inited: null, updateAlert: null };
-  const lx = createHost(key, sandbox, fullText);
+  const lx = createHost(key, sandbox, fullText, { trackBackends: true });
   const timerRuntime = createScriptTimerRuntime(sandbox);
 
   // 用 new Function 构造一个作用域：脚本里 const {EVENT_NAMES...} = globalThis.lx
@@ -959,7 +995,7 @@ export async function probeScript(name, source, { timeoutMs = PROBE_WAIT } = {})
   const text = String(source);
   const key = String(name || '').trim() || 'probe';
   const sandbox = { inited: null, updateAlert: null };
-  const lx = createHost(key, sandbox, text);
+  const lx = createHost(key, sandbox, text, { trackBackends: false });
   const timerRuntime = createScriptTimerRuntime(sandbox);
   const previous = globalThis.lx;
   let executionError = null;
@@ -1217,21 +1253,44 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     qualities[source] = Array.isArray(values) ? values.map(String) : [];
   }
   const rawHandler = lx.__handlers.request;
+  const traceResultUrl = (value) => {
+    if (typeof value !== 'string') return '';
+    try { return unwrapMaskedUrl(value).trim(); } catch (_) { return value.trim(); }
+  };
   const handler = (payload) => {
     if (timerRuntime) timerRuntime.activeRequests++;
+    const trace = backendManager.beginTrace({
+      source: key,
+      platform: payload && payload.source ? payload.source : '',
+      quality: payload && payload.info && payload.info.type ? payload.info.type : '',
+    });
     let result;
     try {
-      result = rawHandler(payload);
+      result = backendManager.withTrace(trace, () => rawHandler(payload));
     } catch (e) {
+      backendManager.finishTrace(trace, { ok: false, error: e });
       if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
       throw e;
     }
     if (result && typeof result.then === 'function') {
-      if (!timerRuntime) return result;
-      return result.finally(() => {
+      const tracked = result.then(
+        (value) => {
+          const url = traceResultUrl(value);
+          backendManager.finishTrace(trace, { ok: Boolean(url), url });
+          return value;
+        },
+        (err) => {
+          backendManager.finishTrace(trace, { ok: false, error: err });
+          throw err;
+        },
+      );
+      if (!timerRuntime) return tracked;
+      return tracked.finally(() => {
         timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
       });
     }
+    const url = traceResultUrl(result);
+    backendManager.finishTrace(trace, { ok: Boolean(url), url });
     if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
     return result;
   };
@@ -2292,6 +2351,7 @@ export function removeScript(name) {
   const hadPreserved = preservedScripts.delete(key);
   if (!hadLoaded && !hadLazy && !hadPreserved) fail('unavailable', t('找不到这个音源'));
   currentOrder = currentOrder.filter((item) => item !== key);
+  backendManager.removeSource(key);
   persist();
 }
 
@@ -2302,7 +2362,78 @@ export function clearScripts() {
   lazyPending = [];
   preservedScripts = new Map();
   currentOrder = [];
+  backendManager.clearAll();
   persist();
+}
+
+const BACKEND_POLICY_KEYS = [
+  'enabled', 'priority', 'preferred', 'tier', 'failureThreshold', 'cooldownMs',
+  'timeoutMs', 'maxConcurrent', 'minIntervalMs',
+];
+
+function backendArgs(nameOrObj, backendKey, patch) {
+  if (nameOrObj && typeof nameOrObj === 'object') {
+    const name = nameOrObj.name ?? nameOrObj.source;
+    const key = nameOrObj.backendKey ?? nameOrObj.backend ?? nameOrObj.key ?? backendKey;
+    let p = nameOrObj.patch;
+    if (!p || typeof p !== 'object') {
+      p = {};
+      for (const field of [...BACKEND_POLICY_KEYS, 'resetCooldown', 'reset', 'resetStats', 'remove', 'delete']) {
+        if (nameOrObj[field] !== undefined) p[field] = nameOrObj[field];
+      }
+    }
+    return { name, key, patch: p || {}, mode: nameOrObj.mode };
+  }
+  return { name: nameOrObj, key: backendKey, patch: patch || {}, mode: '' };
+}
+
+/** 列出已加载/存在策略的音源的黑盒后端统计与策略。不传 name 返回数组；传 name 返回单个源对象。 */
+export function listSourceBackends(name) {
+  syncFromDisk();
+  const requested = name && typeof name === 'object' ? (name.name ?? name.source) : name;
+  if (requested !== undefined && requested !== null && String(requested).trim()) {
+    return backendManager.listSource(String(requested).trim());
+  }
+  const names = new Set();
+  for (const key of loaded.keys()) names.add(key);
+  for (const { item } of lazyItems) {
+    const n = scriptNameOf(item);
+    if (n) names.add(n);
+  }
+  for (const [key, item] of preservedScripts) {
+    if (item && typeof item.source === 'string') names.add(key);
+  }
+  return backendManager.listAll([...names]);
+}
+
+/** 设置某个源某个后端的策略；变更写入 luoxue/backends.json 并立即对本进程下一次 lx.request 生效。 */
+export function setSourceBackendPolicy(nameOrObj, backendKey, patch) {
+  const args = backendArgs(nameOrObj, backendKey, patch);
+  const name = String(args.name || '').trim();
+  const key = String(args.key || '').trim();
+  if (!name) fail('setup', '缺少音源名称');
+  if (!key) fail('setup', '缺少后端 key');
+  return backendManager.setPolicy(name, key, args.patch);
+}
+
+/** 重置某个源（或指定后端）的运行统计；mode:'cooldown' 时只清冷却。 */
+export function resetSourceBackendStats(nameOrObj, backendKey) {
+  const args = backendArgs(nameOrObj, backendKey);
+  const name = String(args.name || '').trim();
+  if (!name) fail('setup', '缺少音源名称');
+  const mode = String(args.mode || '').toLowerCase();
+  if (mode === 'cooldown' || mode === 'reset-cooldown') {
+    return backendManager.resetAllCooldowns(name, args.key ? String(args.key).trim() : undefined);
+  }
+  return backendManager.resetStats(name, args.key ? String(args.key).trim() : undefined);
+}
+
+/** 手动解除冷却（可只指定一个后端）。 */
+export function resetSourceBackendCooldown(nameOrObj, backendKey) {
+  const args = backendArgs(nameOrObj, backendKey);
+  const name = String(args.name || '').trim();
+  if (!name) fail('setup', '缺少音源名称');
+  return backendManager.resetAllCooldowns(name, args.key ? String(args.key).trim() : undefined);
 }
 
 /**

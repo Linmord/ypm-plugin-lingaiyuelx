@@ -189,6 +189,18 @@
   .cap-item.err b, .cap-item.err small { color: var(--err); }
   .cap-none { color: var(--faint); font-size: 10.5px; }
   .cap-legacy { grid-column: 1 / -1; }
+  .lx-backends { margin-top: 7px; border: 1px dashed var(--line-soft); border-radius: 7px; padding: 5px 7px; background: rgba(255, 255, 255, .012); }
+  .lx-backends > summary { cursor: pointer; color: var(--muted); font-size: 10.5px; line-height: 1.5; }
+  .lx-backends > summary .hint { margin-left: 6px; color: var(--faint); font-size: 9.5px; }
+  .lx-backend-wrap { overflow-x: auto; margin-top: 5px; }
+  .lx-backend-table { width: 100%; border-collapse: collapse; font-size: 10px; color: var(--muted); }
+  .lx-backend-table th { text-align: left; font-weight: 500; color: var(--faint); padding: 3px 5px; border-bottom: 1px solid var(--line-soft); white-space: nowrap; }
+  .lx-backend-table td { padding: 4px 5px; border-bottom: 1px solid rgba(255, 255, 255, .035); vertical-align: middle; }
+  .lx-backend-table tr:last-child td { border-bottom: 0; }
+  .lx-backend-key { color: var(--text); font-family: ui-monospace, Consolas, monospace; font-size: 9.5px; word-break: break-all; }
+  .lx-backend-acts { display: flex; gap: 4px; flex-wrap: wrap; }
+  .lx-backend-acts button { padding: 2px 6px; font-size: 9.5px; }
+  .lx-backend-empty { color: var(--faint); font-size: 10px; margin-top: 5px; }
   button.cap-detail-item { align-items: center; justify-content: center; padding: 4px 6px; border-style: dashed; background: transparent; color: var(--muted); text-align: center; }
   button.cap-detail-item:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--text); }
   .merged-note { margin-top: 6px; padding: 6px 8px; border: 1px dashed var(--line); border-radius: 7px; color: var(--muted); font-size: 11px; }
@@ -1116,6 +1128,56 @@ const sourceMode = settings && settings.sourceMode === 'manual' ? 'manual' : 'au
   '</div>';
 }
 
+function lxBackendStatus(backend) {
+  const now = Date.now();
+  if (backend.enabled === false) return { cls: 'err', text: '已禁用' };
+  if (backend.coolingDown || (Number(backend.cooldownUntil) || 0) > now) {
+    return { cls: 'info', text: '冷却至 ' + fmtTime(backend.cooldownUntil) };
+  }
+  if (backend.halfOpenInFlight) return { cls: 'warn', text: '半开试探中' };
+  const failures = Number(backend.consecutiveFailures) || 0;
+  if (failures > 0) return { cls: 'warn', text: '连续失败 ' + failures + '/' + (backend.failureThreshold || 3) };
+  return { cls: 'on', text: '正常' };
+}
+
+function lxBackendRoutes(routes) {
+  const parts = [];
+  for (const [platform, table] of Object.entries(routes || {})) {
+    if (!table || typeof table !== 'object') continue;
+    for (const [quality, cell] of Object.entries(table)) {
+      if (!cell || (!cell.calls && !cell.ok && !cell.fail)) continue;
+      parts.push(platform + '·' + (lxQualityLabel(quality) || quality) + ' ' + (Number(cell.ok) || 0) + '/' + (Number(cell.calls) || 0));
+    }
+  }
+  return parts.join('，') || '—';
+}
+
+function backendRowsHtml(backends) {
+  if (!Array.isArray(backends) || !backends.length) return '';
+  const rows = backends.map((backend) => {
+    const key = backend.key || backend.backendKey || '';
+    const status = lxBackendStatus(backend);
+    const blocked = Number(backend.blocked) || 0;
+    return '<tr>' +
+      '<td><div class="lx-backend-key" title="' + esc(key) + '">' + esc(key) + '</div>' +
+        (backend.preferred || Number(backend.priority) ? '<small class="hint">优先级 ' + esc(backend.priority || 0) + (backend.preferred ? ' · 首选' : '') + '</small>' : '') + '</td>' +
+      '<td>' + (Number(backend.calls) || 0) + ' / <b style="color:var(--ok)">' + (Number(backend.ok) || 0) + '</b> / <b style="color:var(--err)">' + (Number(backend.fail) || 0) + '</b> / ' + blocked + (blocked ? ' <small class="hint">阻塞</small>' : '') + '</td>' +
+      '<td>' + fmtMs(backend.avgMs || 0) + '</td>' +
+      '<td>' + esc(lxBackendRoutes(backend.routes)) + '</td>' +
+      '<td><span class="badge ' + status.cls + '">' + esc(status.text) + '</span></td>' +
+      '<td><div class="lx-backend-acts">' +
+        '<button class="ghost sm" data-act="lx-backend-toggle" data-source="' + esc(backend.source || '') + '" data-key="' + esc(key) + '" data-enabled="' + (backend.enabled === false ? '0' : '1') + '" type="button">' + (backend.enabled === false ? '启用' : '禁用') + '</button>' +
+        '<button class="ghost sm" data-act="lx-backend-reset" data-source="' + esc(backend.source || '') + '" data-key="' + esc(key) + '" type="button" title="清除连续失败与冷却，下一次请求可立即试探">重置冷却</button>' +
+        '<button class="ghost sm" data-act="lx-backend-reset-stats" data-source="' + esc(backend.source || '') + '" data-key="' + esc(key) + '" type="button" title="清空该后端的调用与成功统计">清统计</button>' +
+      '</div></td>' +
+    '</tr>';
+  }).join('');
+  return '<details class="lx-backends" open><summary>动态后端（' + backends.length + '）<span class="hint">黑盒发现 · 策略持久化 · 优先级仅作排序/语义，屏蔽其它后端可在固定串行链中近似优先</span></summary>' +
+    '<div class="lx-backend-wrap"><table class="lx-backend-table"><thead><tr>' +
+      '<th>后端 host/path</th><th>调用 / 成功 / 失败 / 阻塞</th><th>平均耗时</th><th>平台·档位（成功/调用）</th><th>状态</th><th>操作</th>' +
+    '</tr></thead><tbody>' + rows + '</tbody></table></div></details>';
+}
+
 function luoxueBlock(lx, settings = {}) {
   const scripts = (lx && lx.scripts) || [];
   const sub = (lx && lx.subscription) || {};
@@ -1256,6 +1318,7 @@ function luoxueBlock(lx, settings = {}) {
             (script.merged
               ? '<div class="merged-note">' + esc(script.autoSkipReason || '内嵌子源已由独立音源托管，已跳过重复调用') + '</div>'
               : capRowsHtml(platforms, health, script.name)) +
+            backendRowsHtml((script.backends || []).map((item) => ({ source: script.name, ...item }))) +
             (diagnostic ? '<details class="diag ' + (errText ? 'diag-err' : '') + '"><summary>' + esc(truncate(diagnostic, 110)) + '</summary><div class="diag-body">' + esc(diagnostic) + '</div></details>' : '') +
           '</div></div></article>';
       }).join('')
@@ -2184,6 +2247,10 @@ function lxSignature(lx) {
       script.merged ? 1 : 0, script.autoSkipReason || '', script.managedNote || '',
       (script.blockedBy || []).join(','), (script.activeChildren || []).join(','),
       script.health || 0,
+      (script.backends || []).map((b) => [
+        b.key, b.enabled, b.calls, b.ok, b.fail, b.blocked, b.avgMs, b.cooldownUntil,
+        b.coolingDown ? 1 : 0, b.halfOpenInFlight ? 1 : 0, b.consecutiveFailures, b.routes || 0,
+      ]),
     ]),
     sub: lx.subscription ? [
       lx.subscription.syncing, lx.subscription.checking,
@@ -2495,6 +2562,25 @@ document.addEventListener('click', async (event) => {
       } else if (act === 'lx-enable') {
         await api('/api/sources/enable', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: btn.dataset.name }) });
         toast('已重新启用，正在复检可用性…');
+      } else if (act === 'lx-backend-toggle') {
+        const enabled = btn.dataset.enabled !== '1';
+        await api('/api/sources/backends', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: btn.dataset.source, backendKey: btn.dataset.key, patch: { enabled } }),
+        });
+        toast(enabled ? '后端已启用' : '后端已禁用：脚本再次请求该后端会立即失败并走回退');
+      } else if (act === 'lx-backend-reset') {
+        await api('/api/sources/backends/reset', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: btn.dataset.source, backendKey: btn.dataset.key, mode: 'cooldown' }),
+        });
+        toast('已重置冷却，下一次请求可立即试探该后端');
+      } else if (act === 'lx-backend-reset-stats') {
+        await api('/api/sources/backends/reset', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: btn.dataset.source, backendKey: btn.dataset.key, mode: 'stats' }),
+        });
+        toast('已清空该后端运行统计');
       } else if (act === 'lx-move') {
         const names = (lastLx && lastLx.scripts ? lastLx.scripts : []).map((script) => script.name);
         const at = names.indexOf(btn.dataset.name);

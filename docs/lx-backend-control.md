@@ -1,0 +1,132 @@
+# 洛雪音源黑盒后端管理
+
+不反混淆、不改脚本，在宿主垫片层管理 LX 音源内部的多个网络「后端」。
+
+## 背景
+
+PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端分析（`detectBackendProfile` / `buildWrapperPlans`）依赖明文结构，混淆脚本无法拆出内部后端。无论脚本如何混淆，请求最终都会经过 `createHost()` 注入的 `lx.request(url, options, callback)`（`shared/luoxue.js`），`musicUrl` 结果则通过 `register()` 包装的 handler 返回。因此可以在宿主侧做后端发现、统计与治理：
+
+- 不反混淆、不改脚本；
+- 不访问真实外网即可测试（测试全部 mock `fetch`）；
+- 对普通明文多后端源同样有效，与旧静态 `多后端` 标签并存。
+
+## 黑盒后端识别
+
+`shared/lx-backends.js` 的 `normalizeBackendKey(method, url)` 只看 host + pathname：
+
+- 去 query / hash，host 小写（保留显式端口）；
+- 压缩重复斜杠、去尾部斜杠；
+- 动态段归一：纯数字 → `:n`，UUID / 长 hex / 日期 / 长度 ≥ 12 且字母数字混合 / 长不透明串 → `:id`；
+- 例：`https://api.vkeys.cn/music/tencent/song/link?mid=...` → `api.vkeys.cn/music/tencent/song/link`；
+- 同域不同路径保持区分：`103.79.184.97/api/music/url` 与 `103.79.184.97/api/music/decrypt` 是两个后端；
+- 非法/空/非 http(s) URL 不抛错，归为 `invalid:<method>:<片段>`；
+- 单源运行态最多 80 个后端：79 个独立 key + 1 个 `overflow:other` 桶承接超限请求。
+
+## 运行态统计与成功归因
+
+每个已加载音源在内存中维护后端运行态（统计不持久化）：
+
+`calls / ok / fail / timeouts / blocked / unattributed / httpOk / httpFail / cooldownUntil / coolingDown / halfOpenInFlight / avgMs / lastMs / lastStatus / lastError / firstSeen / lastSeen / consecutiveFailures / routes{platform:{quality:{calls,ok,fail,lastSeen,lastSuccessAt}}}`。
+
+归因语义：
+
+- 每次进入 `lx.request` 计 `calls`（包括被策略阻塞的调用）；禁用/冷却快速失败计 `blocked`，不发真实 `fetch`。
+- 真实 HTTP 2xx 计 `httpOk`；非 2xx、网络错误、超时计 `httpFail / fail / consecutiveFailures`，超时额外计 `timeouts`。
+- `musicUrl` 成功归因：`register()` 包装的 handler 在调用原 `rawHandler` 前后开启 trace；每个 `lx.request` 归入当前 trace，回调在 trace 上下文中执行以把脚本回调里的下一跳请求继续归到同一 trace；异步无同步栈时按同源活动 trace 兜底（并发时取最近活动 trace，接受近似）。
+- handler 成功后按结果 URL 匹配 trace 中的请求：优先响应体包含结果 URL（含 JSON 转义形式），其次请求 URL 相同，其次结果 URL 归一化后与后端 key 相同，最后兜底最近一次 HTTP 2xx 请求。命中的后端 `ok++`、对应 `(source 平台, quality)` 的 `routes[platform][quality].ok++`，并清空连续失败/冷却/半开标志。其他 HTTP 2xx 但未产出结果的尝试只记 `unattributed`，不记失败，避免误伤辅助接口。
+- handler 失败（抛错/reject/空 URL）时，trace 中 HTTP 2xx 但未产出结果的后端记 `fail / consecutiveFailures` 并参与冷却判定；非 2xx 已在 HTTP 完成时计过失败。
+- trace 历史上限 30 条/源，单 trace 请求上限 40 条，响应体只保留前 64 KB；路由维度按平台/档位封顶。
+
+## 策略与持久化
+
+策略按 `source + backendKey` 保存到 `luoxue/backends.json`（经现有 `host.files.readText/write`，无 files 时回落 storage），结构带版本号：
+
+```json
+{
+  "version": 1,
+  "sources": {
+    "音源名": {
+      "api.example.test/music/url": {
+        "enabled": true,
+        "priority": 0,
+        "preferred": false,
+        "tier": 0,
+        "failureThreshold": 3,
+        "cooldownMs": 300000,
+        "timeoutMs": 0,
+        "maxConcurrent": 0,
+        "minIntervalMs": 0,
+        "updatedAt": 1760000000000
+      }
+    }
+  }
+}
+```
+
+字段：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | `false` 时 `lx.request` 不真正发网络，立即回调 `Error('backend disabled')`（`code=BACKEND_DISABLED`，`resp.statusCode=503`），脚本自己的失败回退会立刻尝试下一个后端 |
+| `priority` / `preferred` / `tier` | `0` / `false` / `0` | 仅用于列表排序/语义提示；脚本内部调用顺序不可改写，优先级通过屏蔽其它后端让固定串行链快速失败来近似体现 |
+| `failureThreshold` | `3` | 连续真实失败/归因失败达到阈值进入冷却 |
+| `cooldownMs` | `300000` | 冷却时长；0 表示不自动冷却 |
+| `timeoutMs` | `0` | 单请求超时覆盖，实际取与脚本超时、全局 `TIMEOUT(5000)` 的最小值 |
+| `maxConcurrent` | `0` | 该后端并发上限；0 不限制 |
+| `minIntervalMs` | `0` | 该后端相邻请求启动的最小间隔；0 不限制 |
+
+冷却与半开：
+
+- 连续失败达到阈值且 `cooldownMs > 0` 时设置 `cooldownUntil = now + cooldownMs`；
+- 冷却期内请求快速失败：`Error('backend cooling down')`（`code=BACKEND_COOLDOWN`，`resp.statusCode=503`），不发网络；
+- 到期后只放行一个半开试探请求，其他并发请求继续快速失败；试探成功后清空连续失败/冷却，失败则重新冷却；
+- 手动“重置冷却”会清零 `consecutiveFailures / cooldownUntil / halfOpenInFlight`，下一次请求即可试探。
+
+策略每次请求按文件文本缓存读取（跨进程控制台改写文件后播放器下一次请求即生效，无需重新导入或重载脚本）；API 修改也会立即写入并生效。
+
+## 插件 / 运行时 API
+
+`shared/luoxue.js` 导出，`index.js` 透传：
+
+- `listSourceBackends(name?)`
+  - 不传参数返回 `[{ name, backends: [...] }]`；传音源名返回单个 `{ name, backends: [...] }`。
+  - 每个 backend 同时带策略字段（顶层 + `policy`）和运行统计、`coolingDown`、`halfOpenInFlight`、`routes` 等。
+- `setSourceBackendPolicy(name, backendKey, patch)`，也支持对象参数 `{ name, backendKey, patch }`；patch 支持上述策略字段，以及 `resetCooldown: true`、`remove: true`、`resetStats: true`；每源策略条目上限 80。
+- `resetSourceBackendStats(name, backendKey?)`：清空统计（保留策略）；对象参数支持 `{ name, backendKey, mode: 'stats' | 'cooldown' }`。
+- `resetSourceBackendCooldown(name, backendKey?)`：只重置冷却/连续失败/半开标志。
+
+删除音源时清理该源策略与运行态；`clearScripts()` 清理全部。
+
+## 控制台 API 与 UI
+
+`console/server.mjs` 新增（沿用本地无鉴权 JSON 路由模式）：
+
+- `GET /api/sources/backends`（可选 `?name=`）→ `{ ok, sources }` 或 `{ ok, source, backends }`
+- `POST /api/sources/backends` body `{ name, backendKey, patch }` → 更新策略并返回 `{ ok, backend, source, state }`
+- `POST /api/sources/backends/reset` body `{ name, backendKey?, mode: 'stats' | 'cooldown' }` → 重置并返回 `{ ok, source, state }`
+
+`console/sources.mjs` 的 `getState()` 给每个 script 附加 `backends`；`console/index.html` 在音源行容量下方渲染可折叠「动态后端」表格：host/path、调用/成功/失败/阻塞、平均耗时、平台·档位（成功/调用）、状态（已禁用/冷却至…/半开试探中/连续失败 n/正常）、启用/禁用、重置冷却、清统计。旧的静态 `多后端` 标签保留。
+
+已知跨进程限制：播放器与控制台是不同进程，内存运行态统计各自独立；控制台 UI 看到的是控制台进程内的统计（导入/检查/评测流量），策略文件跨进程立即生效。
+
+## 限制
+
+- 不能真正拆分混淆脚本或改变其内部调用顺序；若脚本并行竞速多个后端，无法通过策略重排竞速顺序，只能禁用/冷却某个后端或让其快速失败。
+- 优先级仅作排序/语义；要在串行链里近似优先某个后端，可禁用其它后端或依赖失败快速回退。
+- trace 关联基于同步栈 + 回调上下文 + 按源活动 trace 兜底；多并发/异步定时器发起的请求不保证绝对精确，成功结果按响应体/URL 归因尽量准确。
+- 运行态统计不持久化；策略持久化；跨进程运行态不共享。
+- 非法 URL 或高度动态路径会被归到 `invalid:*` / `:id` / overflow 桶，粒度有限。
+
+## 测试
+
+`tests/lx-backend-control.test.mjs`（全部 mock `fetch`，不访问真实外网）覆盖：
+
+1. 混淆风格脚本串行 3 个不同 URL 后端：自动发现、去 query、500 / HTTP 200 业务错误 / 成功 JSON URL 的归因与平台档位统计；
+2. 禁用第 1 个后端：快速失败且不真实 fetch、第 2 个立即接管；重新启用恢复；策略写入 `luoxue/backends.json`；
+3. 连续失败达阈值 → 冷却期不发网络 → 到期半开试探成功恢复；手动 reset 立即试探；半开并发只放行一个试探；
+4. 策略字段持久化/外部改写重读立即生效/删除音源清理/默认无策略不生成文件且行为不变；
+5. URL 归一化（含 `103.79.184.97/api/music/url` vs `/decrypt`）、90 个不同后端封顶 80 与 `overflow:other`、畸形 URL 不崩；
+6. `timeoutMs` 覆盖单请求超时且不超过全局上限，重置统计清零并保留策略；
+7. `maxConcurrent` / `minIntervalMs` 限流调度。
+
+全量 `node --test tests/*.mjs` 通过。

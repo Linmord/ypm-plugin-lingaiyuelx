@@ -1,0 +1,973 @@
+// 洛雪音源「后端」黑盒治理。
+//
+// 不反混淆脚本、不改脚本：所有网络请求最终都要走宿主注入的 lx.request，所以
+// 在垫片层按 (host + 归一化 pathname) 识别后端，记录运行态并执行策略。策略持久化
+// 到 luoxue/backends.json，运行态只保存在内存里（跨进程不共享，策略每次按文件文本刷新）。
+
+export const BACKENDS_FILE = 'luoxue/backends.json';
+export const BACKENDS_VERSION = 1;
+export const MAX_BACKENDS_PER_SOURCE = 80;
+export const MAX_TRACE_HISTORY = 30;
+export const MAX_TRACE_REQUESTS = 40;
+export const MAX_TRACE_ACTIVE = 12;
+export const MAX_RESPONSE_BODY = 64 * 1024;
+export const MAX_ROUTE_PLATFORMS = 12;
+export const MAX_ROUTE_QUALITIES = 16;
+export const OVERFLOW_BACKEND_KEY = 'overflow:other';
+
+export const DEFAULT_POLICY = Object.freeze({
+  enabled: true,
+  priority: 0,
+  preferred: false,
+  tier: 0,
+  failureThreshold: 3,
+  cooldownMs: 5 * 60 * 1000,
+  timeoutMs: 0,
+  maxConcurrent: 0,
+  minIntervalMs: 0,
+});
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HEX_RE = /^[0-9a-f]{16,}$/i;
+const LONG_OPAQUE_RE = /^[A-Za-z0-9_-]{24,}={0,2}$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[T_]\d{2}:\d{2}(?::\d{2})?)?$/;
+
+function clampInt(value, min, max, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(num)));
+}
+
+function normalizeSegment(segment) {
+  if (!segment) return '';
+  if (/^\d+$/.test(segment)) return ':n';
+  if (UUID_RE.test(segment) || HEX_RE.test(segment) || DATE_RE.test(segment)) return ':id';
+  if (segment.length >= 12 && /[a-z]/i.test(segment) && /\d/.test(segment)) return ':id';
+  if (LONG_OPAQUE_RE.test(segment)) return ':id';
+  return segment;
+}
+
+function sanitizeInvalidPart(value) {
+  return String(value == null ? '' : value)
+    .split(/[?#]/)[0]
+    .replace(/\s+/g, '_')
+    .slice(0, 120) || 'empty';
+}
+
+/**
+ * 把一次请求的 URL 归一化成后端 key：host + 去动态串后的 pathname，去 query/hash。
+ * 例：https://api.vkeys.cn/music/tencent/song/link?mid=123 -> api.vkeys.cn/music/tencent/song/link
+ * 非法 URL 不抛错，退化为 invalid:<method>:<片段>。
+ */
+export function normalizeBackendKey(method, url) {
+  const verb = String(method || 'GET').toLowerCase() || 'get';
+  if (typeof url !== 'string' || !url.trim()) return `invalid:${verb}:empty`;
+  let parsed;
+  try {
+    parsed = new URL(url.trim());
+  } catch (_) {
+    return `invalid:${verb}:${sanitizeInvalidPart(url)}`;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return `invalid:${verb}:${parsed.protocol.replace(/:$/, '') || 'unknown'}`;
+  }
+  const host = String(parsed.host || '').toLowerCase().replace(/\.$/, '');
+  let path = parsed.pathname || '/';
+  path = path.replace(/\/{2,}/g, '/');
+  const segments = path.split('/').filter(Boolean).map(normalizeSegment);
+  path = '/' + segments.join('/');
+  if (path.length > 1) path = path.replace(/\/+$/, '');
+  let key = `${host}${path || '/'}`;
+  if (key.length > 240) key = key.slice(0, 239) + '…';
+  return key;
+}
+
+export function splitBackendKey(key) {
+  const text = String(key || '');
+  const idx = text.indexOf('/');
+  if (idx < 0) return { host: text, path: '/' };
+  return { host: text.slice(0, idx), path: text.slice(idx) || '/' };
+}
+
+function basePolicy() {
+  return { ...DEFAULT_POLICY };
+}
+
+/** 合并并约束策略字段。patch 支持 priority/tier/preferred/enabled/阈值/冷却/超时/并发/间隔。 */
+export function normalizePolicy(patch, base = DEFAULT_POLICY) {
+  const safeBase = base && typeof base === 'object' ? base : DEFAULT_POLICY;
+  const raw = patch && typeof patch === 'object' ? patch : {};
+  const merged = { ...DEFAULT_POLICY, ...safeBase, ...raw };
+  let priority;
+  if (Number.isFinite(Number(raw.priority))) priority = Number(raw.priority);
+  else if (Number.isFinite(Number(raw.tier))) priority = Number(raw.tier);
+  else priority = Number.isFinite(Number(safeBase.priority)) ? Number(safeBase.priority) : 0;
+  return {
+    enabled: merged.enabled !== false,
+    priority: Number.isFinite(priority) ? priority : 0,
+    preferred: merged.preferred === true,
+    tier: clampInt(merged.tier, -1e6, 1e6, 0),
+    failureThreshold: clampInt(merged.failureThreshold, 1, 1000, DEFAULT_POLICY.failureThreshold),
+    cooldownMs: clampInt(merged.cooldownMs, 0, 24 * 60 * 60 * 1000, DEFAULT_POLICY.cooldownMs),
+    timeoutMs: clampInt(merged.timeoutMs, 0, 10 * 60 * 1000, 0),
+    maxConcurrent: clampInt(merged.maxConcurrent, 0, 64, 0),
+    minIntervalMs: clampInt(merged.minIntervalMs, 0, 60 * 1000, 0),
+  };
+}
+
+function emptyRuntime() {
+  return {
+    calls: 0,
+    ok: 0,
+    fail: 0,
+    timeouts: 0,
+    blocked: 0,
+    unattributed: 0,
+    httpOk: 0,
+    httpFail: 0,
+    cooldownUntil: 0,
+    cooldownCount: 0,
+    halfOpenInFlight: false,
+    totalMs: 0,
+    completed: 0,
+    avgMs: 0,
+    lastMs: 0,
+    lastStatus: 0,
+    lastError: '',
+    firstSeen: 0,
+    lastSeen: 0,
+    lastPolicy: basePolicy(),
+    consecutiveFailures: 0,
+    routes: {},
+    inFlight: 0,
+    lastStartAt: 0,
+    queue: [],
+    timer: null,
+  };
+}
+
+function emptySourceRuntime() {
+  return {
+    backends: new Map(),
+    traces: [],
+    activeTraces: [],
+  };
+}
+
+function emptyPolicyState() {
+  return { version: BACKENDS_VERSION, sources: {} };
+}
+
+function normalizePolicyState(raw) {
+  const state = emptyPolicyState();
+  if (!raw || typeof raw !== 'object') return state;
+  const sources = raw.sources && typeof raw.sources === 'object' && !Array.isArray(raw.sources) ? raw.sources : null;
+  if (!sources) return state;
+  for (const [source, table] of Object.entries(sources)) {
+    if (!source || !table || typeof table !== 'object' || Array.isArray(table)) continue;
+    const out = {};
+    for (const [key, policy] of Object.entries(table)) {
+      if (!key || !policy || typeof policy !== 'object' || Array.isArray(policy)) continue;
+      const normalized = normalizePolicy(policy);
+      if (Number.isFinite(Number(policy.updatedAt))) normalized.updatedAt = Number(policy.updatedAt);
+      out[key] = normalized;
+    }
+    if (Object.keys(out).length) state.sources[source] = out;
+  }
+  return state;
+}
+
+function ensureRoute(runtime, platform, quality) {
+  if (!platform) return null;
+  const p = String(platform);
+  const q = String(quality || '') || 'default';
+  let table = runtime.routes[p];
+  if (!table) {
+    if (Object.keys(runtime.routes).length >= MAX_ROUTE_PLATFORMS) {
+      table = runtime.routes.other || (runtime.routes.other = {});
+    } else {
+      table = runtime.routes[p] = {};
+    }
+  }
+  let qKey = q;
+  if (!table[qKey] && Object.keys(table).length >= MAX_ROUTE_QUALITIES) qKey = 'other';
+  if (!table[qKey]) table[qKey] = { calls: 0, ok: 0, fail: 0, lastSeen: 0, lastSuccessAt: 0 };
+  return table[qKey];
+}
+
+function cloneRoutes(routes) {
+  const out = {};
+  for (const [platform, table] of Object.entries(routes || {})) {
+    if (!table || typeof table !== 'object') continue;
+    const qs = {};
+    for (const [quality, cell] of Object.entries(table)) {
+      if (!cell || typeof cell !== 'object') continue;
+      qs[quality] = {
+        calls: cell.calls || 0,
+        ok: cell.ok || 0,
+        fail: cell.fail || 0,
+        lastSeen: cell.lastSeen || 0,
+        lastSuccessAt: cell.lastSuccessAt || 0,
+      };
+    }
+    out[platform] = qs;
+  }
+  return out;
+}
+
+function httpTimeoutError(err) {
+  if (!err) return false;
+  const name = String(err.name || '');
+  const msg = String(err.message || err);
+  return name === 'TimeoutError' || name === 'AbortError' || /timed?\s*out|timeout|aborted/i.test(msg);
+}
+
+function safeErrorMessage(err) {
+  if (!err) return '';
+  if (typeof err === 'string') return err.slice(0, 240);
+  const msg = err && err.message ? String(err.message) : String(err);
+  return msg.slice(0, 240);
+}
+
+function fastFailError(message, code, backendKey) {
+  const err = new Error(message);
+  err.code = code;
+  if (backendKey) err.backendKey = backendKey;
+  return err;
+}
+
+function makeResp(statusCode) {
+  return { statusCode, headers: {}, body: '' };
+}
+
+/**
+ * 创建后端管理器。files/store 是惰性 getter（由 luoxue.js 注入宿主文件 / storage）。
+ */
+export function createBackendManager({ files = () => null, store = null, now = () => Date.now() } = {}) {
+  const runtimes = new Map();
+  let policyCache = null;
+  let policyCacheRaw = undefined;
+  let traceSeq = 0;
+  const traceStack = [];
+
+  function filesApi() {
+    try {
+      const api = typeof files === 'function' ? files() : files;
+      return api && typeof api.readText === 'function' && typeof api.write === 'function' ? api : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function readPolicies() {
+    const fp = filesApi();
+    if (fp) {
+      let raw = undefined;
+      try { raw = fp.readText(BACKENDS_FILE); } catch (_) { raw = undefined; }
+      if (raw === policyCacheRaw && policyCache) return policyCache;
+      let parsed = null;
+      try { parsed = raw ? JSON.parse(String(raw)) : null; } catch (_) { parsed = null; }
+      policyCache = normalizePolicyState(parsed);
+      policyCacheRaw = raw;
+      return policyCache;
+    }
+    if (store && typeof store.get === 'function') {
+      let raw;
+      try { raw = store.get('backends'); } catch (_) { raw = null; }
+      const marker = raw ? 'store:' + JSON.stringify(raw) : 'store:null';
+      if (marker === policyCacheRaw && policyCache) return policyCache;
+      policyCache = normalizePolicyState(raw);
+      policyCacheRaw = marker;
+      return policyCache;
+    }
+    policyCache = policyCache || emptyPolicyState();
+    policyCacheRaw = 'memory';
+    return policyCache;
+  }
+
+  function writePolicies(state) {
+    const normalized = normalizePolicyState(state);
+    const text = JSON.stringify(normalized, null, 2);
+    const fp = filesApi();
+    if (fp) {
+      fp.write(BACKENDS_FILE, text);
+      policyCache = normalized;
+      policyCacheRaw = text;
+      return;
+    }
+    if (store && typeof store.set === 'function') {
+      store.set('backends', normalized);
+      policyCache = normalized;
+      policyCacheRaw = 'store:' + JSON.stringify(normalized);
+      return;
+    }
+    policyCache = normalized;
+    policyCacheRaw = null;
+  }
+
+  function runtimeSource(source) {
+    const name = String(source || '');
+    let rt = runtimes.get(name);
+    if (!rt) {
+      rt = emptySourceRuntime();
+      runtimes.set(name, rt);
+    }
+    return rt;
+  }
+
+  function peekRuntime(source) {
+    return runtimes.get(String(source || '')) || null;
+  }
+
+  function backendRuntime(rt, key) {
+    let b = rt.backends.get(key);
+    if (!b) {
+      if (rt.backends.size >= MAX_BACKENDS_PER_SOURCE - 1 && !rt.backends.has(OVERFLOW_BACKEND_KEY)) {
+        key = OVERFLOW_BACKEND_KEY;
+      } else if (rt.backends.size >= MAX_BACKENDS_PER_SOURCE && !rt.backends.has(key)) {
+        key = OVERFLOW_BACKEND_KEY;
+      }
+      b = rt.backends.get(key);
+      if (!b) {
+        b = emptyRuntime();
+        b.key = key;
+        rt.backends.set(key, b);
+      }
+    }
+    return b;
+  }
+
+  function policyFor(source, key, policies) {
+    const state = policies || readPolicies();
+    const table = state.sources[source];
+    const raw = table && table[key];
+    return raw ? normalizePolicy(raw) : basePolicy();
+  }
+
+  function entryFor(source, key, runtime, rawPolicy) {
+    const rt = runtime || emptyRuntime();
+    const pol = normalizePolicy(rawPolicy || {});
+    const { host, path } = splitBackendKey(key);
+    const current = now();
+    return {
+      key,
+      backendKey: key,
+      source,
+      host,
+      path,
+      ...pol,
+      policy: { ...pol },
+      calls: rt.calls,
+      ok: rt.ok,
+      fail: rt.fail,
+      timeouts: rt.timeouts,
+      blocked: rt.blocked,
+      unattributed: rt.unattributed,
+      httpOk: rt.httpOk,
+      httpFail: rt.httpFail,
+      inFlight: rt.inFlight,
+      queued: Array.isArray(rt.queue) ? rt.queue.length : 0,
+      cooldownUntil: rt.cooldownUntil || 0,
+      coolingDown: Boolean(rt.cooldownUntil && rt.cooldownUntil > current),
+      halfOpenInFlight: Boolean(rt.halfOpenInFlight),
+      cooldownCount: rt.cooldownCount || 0,
+      avgMs: rt.completed ? Math.round((rt.totalMs / rt.completed) * 10) / 10 : 0,
+      lastMs: rt.lastMs || 0,
+      lastStatus: rt.lastStatus || 0,
+      lastError: rt.lastError || '',
+      consecutiveFailures: rt.consecutiveFailures || 0,
+      firstSeen: rt.firstSeen || 0,
+      lastSeen: rt.lastSeen || 0,
+      routes: cloneRoutes(rt.routes),
+    };
+  }
+
+  function listSource(source) {
+    const name = String(source || '');
+    const policies = readPolicies();
+    const table = policies.sources[name] || {};
+    const rt = peekRuntime(name);
+    const keys = new Set();
+    if (rt) for (const key of rt.backends.keys()) keys.add(key);
+    for (const key of Object.keys(table)) keys.add(key);
+    const backends = [...keys].map((key) => {
+      const runtime = rt && rt.backends.get(key) || emptyRuntime();
+      const rawPolicy = table[key] || null;
+      return entryFor(name, key, runtime, rawPolicy);
+    });
+    backends.sort((a, b) => {
+      const pref = (b.preferred ? 1 : 0) - (a.preferred ? 1 : 0);
+      if (pref) return pref;
+      const pri = (Number(b.priority) || 0) - (Number(a.priority) || 0);
+      if (pri) return pri;
+      return String(a.key).localeCompare(String(b.key));
+    });
+    return { name, backends };
+  }
+
+  function listAll(sourceNames = []) {
+    const names = new Set();
+    for (const name of sourceNames) names.add(String(name));
+    for (const name of runtimes.keys()) names.add(name);
+    for (const name of Object.keys(readPolicies().sources)) names.add(name);
+    return [...names].map((name) => listSource(name));
+  }
+
+  function setPolicy(source, backendKey, patch = {}) {
+    const name = String(source || '').trim();
+    const keyInput = String(backendKey || '').trim();
+    if (!name) throw new Error('缺少音源名称');
+    if (!keyInput) throw new Error('缺少后端 key');
+    const key = /^https?:\/\//i.test(keyInput) ? normalizeBackendKey('GET', keyInput) : keyInput;
+    const rawPatch = patch && typeof patch === 'object' ? patch : {};
+    const resetCooldown = rawPatch.resetCooldown === true || rawPatch.resetCooldown === 'true' || rawPatch.reset === 'cooldown';
+    const resetStatsFlag = rawPatch.resetStats === true;
+    const remove = rawPatch.remove === true || rawPatch.delete === true;
+    const persistent = { ...rawPatch };
+    delete persistent.resetCooldown;
+    delete persistent.reset;
+    delete persistent.resetStats;
+    delete persistent.remove;
+    delete persistent.delete;
+    const hasPersistent = Object.keys(persistent).some((k) => (
+      k === 'enabled' || k === 'priority' || k === 'preferred' || k === 'tier' ||
+      k === 'failureThreshold' || k === 'cooldownMs' || k === 'timeoutMs' ||
+      k === 'maxConcurrent' || k === 'minIntervalMs'
+    ));
+    const state = readPolicies();
+    const next = {
+      version: BACKENDS_VERSION,
+      sources: {},
+    };
+    for (const [s, table] of Object.entries(state.sources)) {
+      next.sources[s] = {};
+      for (const [k, v] of Object.entries(table)) next.sources[s][k] = { ...v };
+    }
+    const table = next.sources[name] ? next.sources[name] : (next.sources[name] = {});
+    let changed = false;
+    if (remove) {
+      if (table[key]) {
+        delete table[key];
+        changed = true;
+      }
+      if (!Object.keys(table).length) delete next.sources[name];
+    } else if (hasPersistent) {
+      if (!table[key] && Object.keys(table).length >= MAX_BACKENDS_PER_SOURCE) {
+        throw new Error('单源后端策略已达上限 ' + MAX_BACKENDS_PER_SOURCE);
+      }
+      const base = table[key] ? normalizePolicy(table[key]) : basePolicy();
+      const merged = normalizePolicy(persistent, base);
+      merged.updatedAt = now();
+      table[key] = merged;
+      changed = true;
+    }
+    if (changed) writePolicies(next);
+    const rt = peekRuntime(name);
+    if (rt) {
+      const b = rt.backends.get(key);
+      if (b) {
+        if (resetStatsFlag) resetRuntimeStats(b);
+        if (resetCooldown || remove) {
+          b.consecutiveFailures = 0;
+          b.cooldownUntil = 0;
+          b.halfOpenInFlight = false;
+        }
+      }
+    }
+    const listed = listSource(name);
+    return listed.backends.find((b) => b.key === key) || null;
+  }
+
+  function resetRuntimeStats(b) {
+    if (!b) return;
+    b.calls = 0;
+    b.ok = 0;
+    b.fail = 0;
+    b.timeouts = 0;
+    b.blocked = 0;
+    b.unattributed = 0;
+    b.httpOk = 0;
+    b.httpFail = 0;
+    b.cooldownUntil = 0;
+    b.cooldownCount = 0;
+    b.halfOpenInFlight = false;
+    b.totalMs = 0;
+    b.completed = 0;
+    b.avgMs = 0;
+    b.lastMs = 0;
+    b.lastStatus = 0;
+    b.lastError = '';
+    b.firstSeen = 0;
+    b.lastSeen = 0;
+    b.consecutiveFailures = 0;
+    b.routes = {};
+  }
+
+  function resetStats(source, backendKey) {
+    const name = String(source || '').trim();
+    if (!name) throw new Error('缺少音源名称');
+    const rt = peekRuntime(name);
+    if (backendKey) {
+      const key = String(backendKey).trim();
+      if (rt && rt.backends.has(key)) resetRuntimeStats(rt.backends.get(key));
+    } else if (rt) {
+      for (const b of rt.backends.values()) resetRuntimeStats(b);
+      rt.traces = [];
+    }
+    return listSource(name);
+  }
+
+  function resetAllCooldowns(source, backendKey) {
+    const name = String(source || '').trim();
+    const rt = peekRuntime(name);
+    if (!rt) return listSource(name);
+    if (backendKey) {
+      const b = rt.backends.get(String(backendKey).trim());
+      if (b) {
+        b.consecutiveFailures = 0;
+        b.cooldownUntil = 0;
+        b.halfOpenInFlight = false;
+      }
+    } else {
+      for (const b of rt.backends.values()) {
+        b.consecutiveFailures = 0;
+        b.cooldownUntil = 0;
+        b.halfOpenInFlight = false;
+      }
+    }
+    return listSource(name);
+  }
+
+  function removeSource(source) {
+    const name = String(source || '').trim();
+    if (!name) return;
+    const rt = runtimes.get(name);
+    if (rt) {
+      if (rt.timer) clearTimeout(rt.timer);
+      for (const b of rt.backends.values()) {
+        if (b.timer) clearTimeout(b.timer);
+      }
+      runtimes.delete(name);
+    }
+    const state = readPolicies();
+    if (state.sources[name]) {
+      const next = {
+        version: BACKENDS_VERSION,
+        sources: { ...state.sources },
+      };
+      delete next.sources[name];
+      writePolicies(next);
+    }
+  }
+
+  function clearAll() {
+    for (const rt of runtimes.values()) {
+      if (rt.timer) clearTimeout(rt.timer);
+      for (const b of rt.backends.values()) if (b.timer) clearTimeout(b.timer);
+    }
+    runtimes.clear();
+    writePolicies(emptyPolicyState());
+  }
+
+  function clearRuntime() {
+    for (const rt of runtimes.values()) {
+      if (rt.timer) clearTimeout(rt.timer);
+      for (const b of rt.backends.values()) if (b.timer) clearTimeout(b.timer);
+    }
+    runtimes.clear();
+  }
+
+  // ---- trace / 上下文关联 ----
+
+  function currentTrace() {
+    return traceStack.length ? traceStack[traceStack.length - 1] : null;
+  }
+
+  function withTrace(trace, fn) {
+    if (!trace) return fn();
+    traceStack.push(trace);
+    try { return fn(); } finally { traceStack.pop(); }
+  }
+
+  function traceForRequest(source) {
+    const name = String(source || '');
+    for (let i = traceStack.length - 1; i >= 0; i--) {
+      const t = traceStack[i];
+      if (t && t.source === name && !t.finalized) return t;
+    }
+    const rt = peekRuntime(name);
+    if (!rt) return null;
+    for (let i = rt.activeTraces.length - 1; i >= 0; i--) {
+      const t = rt.activeTraces[i];
+      if (t && !t.finalized) return t;
+    }
+    return null;
+  }
+
+  function beginTrace({ source, platform, quality } = {}) {
+    const name = String(source || '');
+    const rt = runtimeSource(name);
+    const trace = {
+      id: ++traceSeq,
+      source: name,
+      platform: String(platform || ''),
+      quality: String(quality || '') || 'default',
+      startedAt: now(),
+      endedAt: 0,
+      finalized: false,
+      attributed: false,
+      winnerBackend: '',
+      requests: [],
+      sawRequest: false,
+    };
+    rt.activeTraces.push(trace);
+    if (rt.activeTraces.length > MAX_TRACE_ACTIVE) {
+      rt.activeTraces.splice(0, rt.activeTraces.length - MAX_TRACE_ACTIVE);
+    }
+    return trace;
+  }
+
+  function finishTrace(trace, outcome = {}) {
+    if (!trace || trace.finalized) return;
+    trace.finalized = true;
+    trace.endedAt = now();
+    const rt = peekRuntime(trace.source);
+    if (rt) {
+      const idx = rt.activeTraces.indexOf(trace);
+      if (idx >= 0) rt.activeTraces.splice(idx, 1);
+    }
+    const resultUrl = typeof outcome.url === 'string' ? outcome.url.trim() : '';
+    const success = Boolean(outcome.ok && resultUrl);
+    const finished = trace.requests.filter((r) => r && r.backendKey && !r.blocked && r.finished);
+    const byKey = new Map();
+    for (const r of finished) {
+      if (!byKey.has(r.backendKey)) byKey.set(r.backendKey, []);
+      byKey.get(r.backendKey).push(r);
+    }
+    const touch = (key) => {
+      const sourceRt = runtimeSource(trace.source);
+      return backendRuntime(sourceRt, key);
+    };
+    if (success) {
+      const urlForms = [resultUrl];
+      const escaped = resultUrl.replace(/\//g, '\\/');
+      if (escaped !== resultUrl) urlForms.push(escaped);
+      const decoded = (() => { try { return decodeURIComponent(resultUrl); } catch (_) { return ''; } })();
+      if (decoded && decoded !== resultUrl) urlForms.push(decoded);
+      const urlNoHash = resultUrl.split('#')[0];
+      let winner = null;
+      // 1) 响应体里直接出现结果 URL（最常见：接口返回 JSON 里的播放地址）
+      for (let i = finished.length - 1; i >= 0 && !winner; i--) {
+        const r = finished[i];
+        if (!r.ok || !r.body) continue;
+        const body = r.body;
+        if (urlForms.some((u) => body.includes(u)) || (urlNoHash && body.includes(urlNoHash))) winner = r;
+      }
+      // 2) 请求 URL 就是结果 URL（直链/重定向）
+      if (!winner) {
+        for (let i = finished.length - 1; i >= 0; i--) {
+          const r = finished[i];
+          if (!r.ok) continue;
+          const reqUrl = String(r.url || '').split('#')[0];
+          if (reqUrl && (reqUrl === resultUrl || reqUrl === urlNoHash || reqUrl.split('?')[0] === urlNoHash.split('?')[0])) {
+            winner = r;
+            break;
+          }
+        }
+      }
+      // 3) 结果 URL 的 host+path 正好对应某个被请求后端
+      if (!winner) {
+        const keyFromResult = normalizeBackendKey('GET', resultUrl);
+        for (let i = finished.length - 1; i >= 0; i--) {
+          const r = finished[i];
+          if (!r.ok) continue;
+          if (r.backendKey === keyFromResult) { winner = r; break; }
+        }
+      }
+      // 4) 兜底：最近一次 HTTP 2xx 请求
+      if (!winner) {
+        for (let i = finished.length - 1; i >= 0; i--) {
+          if (finished[i].ok) { winner = finished[i]; break; }
+        }
+      }
+      if (winner) {
+        trace.attributed = true;
+        trace.winnerBackend = winner.backendKey;
+        winner.attributed = true;
+        const winnerRt = touch(winner.backendKey);
+        winnerRt.ok++;
+        winnerRt.consecutiveFailures = 0;
+        winnerRt.cooldownUntil = 0;
+        winnerRt.halfOpenInFlight = false;
+        const cell = ensureRoute(winnerRt, trace.platform, trace.quality);
+        if (cell) {
+          cell.ok++;
+          cell.lastSuccessAt = now();
+          cell.lastSeen = now();
+        }
+      }
+      for (const [key, recs] of byKey) {
+        if (winner && key === winner.backendKey) continue;
+        const b = touch(key);
+        if (recs.some((r) => r.isProbe)) b.halfOpenInFlight = false;
+        if (recs.some((r) => r.ok)) {
+          b.unattributed++;
+        }
+      }
+    } else {
+      for (const [key, recs] of byKey) {
+        const b = touch(key);
+        if (recs.some((r) => r.isProbe)) b.halfOpenInFlight = false;
+        const hadRealFail = recs.some((r) => r.realFail);
+        const hadOk = recs.some((r) => r.ok);
+        if (!hadRealFail && hadOk) {
+          noteFailure(b, (outcome && outcome.error) ? safeErrorMessage(outcome.error) : 'musicUrl unresolved', b.lastPolicy);
+          const cell = ensureRoute(b, trace.platform, trace.quality);
+          if (cell) cell.fail++;
+        }
+      }
+    }
+    if (rt) {
+      rt.traces.push(trace);
+      if (rt.traces.length > MAX_TRACE_HISTORY) rt.traces.splice(0, rt.traces.length - MAX_TRACE_HISTORY);
+    }
+    return trace;
+  }
+
+  // ---- 请求入口 ----
+
+  function noteFailure(b, message, policy) {
+    const pol = policy || b.lastPolicy || basePolicy();
+    b.fail++;
+    b.consecutiveFailures = (b.consecutiveFailures || 0) + 1;
+    b.lastError = message || 'request failed';
+    if (pol.cooldownMs > 0 && b.consecutiveFailures >= Math.max(1, pol.failureThreshold)) {
+      b.cooldownUntil = now() + pol.cooldownMs;
+      b.cooldownCount = (b.cooldownCount || 0) + 1;
+      b.halfOpenInFlight = false;
+    }
+  }
+
+  /**
+   * 处理一次 lx.request 的入口：记录调用、检查策略/冷却、准备 trace 请求记录。
+   * 返回 { action:'block'|'run', ... }。
+   */
+  function beginRequest({ source, method, url, trace: givenTrace, traceRecord } = {}) {
+    const name = String(source || '');
+    const verb = String(method || 'GET').toUpperCase();
+    const rt = runtimeSource(name);
+    const rawKey = normalizeBackendKey(verb, url);
+    const b = backendRuntime(rt, rawKey);
+    const key = b.key || rawKey;
+    const policies = readPolicies();
+    const policy = policyFor(name, key, policies);
+    b.lastPolicy = policy;
+    const current = now();
+    const trace = givenTrace || traceForRequest(name) || null;
+    if (!b.firstSeen) b.firstSeen = current;
+    b.lastSeen = current;
+    b.calls++;
+    const record = {
+      backendKey: key,
+      method: verb,
+      url: typeof url === 'string' ? url : String(url == null ? '' : url),
+      startedAt: current,
+      finishedAt: 0,
+      durationMs: 0,
+      status: 0,
+      ok: false,
+      realFail: false,
+      timeout: false,
+      blocked: false,
+      finished: false,
+      isProbe: false,
+      attributed: false,
+      error: '',
+      body: '',
+    };
+    if (trace) {
+      trace.sawRequest = true;
+      if (trace.platform) {
+        const cell = ensureRoute(b, trace.platform, trace.quality);
+        if (cell) { cell.calls++; cell.lastSeen = current; }
+      }
+      if (traceRecord !== false) {
+        trace.requests.push(record);
+        if (trace.requests.length > MAX_TRACE_REQUESTS) trace.requests.splice(0, trace.requests.length - MAX_TRACE_REQUESTS);
+      }
+    }
+    const block = (message, code) => {
+      b.blocked++;
+      record.blocked = true;
+      record.finished = true;
+      record.finishedAt = now();
+      record.error = message;
+      record.status = 503;
+      const resp = makeResp(503);
+      const err = fastFailError(message, code, key);
+      return { action: 'block', backendKey: key, policy, error: err, resp, record, runtime: b, sourceRuntime: rt, trace };
+    };
+    if (!policy.enabled) return block('backend disabled', 'BACKEND_DISABLED');
+    if (b.cooldownUntil && b.cooldownUntil > current) {
+      return block('backend cooling down', 'BACKEND_COOLDOWN');
+    }
+    let isProbe = false;
+    if (b.cooldownUntil && b.cooldownUntil <= current) {
+      if (b.halfOpenInFlight) return block('backend cooling down', 'BACKEND_COOLDOWN');
+      isProbe = true;
+      b.halfOpenInFlight = true;
+      record.isProbe = true;
+    }
+    return {
+      action: 'run',
+      backendKey: key,
+      policy,
+      record,
+      runtime: b,
+      sourceRuntime: rt,
+      trace,
+      isProbe,
+      started: false,
+    };
+  }
+
+  function launch(plan, run) {
+    const b = plan.runtime;
+    const current = now();
+    b.lastStartAt = current;
+    plan.started = true;
+    plan.startedAt = current;
+    try {
+      run();
+    } catch (err) {
+      // fetch 同步抛错也要落统计并释放调度槽（finishHttp 会减 inFlight）
+      finishHttp(plan, { error: err, timedOut: httpTimeoutError(err), manual: true });
+    }
+  }
+
+  function pumpSource(rt) {
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const b of rt.backends.values()) pumpBackend(b);
+    }
+  }
+
+  function pumpBackend(b) {
+    if (!b.queue || !b.queue.length) return;
+    const current = now();
+    while (b.queue.length) {
+      const next = b.queue[0];
+      const pol = next.plan.policy || basePolicy();
+      if (pol.maxConcurrent > 0 && b.inFlight >= pol.maxConcurrent) {
+        // 等 finishHttp 释放槽位后再 pump
+        return;
+      }
+      if (pol.minIntervalMs > 0 && b.lastStartAt) {
+        const wait = b.lastStartAt + pol.minIntervalMs - current;
+        if (wait > 0) {
+          pumpLater(b, wait);
+          return;
+        }
+      }
+      b.queue.shift();
+      b.inFlight++;
+      launch(next.plan, next.run);
+      // 若只有一个槽且刚启动，继续循环会因 inFlight>=maxConcurrent 退出
+    }
+  }
+
+  function pumpLater(b, wait) {
+    if (b.timer) return;
+    b.timer = setTimeout(() => {
+      b.timer = null;
+      pumpBackend(b);
+    }, Math.max(1, wait));
+  }
+
+  function scheduleRequest(plan, run) {
+    if (!plan || plan.action !== 'run') return;
+    const b = plan.runtime;
+    const pol = plan.policy || basePolicy();
+    if (!(pol.maxConcurrent > 0) && !(pol.minIntervalMs > 0)) {
+      b.inFlight++;
+      launch(plan, run);
+      return;
+    }
+    b.queue.push({ plan, run });
+    pumpBackend(b);
+  }
+
+  function finishHttp(plan, outcome = {}) {
+    if (!plan || plan.action !== 'run') return;
+    const b = plan.runtime;
+    const record = plan.record;
+    const end = now();
+    const startedAt = plan.startedAt || record.startedAt || end;
+    const duration = Math.max(0, end - startedAt);
+    const status = Number(outcome.status) || 0;
+    const err = outcome.error || null;
+    const timedOut = outcome.timedOut === true || httpTimeoutError(err);
+    const ok = !err && status >= 200 && status < 300;
+    record.finished = true;
+    record.finishedAt = end;
+    record.durationMs = duration;
+    record.status = status;
+    record.ok = ok;
+    record.realFail = !ok;
+    record.timeout = timedOut;
+    record.error = err ? safeErrorMessage(err) : (ok ? '' : `HTTP ${status || 'error'}`);
+    if (outcome.body !== undefined) {
+      const text = String(outcome.body == null ? '' : outcome.body);
+      record.body = text.length > MAX_RESPONSE_BODY ? text.slice(0, MAX_RESPONSE_BODY) : text;
+    }
+    b.completed++;
+    b.totalMs += duration;
+    b.avgMs = Math.round((b.totalMs / b.completed) * 10) / 10;
+    b.lastMs = duration;
+    b.lastStatus = status;
+    b.lastSeen = end;
+    if (ok) {
+      b.httpOk++;
+      if (plan.isProbe && !plan.trace) {
+        b.consecutiveFailures = 0;
+        b.cooldownUntil = 0;
+        b.halfOpenInFlight = false;
+      }
+    } else {
+      b.httpFail++;
+      if (timedOut) b.timeouts++;
+      noteFailure(b, timedOut ? 'timeout' : (err ? safeErrorMessage(err) : `HTTP ${status || 'error'}`), plan.policy);
+      if (plan.trace && plan.trace.platform) {
+        const cell = ensureRoute(b, plan.trace.platform, plan.trace.quality);
+        if (cell) cell.fail++;
+      }
+    }
+    b.inFlight = Math.max(0, b.inFlight - 1);
+    pumpBackend(b);
+  }
+
+  return {
+    // 查询/管理
+    listSource,
+    listAll,
+    setPolicy,
+    resetStats,
+    resetAllCooldowns,
+    removeSource,
+    clearAll,
+    clearRuntime,
+    // 运行时
+    currentTrace,
+    withTrace,
+    traceForRequest,
+    beginTrace,
+    finishTrace,
+    beginRequest,
+    scheduleRequest,
+    finishHttp,
+    // 辅助（测试/调试）
+    version: BACKENDS_VERSION,
+    file: BACKENDS_FILE,
+  };
+}
