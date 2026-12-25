@@ -66,6 +66,13 @@ test('控制台 /api/sources/backends 列表、策略设置与重置路由冒烟
   assert.equal(listJson.ok, true);
   assert.ok(Array.isArray(listJson.sources));
 
+  for (const route of ['/api/sources/luoxue', '/api/sources/subscription']) {
+    const res = await fetch(base + route);
+    assert.equal(res.status, 200, route + ' 应返回 200');
+    const json = await res.json();
+    assert.ok(Array.isArray(json.scripts), route + ' 应返回 scripts 数组');
+  }
+
   const key = 'api.route-smoke.test/music/url';
   const setRes = await post('/api/sources/backends', {
     name: 'route-smoke',

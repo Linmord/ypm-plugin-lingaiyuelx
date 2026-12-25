@@ -137,6 +137,6 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 13. 原型键安全：拒绝 `__proto__` / `constructor` / `prototype`、不会污染 `Object.prototype`、外部恶意策略被安全跳过；
 14. 同源串行 handler 看门狗：handler 永不 settle 时超时拒绝当前调用（`HANDLER_TIMEOUT`）、标记 trace 失败并 drain 后续同源请求，晚到 settle 不重复释放；正常快速 handler 不受短看门狗窗口干扰。
 
-`tests/console-backends-route.test.mjs` 对控制台 `GET/POST /api/sources/backends` 与 `/reset` 做本地路由冒烟（随机端口 + 临时数据目录，不访问外网）。
+`tests/console-backends-route.test.mjs` 对控制台 `GET/POST /api/sources/backends` 与 `/reset` 做本地路由冒烟（随机端口 + 临时数据目录，不访问外网）。`tests/console-sources-state.test.mjs` 回归覆盖 `sourceManager.getState()` 在含音源数据时正确附加动态后端、不抛 `ReferenceError`，以及无 `listSourceBackends` 旧插件/调用异常时安全降级为空数组。
 
-全量 `node --test tests/*.mjs` 通过（82/82）。
+全量 `node --test tests/*.mjs` 通过（84/84）。
