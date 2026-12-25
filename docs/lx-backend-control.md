@@ -183,4 +183,10 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 30. 评测结果体积/性能：attempts 持久化裁剪为 8 次尝试 × 16 后端 × 120 字预览（轮询 4 × 12 × 80 字）并设 900KB 落盘上限，写盘节流（1s 合并）；`health.json` 写评测 cell 时剥离 `attempts[].backends` 调试载荷但保留 requestUrl/finalUrl/responsePreview；`evaluation.json` 仍保留裁剪后的后端尝试摘要；
 31. 控制台折叠状态：动态后端、诊断、检查说明等 `<details>` 展开/折叠状态按 key 持久化到 localStorage 并在轮询重绘后恢复，删除音源时清理；评测源卡片通过 `evalState.backendUI` 保留展开/搜索/筛选状态，正在操作 `#eval-sources`/`#eval-detail-modal` 时跳过轮询重绘。
 
-全量 `node --test tests/*.mjs` 通过（123/123）。
+32. 平台隔离评测后端选择：选择状态按 `platform:source` 独立保存，默认全选所有后端（含未测/已禁用后端）；`非当前平台`/`当前平台未测`/`当前平台有记录` 标记；「只选有成功」仅按当前平台 route 统计，无成功后端时保留原选择并提示；仅选 wy 后端评测 tx 的冲突会在启动前阻止并明确提示；全 not-selected 时 cell 明确说明被 allowlist 全部过滤的 key/平台与修复方式；
+33. 全局一键禁用失败后端：`POST /api/sources/backends/bulk-all` + 音源列表工具栏按钮，按 `calls>0 && fail>0 && ok===0 && lastRequestOk===false && musicCandidate!==false` 扫描所有源；不触碰纯 200 辅助/令牌、瞬时恢复、有成功历史或未调用后端；确认框/结果 toast 列出来源数与 key 数；全局「全部启用」恢复所有被禁后端；
+34. 已禁用后端复检探针：仅检查/评测上下文（trace.probe）放行 enabled=false 后端一次真实请求（仍需在 allowlist 内）；正常播放保持 `BACKEND_DISABLED` 零 fetch；探针失败/超时/无有效地址/音频校验失败保持禁用；探针返回有效音频并通过 `probeAudioUrl` 后自动 `enabled=true` 并清 consecutiveFailures/cooldownUntil/autoSkip 记录，持久化 backends.json 且后续正常播放可请求；UI 显示「已禁用 · 复检中」/「已自动启用」/disable probe 注记；
+35. 7ebfecf 评审 P1/P2：musicu.fcg 等官方 JSON 接口按路径段/后缀归为辅助不计候选/多后端/autoSkip；不透明路径产出成功后提升 musicCandidate；trace 整体失败不给 HTTP 200 辅助接口记失败/清 lastRequestOk；`backendSuccesses`/前端成功汇总计入 media-ok 直链成功；评测持久化与轮询统一 8×16×120 字上限并保留 900KB 软上限；
+36. 已禁用/失效状态与平台测试：`tests/eval-platform-selection.test.mjs`、`tests/backend-probe-reenable.test.mjs`、`tests/eval-storage-trim.test.mjs`，全局 bulk 纯逻辑与路由冒烟，异步 UI 源码断言。
+
+全量 `node --test tests/*.mjs` 通过（131/131）。

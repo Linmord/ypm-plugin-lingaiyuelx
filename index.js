@@ -1672,6 +1672,9 @@ export function resetSourceBackendStats(nameOrObj, backendKey) {
 export function resetSourceBackendCooldown(nameOrObj, backendKey) {
   return luoxue.resetSourceBackendCooldown(nameOrObj, backendKey);
 }
+export function reenableSourceBackendAfterProbe(nameOrObj, backendKey) {
+  return luoxue.reenableSourceBackendAfterProbe(nameOrObj, backendKey);
+}
 export function setSourceBackendAllowlist(nameOrObj, keys) {
   return luoxue.setSourceBackendAllowlist(nameOrObj, keys);
 }

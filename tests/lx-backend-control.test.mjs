@@ -1735,3 +1735,83 @@ test('评测详情分类：vkeys 返回 URL + 直链 Range 206 标直链成功�
   assert.notEqual(mediaTrace.status, 'unattributed');
   assert.deepEqual(captured, hit.backendTrace);
 });
+
+test('评审 7ebfecf P1：musicu.fcg 官方 JSON 辅助接口一次 500 后恢复 200 不被 autoSkip/不计 observed；真正产出与显式音频路径可标候选', async () => {
+  resetAll();
+  const name = 'musicu辅助接口源';
+  const aux = 'https://u.y.qq.com/cgi-bin/musicu.fcg?format=json';
+  const main = 'https://api.opaque-audio.test/song/url?mid=1';
+  const cdn = 'https://cdn.example.test/musicu-recover.flac';
+  let auxCalls = 0;
+  makeFetchMap((url) => {
+    if (url === aux) {
+      auxCalls++;
+      return { status: auxCalls === 1 ? 500 : 200, body: auxCalls === 1 ? 'upstream error' : JSON.stringify({ code: 0, data: { sip: [] } }) };
+    }
+    if (url === main) return { status: 200, body: JSON.stringify({ url: cdn }) };
+    throw new Error('unexpected ' + url);
+  });
+  await importScript(name, makeBackendSource(name, [aux, main]));
+  const entry = (await getLoadedSources()).find((item) => item.name === name);
+  const auxKey = 'u.y.qq.com/cgi-bin/musicu.fcg';
+  const mainKey = 'api.opaque-audio.test/song/url';
+  fetchLog = [];
+  for (let i = 0; i < 3; i++) {
+    const hit = await entry.request('tx', '320k', { songmid: 'musicu-' + i });
+    assert.equal(hit.url, cdn);
+  }
+  assert.deepEqual(fetchLog, [aux, main, aux, main, aux, main], 'musicu.fcg 恢复后每次都真实请求，不应被 autoSkip');
+  const auxB = backendOf(name, auxKey);
+  assert.equal(auxB.calls, 3);
+  assert.equal(auxB.fail, 1);
+  assert.equal(auxB.lastRequestOk, true);
+  assert.equal(auxB.lastStatus, 200);
+  assert.equal(auxB.musicCandidate, false, 'musicu.fcg 不得被裸 music 子串误判为音乐候选');
+  assert.equal(auxB.autoSkipped, 0);
+  const mainB = backendOf(name, mainKey);
+  assert.equal(mainB.ok, 3);
+  assert.equal(mainB.musicCandidate, true);
+  const observed = entry.backendStatus('tx').observedCount;
+  assert.equal(observed, 1, '辅助接口无产出不计入多后端观察；仅真正产出的音频后端计入');
+  assert.equal(entry.dynamicMultiBackend, false);
+
+  // 不透明路径即使没有显式 audio 关键词，产出结果后也应标 musicCandidate 并计入 observed
+  resetAll();
+  const opaqueName = '不透明路径产出源';
+  const opaque = 'https://api.opaque.test/lx/api/qs.php';
+  makeFetchMap({ [opaque]: { status: 200, body: JSON.stringify({ url: cdn }) } });
+  await importScript(opaqueName, makeBackendSource(opaqueName, [opaque]));
+  const opaqueEntry = (await getLoadedSources()).find((item) => item.name === opaqueName);
+  const opaqueHit = await opaqueEntry.request('tx', '320k', { songmid: 'opaque-1' });
+  assert.equal(opaqueHit.url, cdn);
+  const opaqueB = backendOf(opaqueName, 'api.opaque.test/lx/api/qs.php');
+  assert.equal(opaqueB.ok, 1);
+  assert.equal(opaqueB.musicCandidate, true, '真实产出结果的后端应提升为音乐候选');
+  assert.ok(opaqueEntry.backendStatus('tx').observedCount >= 1);
+});
+
+test('评审 7ebfecf P2：trace 整体失败时 HTTP 200 辅助接口不被记失败/不清 lastRequestOk；候选音频后端才记归因失败', async () => {
+  resetAll();
+  const name = '失败trace辅助不误伤源';
+  const aux = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
+  const candidate = 'https://api.noresult.test/music/url';
+  makeFetchMap({
+    [aux]: { status: 200, body: JSON.stringify({ code: 0, data: {} }) },
+    [candidate]: { status: 200, body: JSON.stringify({ code: 200, msg: 'no url' }) },
+  });
+  await importScript(name, makeBackendSource(name, [aux, candidate]));
+  await assert.rejects(callSource(name));
+  const auxB = backendOf(name, 'u.y.qq.com/cgi-bin/musicu.fcg');
+  const candB = backendOf(name, 'api.noresult.test/music/url');
+  assert.equal(auxB.calls, 1);
+  assert.equal(auxB.httpOk, 1);
+  assert.equal(auxB.fail, 0, 'HTTP 200 辅助接口不因整体失败被记失败');
+  assert.equal(auxB.lastRequestOk, true);
+  assert.equal(auxB.lastStatus, 200);
+  assert.equal(auxB.lastError, '');
+  assert.equal(auxB.musicCandidate, false);
+  assert.equal(candB.httpOk, 1);
+  assert.equal(candB.fail, 1, '显式音频候选 HTTP 200 未产出应记归因失败');
+  assert.equal(candB.lastRequestOk, false);
+  assert.equal(candB.lastError, 'backend 200');
+});

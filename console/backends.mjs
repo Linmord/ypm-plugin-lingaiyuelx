@@ -11,6 +11,74 @@ export function backendLastRequestFailed(b) {
   return Number(b.fail) > 0;
 }
 
+export function isZeroOkFailedBackend(b) {
+  return Boolean(b && b.musicCandidate !== false && Number(b.calls) > 0 && Number(b.fail) > 0
+    && Number(b.ok) === 0 && backendLastRequestFailed(b));
+}
+
+export function bulkAllBackendAction(api, { action } = {}) {
+  const cleanAction = String(action || '').trim().toLowerCase();
+  if (!['disable-zero-ok', 'enable-all'].includes(cleanAction)) throw new Error('不支持的全局批量操作');
+  if (!api || typeof api.listSourceBackends !== 'function' || typeof api.setSourceBackendPolicy !== 'function') {
+    throw new Error('当前插件版本不支持动态后端管理');
+  }
+  const listed = api.listSourceBackends();
+  const sources = Array.isArray(listed) ? listed : [];
+  const errors = [];
+  const changes = [];
+  let matched = 0;
+  let changed = 0;
+  let matchedSources = 0;
+  let changedSources = 0;
+  for (const item of sources) {
+    if (!item || !item.name || !Array.isArray(item.backends)) continue;
+    let targets = [];
+    if (cleanAction === 'disable-zero-ok') {
+      targets = item.backends.filter((b) => isZeroOkFailedBackend(b) && b.enabled !== false);
+    } else {
+      targets = item.backends.filter((b) => b && b.enabled === false);
+    }
+    const candidates = cleanAction === 'disable-zero-ok'
+      ? item.backends.filter((b) => isZeroOkFailedBackend(b))
+      : item.backends.filter((b) => b && b.enabled === false);
+    if (candidates.length) matchedSources++;
+    matched += candidates.length;
+    if (!targets.length) continue;
+    let sourceChanged = 0;
+    const keys = [];
+    for (const target of targets) {
+      try {
+        api.setSourceBackendPolicy({
+          name: item.name,
+          backendKey: target.key,
+          patch: { enabled: cleanAction !== 'disable-zero-ok' },
+        });
+        sourceChanged++;
+        changed++;
+        keys.push(target.key);
+      } catch (e) {
+        errors.push({ name: item.name, key: target.key, error: e && e.message ? e.message : String(e) });
+      }
+    }
+    if (sourceChanged) {
+      changedSources++;
+      changes.push({ name: item.name, changed: sourceChanged, keys });
+    }
+  }
+  return {
+    ok: errors.length === 0,
+    action: cleanAction,
+    matched,
+    changed,
+    skipped: Math.max(0, matched - changed),
+    matchedSources,
+    changedSources,
+    sources: changes,
+    keys: changes.flatMap((entry) => entry.keys.map((key) => entry.name + ' / ' + key)),
+    errors,
+  };
+}
+
 export function bulkBackendAction(api, { name, action, backendKeys } = {}) {
   const sourceName = String(name || '').trim();
   const cleanAction = String(action || '').trim().toLowerCase();
@@ -26,10 +94,7 @@ export function bulkBackendAction(api, { name, action, backendKeys } = {}) {
   if (cleanAction === 'disable-zero-ok') {
     // 只针对音乐候选后端中已实际调用、已有真实失败、成功数为 0 且“最后一次请求仍失败”的后端；
     // 纯 200 辅助接口（fail=0）、瞬时失败后恢复 200 的令牌接口以及从未调用后端绝不触碰
-    const zeroOkFailed = backends.filter((b) =>
-      b && b.musicCandidate !== false && Number(b.calls) > 0 && Number(b.fail) > 0
-      && Number(b.ok) === 0 && backendLastRequestFailed(b)
-    );
+    const zeroOkFailed = backends.filter((b) => isZeroOkFailedBackend(b));
     matched = zeroOkFailed.length;
     targets = zeroOkFailed.filter((b) => b.enabled !== false);
   } else if (cleanAction === 'enable-all') {

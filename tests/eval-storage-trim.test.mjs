@@ -164,7 +164,7 @@ test('D/P2-2：评测落盘 evaluation.json 保持裁剪后的后端摘要；hea
 
   assert.ok(job.results[0].cells.flac.attempts, '轮询快照仍包含 attempts 供详情展示');
   const pollBackends = job.results[0].cells.flac.attempts.flatMap((attempt) => attempt.backends || []);
-  assert.ok(pollBackends.length <= 12, '轮询快照后端摘要更轻量（≤12）');
-  assert.ok(pollBackends.every((item) => String(item.responsePreview || '').length <= 80), '轮询响应预览裁剪到 80 字');
-  assert.ok(JSON.stringify(job).length < evalRaw.length || evalRaw.length === 0, '轮询载荷应轻于落盘文件');
+  assert.ok(pollBackends.length <= 16, '轮询与持久化使用同一结构上限（≤16），不截掉已保存后端');
+  assert.ok(pollBackends.every((item) => String(item.responsePreview || '').length <= 120), '轮询响应预览与持久化同上限（120 字）');
+  assert.ok(pollBackends.length === savedBackends.length, '详情轮询不应比已保存 attempts 更少后端摘要');
 });

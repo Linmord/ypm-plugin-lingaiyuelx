@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { installHost } from './host-shim.mjs';
 import { manualCommand, planTerminalWindow } from './logcmd.mjs';
 import { createSourceManager } from './sources.mjs';
-import { bulkBackendAction, validateEvaluationBackends } from './backends.mjs';
+import { bulkBackendAction, bulkAllBackendAction, validateEvaluationBackends } from './backends.mjs';
 import { withRemoved } from '../shared/accounts.js';
 import { normalizeQualityMode } from '../shared/audio-probe.js';
 import { unmaskText } from '../shared/unmask.js';
@@ -762,6 +762,30 @@ const server = http.createServer(async (req, res) => {
           : api.resetSourceBackendStats({ name, backendKey: backendKey || undefined });
         log((mode === 'cooldown' ? '重置动态后端冷却「' : '清空动态后端统计「') + name + (backendKey ? ' / ' + backendKey : '') + '」');
         return json(res, 200, { ok: true, source, state: await sourceManager.getState() });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    if (url.pathname === '/api/sources/backends/bulk-all' && req.method === 'POST') {
+      const body = (await readBody(req)) || {};
+      const action = String(body.action || 'disable-zero-ok').trim().toLowerCase();
+      try {
+        const api = await pluginApi();
+        const result = bulkAllBackendAction(api, { action });
+        if (result.changed) {
+          log((action === 'disable-zero-ok' ? '一键禁用所有失败动态后端' : '全部启用所有动态后端') +
+            '：' + result.changedSources + ' 个音源 / ' + result.changed + ' 个后端');
+        }
+        const state = await sourceManager.getState();
+        if (!result.ok) {
+          return json(res, 400, {
+            ...result,
+            error: '部分后端操作失败（已成功 ' + result.changed + ' 个）',
+            state,
+          });
+        }
+        return json(res, 200, { ...result, state });
       } catch (e) {
         return json(res, 400, { error: e && e.message ? e.message : String(e) });
       }

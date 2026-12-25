@@ -99,13 +99,8 @@ const EVAL_STORAGE_LIMITS = {
   maxUrl: 360,
   maxError: 200,
 };
-const EVAL_POLL_LIMITS = {
-  maxAttempts: 4,
-  maxBackends: 12,
-  maxPreview: 80,
-  maxUrl: 260,
-  maxError: 160,
-};
+// 轮询与持久化使用同一结构上限，避免详情弹窗读到的已保存 attempts/后端被再次截掉（900KB 软上限仍由落盘约束）
+const EVAL_POLL_LIMITS = EVAL_STORAGE_LIMITS;
 const MAX_EVALUATION_STORED_BYTES = 900 * 1024;
 
 function takeBoundedItems(list, limit) {
@@ -733,6 +728,8 @@ async function requestSource(entry, source, quality, info, options = {}) {
   delete requestOptions.timeoutMs;
   delete requestOptions.pendingGraceMs;
   delete requestOptions.waitBudgetMs;
+  // 明确标记检查/评测上下文：lx-backends 仅在此上下文放行 enabled=false 后端做一次复检探针
+  requestOptions.backendProbe = true;
   if (controller) requestOptions.signal = controller.signal;
   const task = Promise.resolve().then(() => entry.request(source, quality, info, requestOptions));
   const tracked = task.finally(() => {
@@ -1494,10 +1491,58 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
   result.testMode = evaluation ? 'manual' : 'auto';
   const allBackends = attempts.flatMap((item) => (Array.isArray(item.backends) ? item.backends : []));
   const attemptedKeys = new Set(allBackends.map((item) => item && item.backendKey).filter(Boolean));
-  const successKeys = new Set(allBackends.filter((item) => item && item.status === 'ok' && item.backendKey).map((item) => item.backendKey));
+  const successKeys = new Set(allBackends
+    .filter((item) => item && (item.status === 'ok' || item.status === 'media-ok') && item.backendKey)
+    .map((item) => item.backendKey));
+  const directKeys = new Set(allBackends
+    .filter((item) => item && item.status === 'media-ok' && item.backendKey)
+    .map((item) => item.backendKey));
+  const notSelectedItems = allBackends.filter((item) => item && item.status === 'not-selected');
+  if (allBackends.length > 0 && notSelectedItems.length === allBackends.length) {
+    const filteredKeys = [...new Set(notSelectedItems.map((item) => item.backendKey || item.key).filter(Boolean))];
+    const platformName = String(source || '');
+    const rawWhy = result.reason || result.error || '取址失败';
+    const msg = '评测后端选择把本次会用的后端全部过滤了（未选中）：当前平台 ' + platformName +
+      '，被过滤后端 ' + (filteredKeys.slice(0, 6).join('、') || '（无 key）') + (filteredKeys.length > 6 ? ' 等 ' + filteredKeys.length + ' 个' : '') +
+      '。请改选当前平台后端或点「全选已启用」。';
+    result.rawReason = rawWhy;
+    result.reason = msg;
+    result.error = msg;
+    result.selectedAllFiltered = true;
+    result.filteredBackendKeys = filteredKeys;
+    result.filteredPlatform = platformName;
+  }
   result.backendAttempts = attemptedKeys.size;
   result.backendSuccesses = successKeys.size;
+  result.backendDirects = directKeys.size;
   result.backendTraceTruncated = attempts.some((item) => item.backendTraceTruncated === true);
+  // 已禁用后端在检查/评测探针中实际产出并通过音频探测后，才自动重新启用并清失败/冷却/autoSkip 记录
+  const successfulProbe = result.ok === true || result.state === 'near';
+  const probeKeys = successfulProbe
+    ? [...new Set(allBackends
+      .filter((item) => item && item.disabledProbe === true && item.backendKey
+        && (item.status === 'ok' || item.status === 'media-ok'))
+      .map((item) => item.backendKey))]
+    : [];
+  const autoReenabled = [];
+  if (probeKeys.length && entry && typeof entry.reenableBackendAfterProbe === 'function') {
+    for (const key of probeKeys) {
+      try {
+        entry.reenableBackendAfterProbe(key);
+        autoReenabled.push(key);
+      } catch (_) { /* 自动启用失败不阻塞评测结果；下次可重试 */ }
+    }
+  }
+  if (autoReenabled.length) {
+    const done = new Set(autoReenabled);
+    for (const item of allBackends) {
+      if (item && item.backendKey && done.has(item.backendKey)) {
+        item.autoReenabled = true;
+        item.note = item.note ? item.note + ' · 已自动重新启用' : '已自动重新启用';
+      }
+    }
+  }
+  result.autoReenabledBackends = autoReenabled;
   return result;
 }
 

@@ -161,3 +161,56 @@ test('validateEvaluationBackends：校验 backends 映射、拒绝空数组/空 
   assert.throws(() => validateEvaluationBackends(api, { '测试源': ['api.one/unknown'] }), /未找到后端/);
   assert.throws(() => validateEvaluationBackends(api, { '不存在源': ['api.one/a'] }), /未找到后端/);
 });
+
+test('全局 bulkAllBackendAction：只禁用各源真正失败的音乐候选后端，跳过 200 辅助/恢复接口/有成功/未调用；支持全局启用', async () => {
+  const listed = [
+    { name: '源A', backends: [
+      { key: 'api.a/token', calls: 2, ok: 0, fail: 0, enabled: true },
+      { key: 'api.a/recovered', calls: 3, ok: 0, fail: 1, lastStatus: 200, lastRequestOk: true, musicCandidate: false, enabled: true },
+      { key: 'api.a/bad', calls: 2, ok: 0, fail: 2, lastStatus: 500, lastRequestOk: false, musicCandidate: true, enabled: true },
+      { key: 'api.a/ok', calls: 2, ok: 2, fail: 0, lastStatus: 200, lastRequestOk: true, musicCandidate: true, enabled: true },
+      { key: 'api.a/unused', calls: 0, ok: 0, fail: 0, enabled: true },
+      { key: 'api.a/bad-disabled', calls: 1, ok: 0, fail: 1, lastStatus: 0, lastRequestOk: false, musicCandidate: true, enabled: false },
+    ] },
+    { name: '源B', backends: [
+      { key: 'api.b/bad', calls: 4, ok: 0, fail: 4, lastStatus: 502, lastRequestOk: false, musicCandidate: true, enabled: true },
+      { key: 'api.b/disabled-ok', calls: 3, ok: 2, fail: 1, lastStatus: 200, lastRequestOk: true, musicCandidate: true, enabled: false },
+      { key: 'api.b/aux', calls: 5, ok: 0, fail: 1, lastStatus: 500, lastRequestOk: false, musicCandidate: false, enabled: true },
+    ] },
+  ];
+  const policies = new Map();
+  const api = {
+    listSourceBackends: () => listed.map((item) => ({
+      name: item.name,
+      backends: item.backends.map((b) => ({ ...b, enabled: policies.has(item.name + '/' + b.key) ? policies.get(item.name + '/' + b.key).enabled : b.enabled })),
+    })),
+    setSourceBackendPolicy: ({ name, backendKey, patch }) => {
+      const src = listed.find((item) => item.name === name);
+      if (!src || !src.backends.some((b) => b.key === backendKey)) throw new Error('unknown backend');
+      policies.set(name + '/' + backendKey, { ...(policies.get(name + '/' + backendKey) || {}), ...patch });
+    },
+  };
+  const bulkAllBackendAction = (await import('../console/backends.mjs')).bulkAllBackendAction;
+  const res = bulkAllBackendAction(api, { action: 'disable-zero-ok' });
+  assert.equal(res.ok, true);
+  assert.equal(res.changed, 2, '只应禁用源A/api.a/bad 与源B/api.b/bad');
+  assert.equal(res.changedSources, 2);
+  assert.equal(res.matchedSources, 2);
+  assert.deepEqual(res.keys.sort(), ['源A / api.a/bad', '源B / api.b/bad']);
+  assert.equal(policies.get('源A/api.a/bad').enabled, false);
+  assert.equal(policies.get('源B/api.b/bad').enabled, false);
+  assert.equal(policies.has('源A/api.a/token'), false, '纯 200 辅助接口不禁用');
+  assert.equal(policies.has('源A/api.a/recovered'), false, '瞬时失败后恢复 200 不禁用');
+  assert.equal(policies.has('源A/api.a/ok'), false, '有成功历史不禁用');
+  assert.equal(policies.has('源A/api.a/unused'), false, '从未调用不禁用');
+  assert.equal(policies.has('源A/api.a/bad-disabled'), false, '已禁用不重复写');
+  assert.equal(policies.has('源B/api.b/aux'), false, 'musicCandidate=false 的辅助接口不禁用');
+  assert.equal(policies.has('源B/api.b/disabled-ok'), false, '有成功历史不禁用');
+
+  const enable = bulkAllBackendAction(api, { action: 'enable-all' });
+  assert.equal(enable.ok, true);
+  assert.equal(enable.changed, 4, '启用所有被禁后端（2 个刚禁用 + bad-disabled + disabled-ok）');
+  assert.equal(policies.get('源A/api.a/bad').enabled, true);
+  assert.equal(policies.get('源B/api.b/disabled-ok').enabled, true);
+  assert.throws(() => bulkAllBackendAction(api, { action: 'nope' }), /不支持/);
+});

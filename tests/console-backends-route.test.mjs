@@ -124,6 +124,23 @@ test('控制台 /api/sources/backends 列表、策略设置与重置路由冒烟
   assert.equal(resetJson.source.backends[0].enabled, true);
   assert.equal(resetJson.source.backends[0].calls, 0);
 
+  // 全局一键禁用/全部启用路由冒烟：未调用后端不被禁用；显式禁用后可全局恢复
+  const disableOne = await post('/api/sources/backends', { name: 'route-smoke', backendKey: key, patch: { enabled: false } });
+  assert.equal(disableOne.status, 200);
+  const bulkAllEnable = await post('/api/sources/backends/bulk-all', { action: 'enable-all' });
+  assert.equal(bulkAllEnable.status, 200);
+  const bulkAllEnableJson = await bulkAllEnable.json();
+  assert.equal(bulkAllEnableJson.ok, true);
+  assert.ok(bulkAllEnableJson.changed >= 1, '全局全部启用应恢复 route-smoke 被禁后端');
+  assert.ok(bulkAllEnableJson.changedSources >= 1);
+  const bulkAllZero = await post('/api/sources/backends/bulk-all', { action: 'disable-zero-ok' });
+  assert.equal(bulkAllZero.status, 200);
+  const bulkAllZeroJson = await bulkAllZero.json();
+  assert.equal(bulkAllZeroJson.ok, true);
+  assert.equal(bulkAllZeroJson.matched, 0, 'route-smoke 未调用后端不应进入全局失败后端');
+  const bulkAllBad = await post('/api/sources/backends/bulk-all', { action: 'nope' });
+  assert.equal(bulkAllBad.status, 400);
+
   const badRes = await post('/api/sources/backends', { name: 'route-smoke' });
   assert.equal(badRes.status, 400);
   assert.ok((await badRes.json()).error);

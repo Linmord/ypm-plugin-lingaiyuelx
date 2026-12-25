@@ -12,8 +12,9 @@ export const MAX_TRACE_REQUESTS = 40;
 export const MAX_TRACE_ACTIVE = 12;
 export const MAX_RESPONSE_BODY = 64 * 1024;
 export const MAX_TRACE_PREVIEW_CHARS = 300;
-const AUXILIARY_BACKEND_RE = /(?:^|\/)(?:token|auth|login|logout|config|setting|settings|sign|signature|key|lyric|lyrics|search|playlist|user|account|comment|artist|album|songlist|detail|ping|init)(?:\/|$)/i;
-const MUSIC_CANDIDATE_RE = /music|song|url|link|decrypt|audio|stream|play|media|file|download|track/i;
+const AUXILIARY_BACKEND_RE = /(?:^|[\/._-])(?:token|auth|login|logout|config|setting|settings|sign|signature|key|lyric|lyrics|search|playlist|user|account|comment|artist|album|songlist|detail|ping|init|musicu|fcg(?:-bin)?)(?:[\/._-]|$)/i;
+// 明确音频取址/媒体路径才算音乐候选；通用 url/link 子串与官方 JSON 接口（musicu.fcg 等）不算，避免辅助接口误入多后端/autoSkip
+const MUSIC_CANDIDATE_PATH_RE = /(?:^|\/)(?:music|song|songs|audio|stream|media|track|tracks|qqmusic|tencent|netease|wy|kugou|kuwo|migu|meting)(?:[\/_.-]|$)|(?:^|\/)(?:geturl|get_url|resolve|decrypt|playurl|song_url|download)(?:[\/_.-]|$)/i;
 const MEDIA_CONTENT_TYPE_RE = /^(?:audio\/|video\/)|mpegurl|octet-stream|flac|mp3|mp4|mpeg|aac|ogg|wav/i;
 const MEDIA_EXT_RE = /\.(flac|mp3|m4a|aac|ogg|wav|opus)(?:[?#]|$)/i;
 
@@ -25,8 +26,11 @@ function isMusicCandidateKey(key, url) {
     urlPath = u.host + u.pathname;
   } catch (_) { urlPath = ''; }
   const pathText = keyText || urlPath;
-  if (AUXILIARY_BACKEND_RE.test(pathText)) return false;
-  return MUSIC_CANDIDATE_RE.test(pathText + ' ' + urlPath);
+  const slash = pathText.indexOf('/');
+  const pathOnly = slash >= 0 ? pathText.slice(slash) : pathText;
+  if (/\.(?:fcg|json|js|css|html?)(?:$|[?#])/i.test(pathOnly)) return false;
+  if (AUXILIARY_BACKEND_RE.test(pathOnly)) return false;
+  return MUSIC_CANDIDATE_PATH_RE.test(pathOnly);
 }
 
 function isMediaContentType(value) {
@@ -200,6 +204,9 @@ function emptyRuntime() {
     lastRequestOk: true,
     lastOkAt: 0,
     musicCandidate: false,
+    disabledProbeInFlight: false,
+    lastAutoReenabledAt: 0,
+    autoReenabled: false,
     firstSeen: 0,
     lastSeen: 0,
     lastPolicy: basePolicy(),
@@ -516,6 +523,9 @@ export function createBackendManager({ files = () => null, store = null, now = (
       lastRequestOk: rt.lastRequestOk !== false,
       lastOkAt: rt.lastOkAt || 0,
       musicCandidate: rt.musicCandidate === true,
+      disabledProbeInFlight: Boolean(rt.disabledProbeInFlight),
+      lastAutoReenabledAt: rt.lastAutoReenabledAt || 0,
+      autoReenabled: Boolean(rt.autoReenabled),
       consecutiveFailures: rt.consecutiveFailures || 0,
       autoSkipped: rt.autoSkipped || 0,
       autoSkipUntil,
@@ -662,6 +672,39 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return listed.backends.find((b) => b.key === key) || null;
   }
 
+  function reenableBackend(source, backendKey) {
+    const name = String(source || '').trim();
+    const keyInput = String(backendKey || '').trim();
+    if (!name || !keyInput) throw new Error('缺少音源名称或后端 key');
+    const key = /^https?:\/\//i.test(keyInput) ? normalizeBackendKey('GET', keyInput) : keyInput;
+    const updated = setPolicy(name, key, { enabled: true });
+    const rt = peekRuntime(name);
+    const b = rt && rt.backends.get(key);
+    if (b) {
+      b.consecutiveFailures = 0;
+      b.cooldownUntil = 0;
+      b.halfOpenInFlight = false;
+      b.disabledProbeInFlight = false;
+      b.lastRequestOk = true;
+      b.lastError = '';
+      b.lastAutoReenabledAt = now();
+      b.autoReenabled = true;
+      for (const table of Object.values(b.routes || {})) {
+        for (const cell of Object.values(table || {})) {
+          if (!cell || typeof cell !== 'object') continue;
+          cell.autoSkipUntil = 0;
+          cell.autoSkipProbeActive = false;
+          cell.autoSkipBypass = false;
+          if ((Number(cell.ok) || 0) === 0 && cell.lastResultOk !== true) {
+            cell.fail = 0;
+            cell.lastResultOk = true;
+          }
+        }
+      }
+    }
+    return updated;
+  }
+
   function resetRuntimeStats(b) {
     if (!b) return;
     b.calls = 0;
@@ -688,6 +731,9 @@ export function createBackendManager({ files = () => null, store = null, now = (
     b.lateCompletions = 0;
     b.abandonedFailures = 0;
     b.abandonedByPlatform = nullDict();
+    b.disabledProbeInFlight = false;
+    b.lastAutoReenabledAt = 0;
+    b.autoReenabled = false;
     b.routes = nullDict();
   }
 
@@ -850,7 +896,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return null;
   }
 
-  function beginTrace({ source, platform, quality } = {}) {
+  function beginTrace({ source, platform, quality, probe } = {}) {
     const name = String(source || '');
     const rt = runtimeSource(name);
     const trace = {
@@ -864,6 +910,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       attributed: false,
       winnerBackend: '',
       resultUrl: '',
+      probe: probe === true,
       requests: [],
       sawRequest: false,
     };
@@ -951,6 +998,8 @@ export function createBackendManager({ files = () => null, store = null, now = (
         trace.winnerBackend = winner.backendKey;
         winner.attributed = true;
         const winnerRt = touch(winner.backendKey);
+        winnerRt.musicCandidate = true;
+        winnerRt.disabledProbeInFlight = false;
         winnerRt.ok++;
         winnerRt.consecutiveFailures = 0;
         winnerRt.cooldownUntil = 0;
@@ -1019,10 +1068,13 @@ export function createBackendManager({ files = () => null, store = null, now = (
           }
         } else {
           const hadOk = recs.some((r) => r.ok);
-          if (!hadRealFail && hadOk) {
+          if (!hadRealFail && hadOk && b.musicCandidate === true) {
             b.lastRequestOk = false;
             noteFailure(b, reason, b.lastPolicy);
             if (cell) { cell.fail++; cell.lastResultOk = false; }
+          } else if (!hadRealFail && hadOk) {
+            // HTTP 200 辅助/令牌接口不因其它候选整体失败而被记失败/清 lastRequestOk
+            b.unattributed++;
           }
         }
       }
@@ -1136,6 +1188,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       isProbe: false,
       autoSkipProbe: false,
       autoSkipped: false,
+      disabledProbe: false,
       attributed: false,
       error: '',
       contentType: '',
@@ -1166,16 +1219,27 @@ export function createBackendManager({ files = () => null, store = null, now = (
       const err = fastFailError(message, code, key);
       return { action: 'block', backendKey: key, policy, error: err, resp, record, runtime: b, sourceRuntime: rt, trace, routeCell };
     };
-    if (!policy.enabled) return block('backend disabled', 'BACKEND_DISABLED');
-    if (b.cooldownUntil && b.cooldownUntil > current) {
-      return block('backend cooling down', 'BACKEND_COOLDOWN');
+    const probeContext = Boolean(trace && trace.probe === true);
+    let disabledProbe = false;
+    if (!policy.enabled) {
+      if (!probeContext) return block('backend disabled', 'BACKEND_DISABLED');
+      // 检查/评测上下文：允许已禁用后端做一次真实复检探针；未通过验证前不改策略，不进入自动跳过/冷却快失败
+      disabledProbe = true;
+      record.disabledProbe = true;
+      b.disabledProbeInFlight = true;
     }
-    const cooldownExpired = Boolean(b.cooldownUntil && b.cooldownUntil <= current);
-    if (cooldownExpired && b.halfOpenInFlight) {
-      return block('backend cooling down', 'BACKEND_COOLDOWN');
+    let cooldownExpired = false;
+    if (!disabledProbe) {
+      if (b.cooldownUntil && b.cooldownUntil > current) {
+        return block('backend cooling down', 'BACKEND_COOLDOWN');
+      }
+      cooldownExpired = Boolean(b.cooldownUntil && b.cooldownUntil <= current);
+      if (cooldownExpired && b.halfOpenInFlight) {
+        return block('backend cooling down', 'BACKEND_COOLDOWN');
+      }
     }
     // 动态多后端源：某后端在某路由「从未成功且已真实失败」时按路由自动跳过（TTL 内快速失败，到期/手动重置允许一次试探）
-    if (policy.autoSkip !== false && policy.autoSkipTtlMs > 0 && trace && trace.platform && routeCell
+    if (!disabledProbe && policy.autoSkip !== false && policy.autoSkipTtlMs > 0 && trace && trace.platform && routeCell
       && b.musicCandidate === true
       && observedRuntimeBackendCount(rt, trace.platform) >= 2
       && routeCell.lastResultOk !== true
@@ -1225,6 +1289,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       trace,
       routeCell,
       isProbe,
+      disabledProbe,
       started: false,
     };
   }
@@ -1333,6 +1398,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       pumpBackend(b);
       return;
     }
+    if (plan.disabledProbe) { b.disabledProbeInFlight = false; }
     if (plan.routeCell && record.autoSkipProbe) plan.routeCell.autoSkipProbeActive = false;
     b.completed++;
     b.totalMs += duration;
@@ -1362,6 +1428,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     } else {
       b.httpFail++;
       b.lastRequestOk = false;
+      b.autoReenabled = false;
       if (timedOut) b.timeouts++;
       noteFailure(b, timedOut ? 'timeout' : (err ? safeErrorMessage(err) : `HTTP ${status || 'error'}`), plan.policy);
       if (plan.trace && plan.trace.platform) {
@@ -1435,6 +1502,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
         blocked: Boolean(r.blocked),
         notSelected: Boolean(r.notSelected),
         autoSkipped: Boolean(r.autoSkipped),
+        disabledProbe: Boolean(r.disabledProbe),
         contentType: String(r.contentType || ''),
       };
     });
@@ -1449,6 +1517,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     setPolicy,
     resetStats,
     resetAllCooldowns,
+    reenableBackend,
     removeSource,
     clearAll,
     clearRuntime,

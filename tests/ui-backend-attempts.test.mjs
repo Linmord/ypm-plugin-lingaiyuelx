@@ -108,6 +108,24 @@ test('UI：动态后端与其它 details 展开状态由状态控制、toggle �
   assert.equal(api2.lxDetailsOpen('lx-backends:源A', true), false, '仍存在的源保留状态');
 });
 
+
+test('UI：全局一键禁用失败后端、禁用后端复检/自动启用状态与 media-ok 成功统计', () => {
+  assert.match(html, /一键禁用所有失败后端（/);
+  assert.match(html, /data-act="lx-backend-disable-zero-all"/);
+  assert.match(html, /data-act="lx-backend-enable-all-all"/);
+  assert.match(html, /\/api\/sources\/backends\/bulk-all/);
+  assert.match(html, /已禁用 · 复检中/);
+  assert.match(html, /已自动启用/);
+  assert.match(html, /disabledProbe/);
+  assert.match(html, /autoReenabled/);
+  assert.match(html, /已禁用复检探针/);
+  assert.match(html, /已自动重新启用/);
+  assert.match(html, /已禁用（评测可在选中时复检，有效后自动启用）/);
+  assert.match(html, /默认全选所有后端（包含已禁用后端）/);
+  assert.match(html, /item\.status === 'ok' \|\| item\.status === 'media-ok'/);
+  assert.match(html, /const preview = \[\.\.\.bySource\.entries\(\)\]/);
+});
+
 test('UI：console/index.html 内联脚本语法通过 node --check', () => {
   const scripts = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map((m) => m[1]).filter((code) => code.trim());
   assert.ok(scripts.length > 0);

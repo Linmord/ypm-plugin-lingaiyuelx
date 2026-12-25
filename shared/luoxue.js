@@ -1295,6 +1295,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       source: key,
       platform: payload && payload.source ? payload.source : '',
       quality: payload && payload.info && payload.info.type ? payload.info.type : '',
+      probe: Boolean(options && (options.backendProbe === true || options.probe === true)),
     });
     const job = {
       trace,
@@ -2579,6 +2580,9 @@ export async function getLoadedSources() {
       releaseBackendAllowlist(token) {
         return backendManager.releaseSourceBackendAllowlist(entry.name, token);
       },
+      reenableBackendAfterProbe(backendKey) {
+        return backendManager.reenableBackend(entry.name, String(backendKey || '').trim());
+      },
       logCount() {
         return Array.isArray(entry.consoleLogs) ? entry.consoleLogs.length : 0;
       },
@@ -2695,6 +2699,16 @@ export function setSourceBackendPolicy(nameOrObj, backendKey, patch) {
   if (!name) fail('setup', '缺少音源名称');
   if (!key) fail('setup', '缺少后端 key');
   return backendManager.setPolicy(name, key, args.patch);
+}
+
+/** 复检探针成功后的自动重新启用：写 enabled=true 并清理失败/冷却/自动跳过状态，立即生效。 */
+export function reenableSourceBackendAfterProbe(nameOrObj, backendKey) {
+  const args = backendArgs(nameOrObj, backendKey);
+  const name = String(args.name || '').trim();
+  const key = String(args.key || '').trim();
+  if (!name) fail('setup', '缺少音源名称');
+  if (!key) fail('setup', '缺少后端 key');
+  return backendManager.reenableBackend(name, key);
 }
 
 /** 重置某个源（或指定后端）的运行统计；mode:'cooldown' 时只清冷却。 */

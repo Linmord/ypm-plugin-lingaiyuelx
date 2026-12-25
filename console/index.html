@@ -1265,7 +1265,15 @@ function lxBackendLastFailed(backend) {
 
 function lxBackendStatus(backend) {
   const now = Date.now();
-  if (backend.enabled === false) return { cls: 'err', text: '已禁用' };
+  if (backend.enabled === false) {
+    if (backend.disabledProbeInFlight) {
+      return { cls: 'info', text: '已禁用 · 复检中', title: '检查/评测正在放行该后端的复检探针' };
+    }
+    return { cls: 'err', text: '已禁用', title: '正常播放快速失败；检查/评测可换到真实探针，返回有效音频后自动重新启用' };
+  }
+  if (backend.autoReenabled && Number(backend.lastAutoReenabledAt) > 0) {
+    return { cls: 'on', text: '已自动启用', title: '复检探针成功后已自动重新启用（' + fmtTime(backend.lastAutoReenabledAt) + '）' };
+  }
   if (backend.coolingDown || (Number(backend.cooldownUntil) || 0) > now) {
     return { cls: 'info', text: '冷却至 ' + fmtTime(backend.cooldownUntil) };
   }
@@ -1366,6 +1374,19 @@ function backendRowsHtml(backends) {
 
 function luoxueBlock(lx, settings = {}) {
   const scripts = (lx && lx.scripts) || [];
+  const globalFailedTargets = [];
+  const globalDisabledCount = scripts.reduce((sum, script) => {
+    const list = Array.isArray(script && script.backends) ? script.backends : [];
+    for (const b of list) {
+      if (!b) continue;
+      if (b.enabled === false) sum++;
+      if (b.enabled !== false && Number(b.calls) > 0 && Number(b.fail) > 0 && Number(b.ok) === 0
+        && b.musicCandidate !== false && lxBackendLastFailed(b)) {
+        globalFailedTargets.push({ source: script.name, key: b.key || b.backendKey || '' });
+      }
+    }
+    return sum;
+  }, 0);
   const sub = (lx && lx.subscription) || {};
   const busy = Boolean(sub.syncing || sub.checking);
   const progress = sub.progress || {};
@@ -1528,6 +1549,8 @@ function luoxueBlock(lx, settings = {}) {
       '<div class="toolbar">' +
         '<div class="search-field">' + ico('search') + '<input type="text" id="lx-filter-q" placeholder="筛选音源名称或平台" value="' + esc(lxView.query) + '" autocomplete="off"></div>' +
         '<select id="lx-filter-state" aria-label="按状态筛选">' + filterOptions + '</select>' +
+        '<button class="ghost sm" data-act="lx-backend-disable-zero-all" type="button" title="扫描全部音源：禁用有真实失败、从未成功且最后一次请求仍失败的音乐候选后端；不触碰纯 200 辅助/令牌接口或从未调用后端"' + (globalFailedTargets.length ? '' : ' disabled') + '>一键禁用所有失败后端（' + globalFailedTargets.length + '）</button>' +
+        '<button class="ghost sm" data-act="lx-backend-enable-all-all" type="button" title="启用全部音源中被禁用的动态后端"' + (globalDisabledCount ? '' : ' disabled') + '>全部启用（' + globalDisabledCount + '）</button>' +
       '</div>' +
       '<div class="source-list" id="lx-list">' + rows + '</div>' +
       (scripts.length ? '<div class="empty" id="lx-empty-filter" hidden>没有匹配当前筛选条件的音源</div>' : '') +
@@ -1741,29 +1764,109 @@ function evalSourceEntries() {
     Array.isArray(script.sources) && script.sources.includes(evalState.platform));
 }
 
+function evalSelectionKey(sourceName, platform = evalState.platform) {
+  return String(platform || '') + ':' + String(sourceName || '');
+}
+
+function evalBackendList(script) {
+  return Array.isArray(script && script.backends) ? script.backends.slice() : [];
+}
+
 function evalObservedBackends(script) {
-  const list = Array.isArray(script && script.backends) ? script.backends : [];
-  return list.filter(lxBackendObserved);
+  return evalBackendList(script).filter(lxBackendObserved);
+}
+
+function evalPlatformRouteStats(backend, platform = evalState.platform) {
+  const table = backend && backend.routes && backend.routes[platform];
+  let calls = 0;
+  let ok = 0;
+  let fail = 0;
+  if (table && typeof table === 'object') {
+    for (const cell of Object.values(table)) {
+      if (!cell || typeof cell !== 'object') continue;
+      calls += Number(cell.calls) || 0;
+      ok += Number(cell.ok) || 0;
+      fail += Number(cell.fail) || 0;
+    }
+  }
+  return { calls, ok, fail, has: calls > 0 || ok > 0 || fail > 0 };
+}
+
+function evalBackendHasPlatformStats(backend, platform = evalState.platform) {
+  return evalPlatformRouteStats(backend, platform).has;
+}
+
+function evalBackendOtherPlatforms(backend, platform = evalState.platform) {
+  const out = [];
+  for (const name of Object.keys((backend && backend.routes) || {})) {
+    if (name === platform) continue;
+    if (evalBackendHasPlatformStats(backend, name)) out.push(name);
+  }
+  return out;
+}
+
+function evalBackendCurrentPlatformOk(backend, platform = evalState.platform) {
+  if (backend && typeof backend.__platformOk === 'number') return backend.__platformOk;
+  return evalPlatformRouteStats(backend, platform).ok;
 }
 
 function evalEnsureBackendSelection(script) {
   if (!script || !script.name) return null;
-  const list = evalObservedBackends(script);
-  if (!(script.dynamicMultiBackend || list.length >= 2)) return null;
-  const keys = list.map((b) => b.key || b.backendKey || '').filter(Boolean);
-  const sig = keys.join('\u0001') + '|' + list.map((b) => (b.enabled === false ? '0' : '1')).join('');
-  const prev = evalState.backendSelections[script.name];
+  const allList = evalBackendList(script);
+  const observed = evalObservedBackends(script);
+  if (!(script.dynamicMultiBackend || observed.length >= 2 || allList.length >= 2)) return null;
+  const key = evalSelectionKey(script.name);
+  const keys = allList.map((b) => b.key || b.backendKey || '').filter(Boolean);
+  const sig = evalState.platform + '|' + keys.join('\u0001') + '|' + allList.map((b) => (b.enabled === false ? '0' : '1')).join('');
+  const prev = evalState.backendSelections[key];
   if (!prev || prev.sig !== sig) {
+    // 默认全选所有后端（包含已禁用后端），让检查/评测可对禁用后端做复检探针；用户可手动取消
     const selected = new Set();
-    for (const b of list) {
-      if (b.enabled !== false) selected.add(b.key || b.backendKey || '');
+    for (const b of allList) {
+      selected.add(b.key || b.backendKey || '');
     }
-    evalState.backendSelections[script.name] = { sig, keys, selected };
+    evalState.backendSelections[key] = { sig, platform: evalState.platform, sourceName: script.name, keys, selected };
   } else {
     prev.keys = keys;
-    prev.selected = new Set([...prev.selected].filter((key) => keys.includes(key)));
+    prev.selected = new Set([...prev.selected].filter((item) => keys.includes(item)));
   }
-  return evalState.backendSelections[script.name];
+  return evalState.backendSelections[key];
+}
+
+function evalBackendSelectionConflict(script, selection, platform = evalState.platform) {
+  if (!script || !selection || !selection.selected || !selection.selected.size) return null;
+  const list = evalBackendList(script);
+  const selected = list.filter((b) => selection.selected.has(b.key || b.backendKey || ''));
+  if (!selected.length) return null;
+  let anyCurrent = false;
+  let allOther = true;
+  const otherSet = new Set();
+  for (const backend of selected) {
+    if (evalBackendHasPlatformStats(backend, platform)) anyCurrent = true;
+    const others = evalBackendOtherPlatforms(backend, platform);
+    if (!others.length) allOther = false;
+    for (const name of others) otherSet.add(name);
+  }
+  if (anyCurrent || !allOther) return null;
+  return {
+    platform,
+    otherPlatforms: [...otherSet],
+    selectedKeys: selected.map((b) => b.key || b.backendKey || '').filter(Boolean),
+  };
+}
+
+function evalBackendAllEnabledKeys(script) {
+  return evalBackendList(script)
+    .filter((b) => b.enabled !== false)
+    .map((b) => b.key || b.backendKey || '')
+    .filter(Boolean);
+}
+
+function evalBackendPlatformSuccessKeys(script, platform = evalState.platform) {
+  return evalBackendList(script)
+    .filter((b) => b.enabled !== false && evalBackendCurrentPlatformOk(b, platform) > 0)
+    .map((b) => b.key || b.backendKey || '')
+    .filter(Boolean);
 }
 
 function renderEvalPlatform() {
@@ -1826,7 +1929,7 @@ function evalBackendUI(sourceName) {
 function evalBackendMatchesFilter(backend, ui) {
   if (!backend || !ui) return true;
   const filter = String(ui.filter || 'all');
-  if (filter === 'success' && (Number(backend.ok) || 0) <= 0) return false;
+  if (filter === 'success' && evalBackendCurrentPlatformOk(backend, evalState.platform) <= 0) return false;
   if (filter === 'enabled' && backend.enabled === false) return false;
   const query = String(ui.query || '').trim().toLowerCase();
   if (!query) return true;
@@ -1849,6 +1952,7 @@ function applyEvalBackendFilter(sourceName) {
       host: item.dataset.host || '',
       path: item.dataset.path || '',
       ok: Number(item.dataset.ok) || 0,
+      __platformOk: Number(item.dataset.platformOk) || 0,
       enabled: item.dataset.enabled !== '0',
     };
     const show = evalBackendMatchesFilter(backend, ui);
@@ -1879,13 +1983,15 @@ function evalCellBackendAttempts(cell) {
 function evalBackendAttemptSummary(list) {
   const attempted = new Set();
   const succeeded = new Set();
+  const directs = new Set();
   const items = Array.isArray(list) ? list : [];
   for (const item of items) {
     const key = item && (item.backendKey || item.key);
     if (key) attempted.add(key);
-    if (item && item.status === 'ok' && key) succeeded.add(key);
+    if (item && (item.status === 'ok' || item.status === 'media-ok') && key) succeeded.add(key);
+    if (item && item.status === 'media-ok' && key) directs.add(key);
   }
-  return { attempted: attempted.size, succeeded: succeeded.size, total: items.length };
+  return { attempted: attempted.size, succeeded: succeeded.size, direct: directs.size, total: items.length };
 }
 
 function evalBackendAttemptCls(status) {
@@ -1916,6 +2022,8 @@ function backendAttemptHtml(item, index) {
   const metaParts = [];
   if (item.phase === 'retry') metaParts.push('重试');
   else if (item.phase === 'first') metaParts.push('首次');
+  if (item.disabledProbe) metaParts.push('已禁用复检探针');
+  if (item.autoReenabled) metaParts.push('已自动重新启用');
   if (Number(item.statusCode) > 0) metaParts.push('HTTP ' + item.statusCode);
   if (item.durationMs != null) metaParts.push('耗时 ' + fmtMs(item.durationMs));
   const route = item.route || {};
@@ -1940,6 +2048,8 @@ function backendAttemptPlainText(item, index) {
   const meta = [
     '#' + (index + 1),
     item.phase === 'retry' ? '重试' : (item.phase === 'first' ? '首次' : ''),
+    item.disabledProbe ? '已禁用复检探针' : '',
+    item.autoReenabled ? '已自动重新启用' : '',
     evalBackendAttemptLabel(item),
     Number(item.statusCode) > 0 ? 'HTTP ' + item.statusCode : '',
     item.durationMs != null ? '耗时 ' + item.durationMs + 'ms' : '',
@@ -1969,7 +2079,7 @@ function renderEvalSources() {
       degraded: '部分可用', healthy: '可用',
     })[stateKey] || '待检查';
     const checked = evalState.selectedSources.has(script.name);
-    const backendList = evalObservedBackends(script);
+    const backendList = evalBackendList(script);
     const selection = evalEnsureBackendSelection(script);
     const ui = evalBackendUI(script.name);
     const hasDynamic = Boolean(selection && backendList.length);
@@ -1981,15 +2091,23 @@ function renderEvalSources() {
         const selected = selection.selected.has(key);
         const ok = Number(backend.ok) || 0;
         const enabled = backend.enabled !== false;
+        const currentStats = evalPlatformRouteStats(backend, evalState.platform);
+        const otherPlatforms = evalBackendOtherPlatforms(backend, evalState.platform);
+        const platformMark = currentStats.has
+          ? '<span class="badge on">当前平台有记录</span>'
+          : (otherPlatforms.length
+            ? '<span class="badge off">非当前平台</span>'
+            : '<span class="badge off">当前平台未测</span>');
         const show = evalBackendMatchesFilter(backend, ui);
-        return '<label class="eval-backend-item" data-key="' + esc(key) + '" data-host="' + esc(backend.host || '') + '" data-path="' + esc(backend.path || '') + '" data-ok="' + ok + '" data-enabled="' + (enabled ? '1' : '0') + '"' + (show ? '' : ' hidden') + '>' +
+        return '<label class="eval-backend-item" data-key="' + esc(key) + '" data-host="' + esc(backend.host || '') + '" data-path="' + esc(backend.path || '') + '" data-ok="' + ok + '" data-platform-ok="' + currentStats.ok + '" data-platform-calls="' + currentStats.calls + '" data-platform-fail="' + currentStats.fail + '" data-platform-has="' + (currentStats.has ? '1' : '0') + '" data-other-platform="' + (otherPlatforms.length ? '1' : '0') + '" data-enabled="' + (enabled ? '1' : '0') + '"' + (show ? '' : ' hidden') + '>' +
           '<input type="checkbox" data-eval-backend data-source="' + esc(script.name) + '" data-key="' + esc(key) + '"' + (selected ? ' checked' : '') + '>' +
           '<span class="eval-backend-main"><b title="' + esc(key) + '">' + esc(key) + '</b>' +
-          '<small>' + esc(lxBackendRoutes(backend.routes)) + ' · ' + esc(status.text) + (enabled ? '' : ' · 已禁用策略') + '</small></span></label>';
+          '<small>' + platformMark + ' ' + esc(lxBackendRoutes(backend.routes)) + ' · ' + esc(status.text) + (enabled ? '' : ' · 已禁用（评测可在选中时复检，有效后自动启用）') + '</small></span></label>';
       }).join('');
       const visibleCount = backendList.filter((backend) => evalBackendMatchesFilter(backend, ui)).length;
       backendHtml = '<div class="eval-source-backends" data-source="' + esc(script.name) + '"' + (ui.open ? '' : ' hidden') + '>' +
         '<div class="eval-backend-tools">' +
+          '<span class="hint">当前平台：' + esc(evalState.platform) + ' · 高亮/「只选有成功」仅按当前平台 route 统计</span>' +
           '<input class="eval-backend-search" type="search" data-eval-backend-search data-source="' + esc(script.name) + '" placeholder="搜索后端 host/path…" value="' + esc(ui.query) + '">' +
           '<select class="eval-backend-filter" data-eval-backend-filter data-source="' + esc(script.name) + '" aria-label="筛选后端">' +
             '<option value="all"' + (ui.filter === 'all' ? ' selected' : '') + '>全部</option>' +
@@ -1999,8 +2117,8 @@ function renderEvalSources() {
           '<span class="hint eval-backend-visible">显示 ' + visibleCount + ' / ' + backendList.length + ' 个后端</span>' +
         '</div>' +
         '<div class="eval-backend-actions">' +
-          '<button class="ghost sm" data-act="eval-backend-all" data-source="' + esc(script.name) + '" type="button">全选已启用</button>' +
-          '<button class="ghost sm" data-act="eval-backend-success" data-source="' + esc(script.name) + '" type="button">只选有成功</button>' +
+          '<button class="ghost sm" data-act="eval-backend-all" data-source="' + esc(script.name) + '" type="button" title="选择该源所有已启用后端（含当前平台与未测后端）">全选已启用</button>' +
+          '<button class="ghost sm" data-act="eval-backend-success" data-source="' + esc(script.name) + '" type="button" title="只选当前平台（' + esc(evalState.platform) + '）route 统计中成功过的已启用后端">只选有成功</button>' +
           '<button class="ghost sm" data-act="eval-backend-none" data-source="' + esc(script.name) + '" type="button">清空</button>' +
         '</div>' +
         '<div class="eval-backend-list">' + items + '</div>' +
@@ -2027,28 +2145,38 @@ function renderEvalControls() {
   const qualities = CORE_QUALITIES.filter((quality) => evalState.qualities.has(quality));
   for (const entry of selectedSources) evalEnsureBackendSelection(entry);
   const emptyBackendSources = selectedSources.filter((entry) => {
-    const sel = evalState.backendSelections[entry.name];
+    const sel = evalState.backendSelections[evalSelectionKey(entry.name)];
     return sel && sel.selected.size === 0;
   });
   const limitedBackendSources = selectedSources.filter((entry) => {
-    const sel = evalState.backendSelections[entry.name];
+    const sel = evalState.backendSelections[evalSelectionKey(entry.name)];
     return sel && sel.selected.size !== sel.keys.length;
   });
+  const backendConflicts = selectedSources.map((entry) => {
+    const sel = evalState.backendSelections[evalSelectionKey(entry.name)];
+    const conflict = evalBackendSelectionConflict(entry, sel, evalState.platform);
+    return conflict ? { entry, conflict } : null;
+  }).filter(Boolean);
   if (!evalState.selectedTrack) estimate.textContent = '请先选择评测歌曲。';
   else if (!qualities.length) estimate.textContent = '请至少选择一个音质档位。';
   else if (!selectedSources.length) estimate.textContent = '请至少选择一个评测音源。';
   else if (emptyBackendSources.length) estimate.textContent = '动态多后端音源未选择任何后端：' + emptyBackendSources.map((entry) => entry.name).join('、') + '，请至少选择一个后端。';
-  else {
+  else if (backendConflicts.length) {
+    estimate.textContent = '后端选择与当前平台不匹配：' + backendConflicts.map((item) =>
+      '音源「' + item.entry.name + '」所选后端均为 ' + (item.conflict.otherPlatforms.join('/') || '其它平台') + ' 后端，' +
+      item.conflict.platform + ' 评测会被全部挡掉，请改选 ' + item.conflict.platform + ' 后端或点「全选已启用」'
+    ).join('；') + '。';
+  } else {
     estimate.textContent = '串行评测 ' + selectedSources.length + ' 个音源 × ' + qualities.length + ' 个档位，共 ' +
       (selectedSources.length * qualities.length) + ' 步（' + qualities.map(lxQualityLabel).join(' / ') + '）。单步最长约 8 秒。' +
       (limitedBackendSources.length
         ? ' 仅评测所选后端：' + limitedBackendSources.map((entry) => {
-          const sel = evalState.backendSelections[entry.name];
+          const sel = evalState.backendSelections[evalSelectionKey(entry.name)];
           return entry.name + '（' + sel.selected.size + '/' + sel.keys.length + '）';
         }).join('、') + '。'
         : '');
   }
-  startBtn.disabled = running || evalState.starting || !evalState.selectedTrack || !qualities.length || !selectedSources.length || emptyBackendSources.length > 0;
+  startBtn.disabled = running || evalState.starting || !evalState.selectedTrack || !qualities.length || !selectedSources.length || emptyBackendSources.length > 0 || backendConflicts.length > 0;
   startBtn.textContent = evalState.starting ? '提交中…' : running ? '评测中…' : '开始评测';
   cancelBtn.hidden = !running;
   cancelBtn.disabled = Boolean(evalState.job && evalState.job.cancelRequested);
@@ -2069,12 +2197,12 @@ function syncEvalSources(force = false) {
     $$('.eval-quality').forEach((input) => { input.checked = evalState.qualities.has(input.value); });
   }
   const entries = evalSourceEntries();
-  const seenBackendSources = new Set();
+  const seenSelectionKeys = new Set();
   for (const entry of entries) {
-    if (evalEnsureBackendSelection(entry)) seenBackendSources.add(entry.name);
+    if (evalEnsureBackendSelection(entry)) seenSelectionKeys.add(evalSelectionKey(entry.name));
   }
-  for (const sourceName of Object.keys(evalState.backendSelections)) {
-    if (!seenBackendSources.has(sourceName)) delete evalState.backendSelections[sourceName];
+  for (const selectionKey of Object.keys(evalState.backendSelections)) {
+    if (!seenSelectionKeys.has(selectionKey)) delete evalState.backendSelections[selectionKey];
   }
   const names = entries.map((entry) => entry.name);
   if (!evalState.sourcesTouched) {
@@ -2087,8 +2215,11 @@ function syncEvalSources(force = false) {
     entry.name, entry.multiBackend ? 1 : 0, entry.dynamicMultiBackend ? 1 : 0,
     entry.dynamicBackendCount || 0, entry.health && entry.health.enabled,
     entry.health && entry.health.status, entry.sources,
-    evalObservedBackends(entry).map((b) => [
+    evalBackendList(entry).map((b) => [
       b.key, b.enabled, b.calls, b.ok, b.fail, b.autoSkipping ? 1 : 0, b.coolingDown ? 1 : 0,
+      evalPlatformRouteStats(b, evalState.platform).has ? 1 : 0,
+      evalPlatformRouteStats(b, evalState.platform).ok,
+      evalBackendOtherPlatforms(b, evalState.platform).length ? 1 : 0,
     ]),
   ]));
   if (force || sig !== evalState.sourceSig) {
@@ -2592,6 +2723,12 @@ async function startEvaluationJob() {
     const sel = evalEnsureBackendSelection(entry);
     if (!sel) continue;
     if (!sel.selected.size) { toast('音源「' + entry.name + '」未选择任何后端，请至少选择一个后端'); return; }
+    const conflict = evalBackendSelectionConflict(entry, sel, evalState.platform);
+    if (conflict) {
+      toast('音源「' + entry.name + '」所选后端均为 ' + (conflict.otherPlatforms.join('/') || '其它平台') + ' 后端，' +
+        evalState.platform + ' 评测会被全部挡掉；请改选 ' + evalState.platform + ' 后端或点「全选已启用」');
+      return;
+    }
     backends[entry.name] = [...sel.selected];
   }
   evalState.starting = true;
@@ -2882,6 +3019,56 @@ document.addEventListener('click', async (event) => {
   if (!btn) return;
   const act = btn.dataset.act;
   const name = btn.dataset.p;
+  if (act === 'lx-backend-disable-zero-all' || act === 'lx-backend-enable-all-all') {
+    const disableMode = act === 'lx-backend-disable-zero-all';
+    const scripts = lastLx && Array.isArray(lastLx.scripts) ? lastLx.scripts : [];
+    const targets = [];
+    for (const script of scripts) {
+      for (const b of (Array.isArray(script && script.backends) ? script.backends : [])) {
+        if (!b) continue;
+        if (disableMode) {
+          if (b.enabled !== false && b.musicCandidate !== false && Number(b.calls) > 0 && Number(b.fail) > 0
+            && Number(b.ok) === 0 && lxBackendLastFailed(b)) {
+            targets.push({ source: script.name, key: b.key || b.backendKey || '' });
+          }
+        } else if (b.enabled === false) {
+          targets.push({ source: script.name, key: b.key || b.backendKey || '' });
+        }
+      }
+    }
+    if (!targets.length) { toast(disableMode ? '没有需要禁用的失败后端' : '没有已禁用的后端'); return; }
+    const bySource = new Map();
+    for (const item of targets) {
+      if (!bySource.has(item.source)) bySource.set(item.source, []);
+      bySource.get(item.source).push(item.key);
+    }
+    const preview = [...bySource.entries()].slice(0, 6).map(([src, keys]) =>
+      src + '：' + keys.slice(0, 3).join('、') + (keys.length > 3 ? ' 等 ' + keys.length + ' 个' : '')
+    ).join('\n') + (bySource.size > 6 ? '\n…等 ' + bySource.size + ' 个音源' : '');
+    if (!confirm((disableMode ? '确定一键禁用所有音源的 ' : '确定启用所有音源的 ') + targets.length +
+      ' 个动态后端（' + bySource.size + ' 个音源）？\n' + preview +
+      (disableMode ? '\n\n只禁用有真实失败且最后一次请求仍失败的音乐候选后端；纯 200 辅助/令牌接口、有成功历史或从未调用后端的不会被触碰。' : ''))) return;
+    (async () => {
+      btn.disabled = true;
+      try {
+        const res = await api('/api/sources/backends/bulk-all', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: disableMode ? 'disable-zero-ok' : 'enable-all' }),
+        });
+        const keysPreview = (res.keys || []).slice(0, 3).join('、') + ((res.keys || []).length > 3 ? ' 等' : '');
+        toast((disableMode ? '已禁用 ' : '已启用 ') + res.changed + ' 个后端（' + res.changedSources + ' 个音源）' +
+          (keysPreview ? '：' + keysPreview : ''));
+        refresh._sig = '';
+        clearTimeout(timer);
+        await refresh();
+      } catch (err) {
+        toast('失败：' + (err && err.message ? err.message : String(err)));
+      } finally {
+        btn.disabled = false;
+      }
+    })();
+    return;
+  }
   if (act === 'eval-backend-toggle') {
     const sourceName = btn.dataset.source || '';
     const ui = evalBackendUI(sourceName);
@@ -2892,14 +3079,18 @@ document.addEventListener('click', async (event) => {
   if (act === 'eval-backend-all' || act === 'eval-backend-none' || act === 'eval-backend-success') {
     const sourceName = btn.dataset.source || '';
     const script = evalSourceEntries().find((entry) => entry.name === sourceName);
-    const sel = script ? evalEnsureBackendSelection(script) : evalState.backendSelections[sourceName];
+    const sel = script ? evalEnsureBackendSelection(script) : evalState.backendSelections[evalSelectionKey(sourceName)];
     if (sel) {
+      const list = script ? evalBackendList(script) : [];
       if (act === 'eval-backend-all') {
-        const list = script ? evalObservedBackends(script) : [];
-        sel.selected = new Set(list.filter((b) => b.enabled !== false).map((b) => b.key || b.backendKey || ''));
+        sel.selected = new Set(evalBackendAllEnabledKeys(script));
       } else if (act === 'eval-backend-success') {
-        const list = script ? evalObservedBackends(script) : [];
-        sel.selected = new Set(list.filter((b) => b.enabled !== false && (Number(b.ok) || 0) > 0).map((b) => b.key || b.backendKey || ''));
+        const okKeys = evalBackendPlatformSuccessKeys(script, evalState.platform);
+        if (!okKeys.length) {
+          toast('当前平台 ' + evalState.platform + ' 暂无可用的成功后端记录；已保留当前选择，可点「全选已启用」允许试探');
+          return;
+        }
+        sel.selected = new Set(okKeys);
       } else {
         sel.selected = new Set();
       }
@@ -3227,7 +3418,7 @@ document.addEventListener('change', async (event) => {
   if (backendInput) {
     const sourceName = backendInput.dataset.source;
     const key = backendInput.dataset.key || '';
-    const sel = evalState.backendSelections[sourceName];
+    const sel = evalState.backendSelections[evalSelectionKey(sourceName)];
     if (sel) {
       if (backendInput.checked) sel.selected.add(key);
       else sel.selected.delete(key);
