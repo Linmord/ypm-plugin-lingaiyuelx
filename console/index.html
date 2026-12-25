@@ -409,6 +409,8 @@
   .tier-C, .tier-D { background: var(--warn-soft); color: var(--warn); }
   .summary-nums { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; color: var(--muted); font-size: 10.5px; }
   .summary-nums b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .eval-apply-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .eval-apply-bar .hint { color: var(--muted); font-size: 10.5px; }
   .eval-results { display: flex; flex-direction: column; gap: 7px; margin-top: 9px; }
   .result-row { padding: 9px 11px; border: 1px solid var(--line-soft); border-radius: 9px; background: var(--panel-2); }
   .result-head { display: flex; align-items: center; gap: 8px; }
@@ -1404,6 +1406,23 @@ function sharedBackendStatusBadges(item) {
   return badges.join('');
 }
 
+function sharedBackendVisibleItems(items, onlySuccess) {
+  const list = Array.isArray(items) ? items : [];
+  if (!onlySuccess) return list.filter(Boolean);
+  return list.filter((item) => item && item.hasSuccess);
+}
+
+function invertSharedSelection(selected, items, onlySuccess) {
+  const next = new Set(selected || []);
+  for (const item of sharedBackendVisibleItems(items, onlySuccess)) {
+    const key = String(item && item.key || '');
+    if (!key) continue;
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+  }
+  return next;
+}
+
 function sharedBackendsHtml(lx) {
   const items = Array.isArray(lx && lx.sharedBackends) ? lx.sharedBackends.slice() : [];
   if (!items.length) return '';
@@ -1413,7 +1432,7 @@ function sharedBackendsHtml(lx) {
   }
   const successItems = items.filter((item) => item.hasSuccess);
   const enabledItems = items.filter((item) => !item.disabledEverywhere);
-  const visibleItems = lxView.sharedOnlySuccess ? successItems : items;
+  const visibleItems = sharedBackendVisibleItems(items, lxView.sharedOnlySuccess);
   const selectedCount = lxView.sharedSelected.size;
   const rows = visibleItems.map((item) => {
     const key = String(item.key || '');
@@ -1441,9 +1460,11 @@ function sharedBackendsHtml(lx) {
       '<button class="ghost sm" data-act="lx-shared-select-success" type="button"' + (successItems.length ? '' : ' disabled') + '>全选成功（' + successItems.length + '）</button>' +
       '<button class="ghost sm" data-act="lx-shared-select-enabled" type="button" title="选中至少在一个音源启用的唯一后端 key"' + (enabledItems.length ? '' : ' disabled') + '>全选启用（' + enabledItems.length + '）</button>' +
       '<button class="ghost sm" data-act="lx-shared-select-none" type="button"' + (selectedCount ? '' : ' disabled') + '>清空</button>' +
+      '<button class="ghost sm" data-act="lx-shared-invert-select" type="button"' + (visibleItems.length ? '' : ' disabled') + ' title="对当前显示的后端列表反选（遵循“仅显示成功过的”筛选）；已选取消、未选选中">反选</button>' +
       '<button class="ghost sm" data-act="lx-shared-filter-success" type="button" aria-pressed="' + (lxView.sharedOnlySuccess ? 'true' : 'false') + '">' + (lxView.sharedOnlySuccess ? '显示全部（' + items.length + '）' : '仅显示成功过的（' + successItems.length + '）') + '</button>' +
       '<span class="hint">已选 <b data-shared-selected-count>' + selectedCount + '</b> 个唯一 key</span>' +
-      '<button class="primary sm" data-act="lx-shared-apply-eval" type="button" data-shared-need-selection title="应用到当前评测平台下所有使用这些 key 的动态多后端音源；未命中的音源保持原选择"' + (selectedCount ? '' : ' disabled') + '>一键选取用于评测</button>' +
+      '<button class="primary sm" data-act="lx-shared-apply-eval" type="button" data-shared-need-selection title="仅应用当前评测平台(tx/wy)有记录/成功的后端；其它平台的 key 会跳过，不会覆盖当前平台默认选择。未命中的音源保持原选择"' + (selectedCount ? '' : ' disabled') + '>一键选取用于评测</button>' +
+      '<span class="hint">仅应用当前评测平台（<b data-shared-platform>' + esc(evalState.platform) + '</b>）有记录/成功的后端；其它平台的 key 会跳过，不会覆盖当前平台默认选择</span>' +
     '</div>' +
     '<div class="lx-shared-tools">' +
       '<button class="ghost sm" data-act="lx-shared-bulk" data-action="enable" type="button" data-shared-need-selection' + (selectedCount ? '' : ' disabled') + '>跨源批量启用</button>' +
@@ -1462,6 +1483,7 @@ function updateSharedSelectionDom() {
   const count = lxView.sharedSelected.size;
   $$('[data-shared-selected-count]').forEach((el) => { el.textContent = String(count); });
   $$('#luoxue [data-shared-need-selection]').forEach((btn) => { btn.disabled = count === 0; });
+  $$('[data-shared-platform]').forEach((el) => { el.textContent = String(evalState.platform || ''); });
 }
 
 function luoxueBlock(lx, settings = {}) {
@@ -1995,9 +2017,45 @@ function evalBackendPlatformSuccessKeys(script, platform = evalState.platform) {
     .filter(Boolean);
 }
 
+function evalBackendPlatformInfo(backend, platform = evalState.platform) {
+  const own = evalPlatformRouteStats(backend, platform);
+  const key = String(backend && (backend.key || backend.backendKey) || '');
+  let current = own.has;
+  const others = new Set(evalBackendOtherPlatforms(backend, platform));
+  if (key && typeof lastLx !== 'undefined' && lastLx) {
+    const shared = Array.isArray(lastLx.sharedBackends) ? lastLx.sharedBackends : [];
+    const found = shared.find((item) => item && item.key === key);
+    const collect = (routes) => {
+      for (const name of Object.keys(routes || {})) {
+        if (!evalPlatformRouteStats({ routes: { [name]: routes[name] } }, name).has) continue;
+        if (name === platform) current = true;
+        else others.add(name);
+      }
+    };
+    if (found && found.routes) collect(found.routes);
+    const scripts = Array.isArray(lastLx.scripts) ? lastLx.scripts : [];
+    for (const script of scripts) {
+      for (const other of (Array.isArray(script && script.backends) ? script.backends : [])) {
+        if (!other || String(other.key || other.backendKey || '') !== key) continue;
+        collect(other.routes);
+      }
+    }
+  }
+  return { current, others: [...others] };
+}
+
+function evalBackendPlatformRelevant(backend, platform = evalState.platform) {
+  if (!backend) return false;
+  const info = evalBackendPlatformInfo(backend, platform);
+  // 当前平台有 route 记录（含共享聚合/其它源同平台成功），或从未在任何平台测过（unknown）都保留；
+  // 仅当当前平台无记录且其它平台有记录时视为跨平台后端并跳过。
+  return info.current || info.others.length === 0;
+}
+
 function applySharedKeysToEval(keys) {
   const wanted = new Set((Array.isArray(keys) ? keys : []).map((item) => String(item || '').trim()).filter(Boolean));
-  const result = { platform: evalState.platform, appliedSources: 0, skippedSources: 0, selectedKeys: [], keys: [...wanted] };
+  const platform = evalState.platform;
+  const result = { platform, appliedSources: 0, skippedSources: 0, skippedByPlatform: 0, appliedKeys: [], selectedKeys: [], keys: [...wanted] };
   if (!wanted.size) return result;
   const entries = evalSourceEntries();
   for (const entry of entries) {
@@ -2005,9 +2063,24 @@ function applySharedKeysToEval(keys) {
     if (!sel) { result.skippedSources++; continue; }
     const matched = sel.keys.filter((key) => wanted.has(key));
     if (!matched.length) { result.skippedSources++; continue; }
-    sel.selected = new Set(matched);
+    const byKey = new Map();
+    for (const backend of evalBackendList(entry)) {
+      const key = backend && (backend.key || backend.backendKey);
+      if (key) byKey.set(String(key), backend);
+    }
+    const relevant = matched.filter((key) => evalBackendPlatformRelevant(byKey.get(String(key)), platform));
+    if (!relevant.length) {
+      // 该源命中的 key 全是其它平台后端：保持原选择/默认全选，绝不写入跨平台选择
+      result.skippedSources++;
+      result.skippedByPlatform++;
+      continue;
+    }
+    sel.selected = new Set(relevant);
     result.appliedSources++;
-    for (const key of matched) if (!result.selectedKeys.includes(key)) result.selectedKeys.push(key);
+    for (const key of relevant) {
+      if (!result.selectedKeys.includes(key)) result.selectedKeys.push(key);
+      if (!result.appliedKeys.includes(key)) result.appliedKeys.push(key);
+    }
   }
   if ($('#eval-sources')) renderEvalSources();
   renderEvalControls();
@@ -2268,6 +2341,7 @@ function renderEvalSourcesNow() {
         '<div class="eval-backend-actions">' +
           '<button class="ghost sm" data-act="eval-backend-all" data-source="' + esc(script.name) + '" type="button" title="选择该源所有已启用后端（含当前平台与未测后端）">全选已启用</button>' +
           '<button class="ghost sm" data-act="eval-backend-success" data-source="' + esc(script.name) + '" type="button" title="只选当前平台（' + esc(evalState.platform) + '）route 统计中成功过的已启用后端（含跨源同 key 聚合成功）">只选有成功</button>' +
+          '<button class="ghost sm" data-act="eval-backend-invert" data-source="' + esc(script.name) + '" type="button" title="反选该源当前平台（' + esc(evalState.platform) + '）的后端选择：已选取消、未选选中">反选</button>' +
           '<button class="ghost sm" data-act="eval-backend-none" data-source="' + esc(script.name) + '" type="button">清空</button>' +
         '</div>' +
         '<div class="eval-backend-list">' + items + '</div>' +
@@ -2438,8 +2512,19 @@ function syncEvalSources(force = false, options = {}) {
   }
   const entries = evalSourceEntries();
   const seenSelectionKeys = new Set();
+  let healedConflicts = 0;
   for (const entry of entries) {
-    if (evalEnsureBackendSelection(entry)) seenSelectionKeys.add(evalSelectionKey(entry.name));
+    const sel = evalEnsureBackendSelection(entry);
+    if (sel && evalBackendSelectionConflict(entry, sel, evalState.platform)) {
+      // 旧版本一键选取可能把其它平台 key 写进当前平台选择；全部为其它平台后端时恢复当前平台默认全选
+      const allKeys = evalBackendList(entry).map((b) => b && (b.key || b.backendKey) || '').filter(Boolean);
+      if (allKeys.length) {
+        sel.selected = new Set(allKeys);
+        healedConflicts++;
+        toast('音源「' + entry.name + '」原选择均为其它平台后端，已恢复当前平台 ' + evalState.platform + ' 默认全选');
+      }
+    }
+    if (sel) seenSelectionKeys.add(evalSelectionKey(entry.name));
   }
   // 保留另一平台的已选后端：平台切换只隔离显示与应用，不应清空另一平台的勾选
   const scriptsAll = lastLx && Array.isArray(lastLx.scripts) ? lastLx.scripts : [];
@@ -2466,7 +2551,7 @@ function syncEvalSources(force = false, options = {}) {
   }
   const structureSig = evalSourcesStructureSig(entries, evalState.platform);
   const statsSig = evalSourcesStatsSig(entries, evalState.platform);
-  if (force || structureSig !== evalState.sourceSig || !evalState.statsSig) {
+  if (force || healedConflicts || structureSig !== evalState.sourceSig || !evalState.statsSig) {
     evalState.sourceSig = structureSig;
     evalState.statsSig = statsSig;
     renderEvalSources(options);
@@ -2833,6 +2918,89 @@ function evalVerdictInfo(item, job) {
   return { label: '全部失败', cls: 'err' };
 }
 
+function evalJobCellPassed(cell) {
+  if (!cell || typeof cell !== 'object') return false;
+  if (cell.ok === true) return true;
+  const state = String(cell.state || '').trim().toLowerCase();
+  const status = String(cell.status || '').trim().toLowerCase();
+  return state === 'ok' || state === 'media-ok' || status === 'ok' || status === 'media-ok';
+}
+
+function evalJobCellAttemptEntries(cell) {
+  const entries = [];
+  const attempts = Array.isArray(cell && cell.attempts) ? cell.attempts : [];
+  for (const attempt of attempts) {
+    const backends = Array.isArray(attempt && attempt.backends) ? attempt.backends : [];
+    for (const item of backends) if (item && typeof item === 'object') entries.push(item);
+  }
+  if (!entries.length && Array.isArray(cell && cell.backendTrace)) {
+    for (const item of cell.backendTrace) if (item && typeof item === 'object') entries.push(item);
+  }
+  return entries;
+}
+
+function evalJobSourceSuccessInfo(item) {
+  const successKeys = new Set();
+  let okCells = 0;
+  const cells = Array.isArray(item && item.cells)
+    ? item.cells
+    : (item && item.cells && typeof item.cells === 'object' ? Object.values(item.cells) : []);
+  for (const cell of cells) {
+    if (!cell || typeof cell !== 'object') continue;
+    const entries = evalJobCellAttemptEntries(cell);
+    if (!evalJobCellPassed(cell)) continue;
+    okCells++;
+    for (const entry of entries) {
+      const status = String(entry.status || '').trim().toLowerCase();
+      if (status !== 'ok' && status !== 'media-ok') continue;
+      const key = String(entry.backendKey || entry.key || '').trim();
+      if (key) successKeys.add(key);
+    }
+  }
+  return { okCells, successKeys: [...successKeys] };
+}
+
+function evalApplyResultConfirmText(job, platform, sourceName) {
+  const wanted = String(sourceName || '').trim();
+  const results = Array.isArray(job && job.results) ? job.results : [];
+  const items = wanted ? results.filter((item) => item && item.name === wanted) : results;
+  const lines = [];
+  let withSuccess = 0;
+  let skipped = 0;
+  for (const item of items) {
+    if (!item || !item.name) continue;
+    const info = evalJobSourceSuccessInfo(item);
+    if (info.successKeys.length) {
+      withSuccess++;
+      const preview = info.successKeys.slice(0, 3).join('、') + (info.successKeys.length > 3 ? ' 等 ' + info.successKeys.length + ' 个' : '');
+      lines.push('启用「' + item.name + '」：' + preview);
+    } else {
+      skipped++;
+      lines.push('跳过「' + item.name + '」：无成功后端/无归因（保持原策略）');
+    }
+  }
+  return '确定应用本次评测结果（平台 ' + platform + '）？\n' +
+    '将只启用本次达标音源的成功后端，并禁用当前平台范围内未成功的后端；其它平台/未评测后端不改动。\n' +
+    (lines.length ? lines.join('\n') + '\n' : '') +
+    '预计处理 ' + withSuccess + ' 个音源，跳过 ' + skipped + ' 个无成功/无归因音源。';
+}
+
+function evalApplyResultSummaryToast(res) {
+  const parts = [];
+  parts.push('已应用评测结果（平台 ' + res.platform + '）：启用 ' + (Number(res.enabled) || 0) + ' 个成功后端');
+  parts.push('禁用 ' + (Number(res.disabled) || 0) + ' 个未成功后端');
+  const skipped = Number(res.skipped) || 0;
+  if (skipped) {
+    const names = [];
+    if (Array.isArray(res.skippedNoSuccess) && res.skippedNoSuccess.length) names.push('无成功：' + res.skippedNoSuccess.join('、'));
+    if (Array.isArray(res.skippedNoAttribution) && res.skippedNoAttribution.length) names.push('无归因：' + res.skippedNoAttribution.join('、'));
+    parts.push('跳过 ' + skipped + ' 个源' + (names.length ? '（' + names.join('；') + '）' : ''));
+  }
+  if (Number(res.untouched) > 0) parts.push((Number(res.untouched) || 0) + ' 个其它平台/未测后端未改动');
+  if (Array.isArray(res.errors) && res.errors.length) parts.push(res.errors.length + ' 个后端操作失败');
+  return parts.join('、');
+}
+
 function scheduleEvalRenderRetry() {
   if (evalState.renderRetryTimer) return;
   evalState.renderRetryTimer = setTimeout(() => {
@@ -2901,12 +3069,17 @@ function renderEvaluationNow() {
     ? '<div class="best-line">本次最佳 <span class="tier tier-' + esc(best.tier) + '">' + esc(best.tier) + '</span><strong>' + esc(best.source) + '</strong>' +
       '<span>' + esc(best.score) + ' 分 · ' + esc(lxQualityLabel(best.quality)) + ' · ' + esc(best.actualLabel || '达标') + ' · ' + fmtMs(best.elapsedMs) + '</span></div>'
     : '<div class="best-line">本次最佳 <strong>' + (running ? '等待达标结果' : '暂无达标音源') + '</strong></div>';
+  const canApplyResult = !running && (job.status === 'done' || job.status === 'cancelled') && Array.isArray(job.results) && job.results.length > 0;
   summaryBox.innerHTML = bestHtml +
     '<div class="summary-nums"><span>有达标 <b>' + (summary.sourcesWithOk || 0) + '/' + (summary.totalSources || 0) + '</b></span>' +
     '<span>达标格 <b>' + (summary.okCells || 0) + '/' + (summary.testedCells || 0) + '</b></span>' +
     '<span>全部达标 <b>' + (summary.fullPass || 0) + '</b></span>' +
     '<span>冷却中 <b>' + (summary.sourcesCooling || 0) + '</b></span>' +
-    '<span>全部失败 <b>' + (summary.failed || 0) + '</b></span></div>';
+    '<span>全部失败 <b>' + (summary.failed || 0) + '</b></span></div>' +
+    (canApplyResult
+      ? '<div class="eval-apply-bar"><button class="primary sm" data-act="eval-apply-result" data-source="" type="button" title="仅启用本次评测达标音源的成功后端，并禁用当前平台范围内未成功后端；无成功后端的音源默认跳过，其它平台/未评测后端不改动">应用评测结果：仅保留成功后端</button>' +
+        '<span class="hint">仅处理当前评测平台 ' + esc(evalState.platform) + ' 相关后端；无成功/无归因音源默认跳过；其它平台/未测后端不改动</span></div>'
+      : '');
 
   const results = [...(job.results || [])];
   if (!running) {
@@ -2937,6 +3110,7 @@ function renderEvaluationNow() {
     return '<div class="result-row"><div class="result-head"><span class="result-rank">' + (index + 1) + '</span>' +
       '<div class="grow"><div class="result-title">' + esc(item.name) + lxBackendTag(item) + '</div>' +
       '<div class="result-meta"><span class="badge ' + verdict.cls + '">' + verdict.label + '</span><span>' + esc(meta) + '</span></div></div>' +
+      (canApplyResult ? '<button class="ghost sm" data-act="eval-apply-result" data-source="' + esc(item.name) + '" type="button" title="仅对该音源应用本次评测结果：启用成功后端，禁用当前平台范围内未成功后端；无成功后端时跳过">仅保留成功后端</button>' : '') +
       '<div class="result-score ' + (tier ? 'tier-' + esc(tier) : '') + '"><b>' + esc(score) + '</b><span>' + esc(tier || '—') + '</span></div></div>' +
       '<div class="result-cells" style="--cols:' + Math.min((job.qualities || []).length || 1, 4) + '">' +
       (job.qualities || []).map((quality) => renderEvalCell(item.cells && item.cells[quality], quality, item.name)).join('') + '</div></div>';
@@ -3648,6 +3822,13 @@ document.addEventListener('click', async (event) => {
     rerenderLuoxueFromLast();
     return;
   }
+  if (act === 'lx-shared-invert-select') {
+    const items = Array.isArray(lastLx && lastLx.sharedBackends) ? lastLx.sharedBackends : [];
+    lxView.sharedSelected = invertSharedSelection(lxView.sharedSelected, items, lxView.sharedOnlySuccess);
+    rerenderLuoxueFromLast();
+    toast('已反选，当前选中 ' + lxView.sharedSelected.size + ' 个唯一 key');
+    return;
+  }
   if (act === 'lx-shared-filter-success') {
     lxView.sharedOnlySuccess = !lxView.sharedOnlySuccess;
     rerenderLuoxueFromLast();
@@ -3659,9 +3840,10 @@ document.addEventListener('click', async (event) => {
     const result = applySharedKeysToEval(keys);
     if (result.appliedSources) {
       toast('已应用当前评测平台 ' + result.platform + '：' + result.appliedSources + ' 个音源选中 ' + result.selectedKeys.length + ' 个唯一后端' +
-        (result.skippedSources ? '；' + result.skippedSources + ' 个未命中音源保持原选择' : '') + '（可在「音源评测」查看）');
+        (result.skippedSources ? '；' + result.skippedSources + ' 个音源无当前平台匹配保持原选择（不会写入其它平台后端）' : '') + '（可在「音源评测」查看）');
     } else {
-      toast('当前评测平台 ' + result.platform + ' 没有动态多后端源使用所选 key；' + result.skippedSources + ' 个音源保持原选择');
+      toast('当前评测平台 ' + result.platform + ' 没有可应用的匹配后端；' + result.skippedSources + ' 个音源保持原选择（不会写入其它平台后端）' +
+        (result.skippedByPlatform ? '，其中 ' + result.skippedByPlatform + ' 个仅命中其它平台后端' : ''));
     }
     return;
   }
@@ -3700,6 +3882,39 @@ document.addEventListener('click', async (event) => {
     })();
     return;
   }
+  if (act === 'eval-apply-result') {
+    const job = evalState.job;
+    if (!job || !job.id) { toast('当前没有可应用的评测任务'); return; }
+    if (job.status !== 'done' && job.status !== 'cancelled') { toast('评测完成后（或已停止且有部分结果）才能应用结果'); return; }
+    if (!Array.isArray(job.results) || !job.results.length) { toast('本次评测没有可应用的结果'); return; }
+    const sourceName = String(btn.dataset.source || '').trim();
+    const platform = String(evalState.platform || job.platform || '').trim();
+    if (!confirm(evalApplyResultConfirmText(job, platform, sourceName))) return;
+    const originalText = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '应用中…';
+    (async () => {
+      try {
+        const payload = { id: job.id, platform };
+        if (sourceName) payload.sourceName = sourceName;
+        const res = await api('/api/evaluate/apply-result', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        toast(evalApplyResultSummaryToast(res));
+        invalidateRefresh();
+        refresh._sig = '';
+        clearTimeout(timer);
+        await refresh();
+      } catch (err) {
+        toast('应用评测结果失败：' + (err && err.message ? err.message : String(err)));
+      } finally {
+        btn.disabled = false;
+        btn.textContent = originalText;
+      }
+    })();
+    return;
+  }
   if (act === 'eval-backend-toggle') {
     const sourceName = btn.dataset.source || '';
     const ui = evalBackendUI(sourceName);
@@ -3707,7 +3922,7 @@ document.addEventListener('click', async (event) => {
     renderEvalSources();
     return;
   }
-  if (act === 'eval-backend-all' || act === 'eval-backend-none' || act === 'eval-backend-success') {
+  if (act === 'eval-backend-all' || act === 'eval-backend-none' || act === 'eval-backend-success' || act === 'eval-backend-invert') {
     const sourceName = btn.dataset.source || '';
     const script = evalSourceEntries().find((entry) => entry.name === sourceName);
     const sel = script ? evalEnsureBackendSelection(script) : evalState.backendSelections[evalSelectionKey(sourceName)];
@@ -3722,6 +3937,12 @@ document.addEventListener('click', async (event) => {
           return;
         }
         sel.selected = new Set(okKeys);
+      } else if (act === 'eval-backend-invert') {
+        const next = new Set();
+        for (const key of sel.keys || []) {
+          if (!sel.selected.has(key)) next.add(key);
+        }
+        sel.selected = next;
       } else {
         sel.selected = new Set();
       }

@@ -289,3 +289,222 @@ export function validateEvaluationBackends(api, rawBackends) {
   }
   return Object.keys(clean).length ? clean : null;
 }
+
+
+function backendRouteHasPlatform(backend, platform) {
+  const table = backend && backend.routes && backend.routes[platform];
+  if (!table || typeof table !== 'object') return false;
+  for (const cell of Object.values(table)) {
+    if (!cell || typeof cell !== 'object') continue;
+    if ((Number(cell.calls) || 0) > 0 || (Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) > 0) return true;
+  }
+  return false;
+}
+
+function evaluationCellPassed(cell) {
+  if (!cell || typeof cell !== 'object') return false;
+  if (cell.ok === true) return true;
+  const state = String(cell.state || '').trim().toLowerCase();
+  const status = String(cell.status || '').trim().toLowerCase();
+  return state === 'ok' || state === 'media-ok' || status === 'ok' || status === 'media-ok';
+}
+
+function collectCellAttempts(cell) {
+  const entries = [];
+  const attempts = Array.isArray(cell && cell.attempts) ? cell.attempts : [];
+  for (const attempt of attempts) {
+    const backends = Array.isArray(attempt && attempt.backends) ? attempt.backends : [];
+    for (const item of backends) {
+      if (item && typeof item === 'object') entries.push(item);
+    }
+  }
+  if (!entries.length && Array.isArray(cell && cell.backendTrace)) {
+    for (const item of cell.backendTrace) {
+      if (item && typeof item === 'object') entries.push(item);
+    }
+  }
+  return entries;
+}
+
+/**
+ * 应用评测结果：仅保留本次评测成功的当前平台后端，禁用当前平台范围内未成功的后端。
+ * - 成功仅来自已达标 cell（ok===true 或 state/status 为 ok/media-ok）中 attempts[].backends / backendTrace 的 ok/media-ok 归因；
+ * - 禁用范围仅限当前平台相关后端：本次选中/尝试的 keys + 当前平台 routes[platform] 有记录的后端；
+ * - 无成功或无归因的音源默认跳过（skippedNoSuccess / skippedNoAttribution），不修改其策略；
+ * - 成功后端重新启用并清理冷却/自动跳过/失败状态；已禁用且未成功的保持禁用；多次调用幂等。
+ */
+export function applyEvaluationResultAction(api, { job, platform, sourceName } = {}) {
+  if (!api || typeof api.listSourceBackends !== 'function' || typeof api.setSourceBackendPolicy !== 'function') {
+    throw new Error('当前插件版本不支持动态后端管理');
+  }
+  if (!job || typeof job !== 'object' || !job.id) throw new Error('缺少评测任务');
+  const status = String(job.status || '').trim().toLowerCase();
+  if (status === 'running') throw new Error('评测仍在运行，请等待完成或停止后再应用结果');
+  if (!['done', 'cancelled'].includes(status)) {
+    throw new Error('仅支持已完成或已停止的评测任务（当前状态：' + (status || '未知') + '）');
+  }
+  const platformName = String(platform || job.platform || '').trim();
+  if (!platformName) throw new Error('缺少评测平台');
+  if (job.platform && platformName !== String(job.platform)) {
+    throw new Error('评测平台与任务平台不一致');
+  }
+  const results = Array.isArray(job.results) ? job.results : [];
+  const wantedName = String(sourceName || '').trim();
+  const targetItems = wantedName
+    ? results.filter((item) => item && item.name === wantedName)
+    : results;
+  if (wantedName && !targetItems.length) throw new Error('评测结果中未找到音源「' + wantedName + '」');
+  if (!targetItems.length) throw new Error('评测任务没有可应用的结果');
+
+  const errors = [];
+  const enabledKeys = [];
+  const disabledKeys = [];
+  const skippedNoSuccess = [];
+  const skippedNoAttribution = [];
+  const untouchedKeys = [];
+  const changes = [];
+  let enabled = 0;
+  let disabled = 0;
+  let enabledChanged = 0;
+  let disabledChanged = 0;
+  let untouched = 0;
+
+  for (const item of targetItems) {
+    if (!item || !item.name) continue;
+    const name = String(item.name);
+    const listed = api.listSourceBackends(name);
+    const available = listed && Array.isArray(listed.backends) ? listed.backends : [];
+    if (!available.length) {
+      skippedNoAttribution.push(name);
+      continue;
+    }
+    const availableByKey = new Map();
+    for (const backend of available) {
+      const key = String(backend && (backend.key || backend.backendKey) || '').trim();
+      if (key) availableByKey.set(key, backend);
+    }
+    const selectedKeys = new Set(
+      (Array.isArray(item.selectedBackends) ? item.selectedBackends : [])
+        .map((key) => String(key == null ? '' : key).trim()).filter(Boolean),
+    );
+    const attemptedKeys = new Set();
+    const successKeys = new Set();
+    let okCells = 0;
+    const cells = Array.isArray(item.cells)
+      ? item.cells
+      : (item.cells && typeof item.cells === 'object' ? Object.values(item.cells) : []);
+    for (const cell of cells) {
+      if (!cell || typeof cell !== 'object') continue;
+      const attempts = collectCellAttempts(cell);
+      for (const entry of attempts) {
+        const key = String(entry.backendKey || entry.key || '').trim();
+        if (key) attemptedKeys.add(key);
+      }
+      if (!evaluationCellPassed(cell)) continue;
+      okCells++;
+      for (const entry of attempts) {
+        const entryStatus = String(entry.status || '').trim().toLowerCase();
+        if (entryStatus !== 'ok' && entryStatus !== 'media-ok') continue;
+        const key = String(entry.backendKey || entry.key || '').trim();
+        if (key) successKeys.add(key);
+      }
+    }
+
+    const scopeKeys = new Set();
+    for (const [key, backend] of availableByKey) {
+      if (selectedKeys.has(key) || attemptedKeys.has(key) || backendRouteHasPlatform(backend, platformName)) {
+        scopeKeys.add(key);
+      }
+    }
+    const validSuccess = [...successKeys].filter((key) => availableByKey.has(key));
+    if (!validSuccess.length) {
+      if (okCells > 0) skippedNoAttribution.push(name);
+      else skippedNoSuccess.push(name);
+      continue;
+    }
+    for (const key of validSuccess) scopeKeys.add(key);
+
+    const successSet = new Set(validSuccess);
+    const untouchedForSource = [];
+    for (const key of availableByKey.keys()) {
+      if (!scopeKeys.has(key)) {
+        untouched++;
+        untouchedKeys.push(name + ' / ' + key);
+        untouchedForSource.push(key);
+      }
+    }
+
+    const sourceEnabled = [];
+    const sourceDisabled = [];
+    for (const key of validSuccess) {
+      const backend = availableByKey.get(key);
+      const needsFix = backend.enabled === false
+        || backend.coolingDown === true
+        || backend.autoSkipping === true
+        || Number(backend.consecutiveFailures) > 0
+        || Number(backend.autoSkipped) > 0
+        || backend.lastRequestOk === false;
+      try {
+        if (needsFix) {
+          if (typeof api.reenableSourceBackendAfterProbe === 'function') {
+            api.reenableSourceBackendAfterProbe({ name, backendKey: key });
+          } else {
+            api.setSourceBackendPolicy({ name, backendKey: key, patch: { enabled: true, resetCooldown: true } });
+            if (typeof api.resetSourceBackendCooldown === 'function') {
+              api.resetSourceBackendCooldown({ name, backendKey: key });
+            }
+          }
+          enabledChanged++;
+        }
+        enabled++;
+        sourceEnabled.push(key);
+        enabledKeys.push(name + ' / ' + key);
+      } catch (e) {
+        errors.push({ name, key, error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    for (const [key, backend] of availableByKey) {
+      if (!scopeKeys.has(key) || successSet.has(key)) continue;
+      try {
+        if (backend.enabled !== false) {
+          api.setSourceBackendPolicy({ name, backendKey: key, patch: { enabled: false } });
+          disabledChanged++;
+        }
+        disabled++;
+        sourceDisabled.push(key);
+        disabledKeys.push(name + ' / ' + key);
+      } catch (e) {
+        errors.push({ name, key, error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    changes.push({
+      name,
+      enabled: sourceEnabled,
+      disabled: sourceDisabled,
+      untouched: untouchedForSource,
+    });
+  }
+
+  const skipped = skippedNoSuccess.length + skippedNoAttribution.length;
+  return {
+    ok: errors.length === 0,
+    jobId: job.id,
+    platform: platformName,
+    status,
+    enabled,
+    disabled,
+    enabledChanged,
+    disabledChanged,
+    skipped,
+    skippedNoSuccess,
+    skippedNoAttribution,
+    untouched,
+    enabledKeys,
+    disabledKeys,
+    untouchedKeys,
+    sources: changes,
+    errors,
+  };
+}

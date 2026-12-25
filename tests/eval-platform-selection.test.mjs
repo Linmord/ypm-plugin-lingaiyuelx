@@ -141,6 +141,136 @@ test('UI 源码断言：平台隔离 key/提示/非当前平台标记/一启动�
   assert.match(html, /startBtn\.disabled = [^\n]*backendConflicts\.length > 0/);
 });
 
+function extractUiApplyApi() {
+  const start = html.indexOf('function evalSourceEntries');
+  const end = html.indexOf('function renderEvalPlatform', start);
+  assert.ok(start > 0 && end > start, '应能提取平台隔离选择纯函数');
+  const code = html.slice(start, end) + `
+return {
+  evalSourceEntries, evalSelectionKey, evalBackendList, evalObservedBackends, evalPlatformRouteStats,
+  evalBackendHasPlatformStats, evalBackendOtherPlatforms, evalBackendCurrentPlatformOk,
+  evalEnsureBackendSelection, evalBackendSelectionConflict, evalBackendAllEnabledKeys,
+  evalSharedPlatformOk, evalBackendSuccessOnPlatform, evalBackendPlatformSuccessKeys,
+  evalBackendPlatformInfo, evalBackendPlatformRelevant, applySharedKeysToEval,
+};`;
+  const lxBackendObserved = (b) => {
+    const routes = (b && b.routes) || {};
+    for (const table of Object.values(routes)) {
+      for (const cell of Object.values(table || {})) {
+        if (cell && ((Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) > 0)) return true;
+      }
+    }
+    return false;
+  };
+  return (state, lastLx) => new Function(
+    'evalState', 'lxBackendObserved', 'lastLx', '$', 'renderEvalSources', 'renderEvalControls', code,
+  )(state, lxBackendObserved, lastLx, () => null, () => {}, () => {});
+}
+
+test('一键选取按当前平台过滤：tx 不写入 wy-only 后端、不制造平台冲突且允许开始评测', () => {
+  const script = makeDialenScript(true);
+  const state = { platform: 'tx', backendSelections: {} };
+  const api = extractUiApplyApi()(state, { scripts: [script], sharedBackends: [] });
+  const wanted = [DIALEN_WY[0], DIALEN_TX[0]];
+  const result = api.applySharedKeysToEval(wanted);
+
+  assert.equal(result.platform, 'tx');
+  assert.equal(result.appliedSources, 1);
+  assert.equal(result.skippedSources, 0);
+  assert.equal(result.skippedByPlatform, 0);
+  assert.deepEqual(result.selectedKeys, [DIALEN_TX[0]]);
+  assert.deepEqual(result.appliedKeys, [DIALEN_TX[0]]);
+  const sel = state.backendSelections['tx:Dialen音源'];
+  assert.deepEqual([...sel.selected], [DIALEN_TX[0]], '只应选中 tx 相关 key，不写入 wy-only key');
+  assert.equal(api.evalBackendSelectionConflict(script, sel, 'tx'), null, '一键选取后不得产生平台冲突');
+  // 开始评测允许：有选择、非空且无冲突
+  assert.ok(sel.selected.size > 0);
+});
+
+test('一键选取：源仅命中 wy-only key 时整源跳过，保留原选择/默认全选且不产生冲突', () => {
+  const script = makeDialenScript(false);
+  const state = { platform: 'tx', backendSelections: {} };
+  const api = extractUiApplyApi()(state, { scripts: [script], sharedBackends: [] });
+  const defaultKeys = [...DIALEN_WY, ...DIALEN_TX].sort();
+  const result = api.applySharedKeysToEval([DIALEN_WY[0]]);
+
+  assert.equal(result.appliedSources, 0);
+  assert.equal(result.skippedSources, 1);
+  assert.equal(result.skippedByPlatform, 1);
+  assert.deepEqual(result.selectedKeys, []);
+  assert.deepEqual(result.appliedKeys, []);
+  const sel = state.backendSelections['tx:Dialen音源'];
+  assert.deepEqual([...sel.selected].sort(), defaultKeys, '无当前平台匹配时不得覆盖默认全选');
+  assert.equal(api.evalBackendSelectionConflict(script, sel, 'tx'), null);
+});
+
+test('一键选取：wy 平台正常选中 wy 后端；unknown 后端不误排除；tx/wy 选择互不影响', () => {
+  const script = makeDialenScript(true);
+  const unknownKey = 'unknown.api.test/music/url';
+  script.backends.push({ key: unknownKey, enabled: true, routes: {} });
+  const state = { platform: 'tx', backendSelections: {} };
+  const api = extractUiApplyApi()(state, { scripts: [script], sharedBackends: [] });
+  const wanted = [DIALEN_WY[0], DIALEN_TX[0], unknownKey];
+
+  const txResult = api.applySharedKeysToEval(wanted);
+  assert.equal(txResult.appliedSources, 1);
+  assert.deepEqual([...state.backendSelections['tx:Dialen音源'].selected].sort(), [DIALEN_TX[0], unknownKey].sort(),
+    'tx 下选 tx 后端与 unknown 后端，排除 wy-only');
+  assert.equal(api.evalBackendSelectionConflict(script, state.backendSelections['tx:Dialen音源'], 'tx'), null);
+
+  // 平台切换到 wy：同一集合在 wy 只取 wy 后端，tx 选择保持不变
+  state.platform = 'wy';
+  const wyResult = api.applySharedKeysToEval(wanted);
+  assert.equal(wyResult.platform, 'wy');
+  assert.equal(wyResult.appliedSources, 1);
+  assert.deepEqual([...state.backendSelections['wy:Dialen音源'].selected].sort(), [DIALEN_WY[0], unknownKey].sort(),
+    'wy 下选 wy 后端与 unknown 后端，排除 tx-only');
+  assert.deepEqual([...state.backendSelections['tx:Dialen音源'].selected].sort(), [DIALEN_TX[0], unknownKey].sort(),
+    'tx 已选后端不受 wy 应用影响');
+  assert.equal(api.evalBackendSelectionConflict(script, state.backendSelections['wy:Dialen音源'], 'wy'), null);
+});
+
+test('一键选取：共享聚合当前平台成功记录也视为当前平台相关', () => {
+  const sharedKey = 'api.shared-tx-only.test/music/url';
+  const script = {
+    name: '共享成功源', sources: ['tx', 'wy'], dynamicMultiBackend: true, health: { status: 'healthy' },
+    backends: [
+      { key: sharedKey, enabled: true, routes: {} },
+      { key: 'api.shared-local.test/music/url', enabled: true, routes: {} },
+    ],
+  };
+  const state = { platform: 'tx', backendSelections: {} };
+  const lastLx = {
+    scripts: [script],
+    sharedBackends: [{ key: sharedKey, routes: { tx: { flac: { calls: 2, ok: 2, fail: 0 } } } }],
+  };
+  const api = extractUiApplyApi()(state, lastLx);
+  const result = api.applySharedKeysToEval([sharedKey]);
+  assert.equal(result.appliedSources, 1);
+  assert.deepEqual([...state.backendSelections['tx:共享成功源'].selected], [sharedKey]);
+  assert.equal(api.evalBackendSelectionConflict(script, state.backendSelections['tx:共享成功源'], 'tx'), null);
+
+  // 同一 key 在 wy 无任何记录且只有 tx 记录 => wy 应用时跳过，不写入 tx-only key
+  state.platform = 'wy';
+  const wyResult = api.applySharedKeysToEval([sharedKey]);
+  assert.equal(wyResult.appliedSources, 0);
+  assert.equal(wyResult.skippedByPlatform, 1);
+  assert.deepEqual([...state.backendSelections['wy:共享成功源'].selected].sort(),
+    [sharedKey, 'api.shared-local.test/music/url'].sort(), 'wy 保持默认全选');
+});
+
+test('UI 源码断言：一键选取按平台过滤提示、toast 跳过说明与旧冲突选择自愈', () => {
+  assert.match(html, /skippedByPlatform/);
+  assert.match(html, /appliedKeys/);
+  assert.match(html, /evalBackendPlatformRelevant\(/);
+  assert.match(html, /其它平台的 key 会跳过，不会覆盖当前平台默认选择/);
+  assert.match(html, /仅应用当前评测平台（/);
+  assert.match(html, /data-shared-platform/);
+  assert.match(html, /个音源无当前平台匹配保持原选择（不会写入其它平台后端）/);
+  assert.match(html, /没有可应用的匹配后端/);
+  assert.match(html, /原选择均为其它平台后端，已恢复当前平台/);
+});
+
 // ---------------- 真实 lx.request + console/sources 全链路 ----------------
 
 const storage = new Map();

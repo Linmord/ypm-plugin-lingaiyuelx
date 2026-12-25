@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { installHost } from './host-shim.mjs';
 import { manualCommand, planTerminalWindow } from './logcmd.mjs';
 import { createSourceManager } from './sources.mjs';
-import { bulkBackendAction, bulkSharedBackendsAction, bulkAllBackendAction, validateEvaluationBackends, CROSS_SOURCE_BULK_ACTIONS, normalizeCrossSourceBulkAction } from './backends.mjs';
+import { bulkBackendAction, bulkSharedBackendsAction, bulkAllBackendAction, validateEvaluationBackends, applyEvaluationResultAction, CROSS_SOURCE_BULK_ACTIONS, normalizeCrossSourceBulkAction } from './backends.mjs';
 import { summarizeSharedBackends } from '../shared/lx-backends.js';
 import { withRemoved } from '../shared/accounts.js';
 import { normalizeQualityMode } from '../shared/audio-probe.js';
@@ -23,6 +23,7 @@ import { cleanErrorText } from '../shared/error-text.js';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 const PORT = Number(process.env.PORT || 47800);
+let evaluationApplyInFlight = false;
 
 function argValue(flag) {
   const at = process.argv.indexOf(flag);
@@ -1047,6 +1048,41 @@ const server = http.createServer(async (req, res) => {
       if (!result.ok) return json(res, 404, { error: result.error || '评测任务不存在' });
       if (result.stopping) log('已请求停止音源评测：' + String(body.id || ''));
       return json(res, 200, result);
+    }
+
+    if (url.pathname === '/api/evaluate/apply-result' && req.method === 'POST') {
+      const body = (await readBody(req)) || {};
+      const id = String(body.id || body.jobId || '').trim();
+      if (!id) return json(res, 400, { error: '缺少评测任务 ID' });
+      const job = sourceManager.getEvaluation(id);
+      if (!job) return json(res, 404, { error: '评测任务不存在' });
+      if (evaluationApplyInFlight) return json(res, 409, { error: '已有应用评测结果操作正在进行，请稍后再试' });
+      evaluationApplyInFlight = true;
+      try {
+        const api = await pluginApi();
+        const result = applyEvaluationResultAction(api, {
+          job,
+          platform: body.platform,
+          sourceName: body.sourceName,
+        });
+        if (result.enabled || result.disabled) {
+          log('应用评测结果（' + result.platform + '）：启用 ' + result.enabled + ' 个成功后端，禁用 ' + result.disabled +
+            ' 个未成功后端' + (result.skipped ? '，跳过 ' + result.skipped + ' 个源' : ''));
+        }
+        const state = await sourceManager.getState();
+        if (!result.ok) {
+          return json(res, 400, {
+            ...result,
+            error: '部分后端操作失败（已成功 ' + (result.enabledChanged + result.disabledChanged) + ' 个）',
+            state,
+          });
+        }
+        return json(res, 200, { ...result, state });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      } finally {
+        evaluationApplyInFlight = false;
+      }
     }
 
     if (url.pathname === '/api/accounts') {
