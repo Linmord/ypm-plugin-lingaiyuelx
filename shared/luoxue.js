@@ -28,12 +28,11 @@ const MAX_SCRIPTS = 50;
 const TIMEOUT = 5000;
 /** 等脚本异步上报 inited 的上限（毫秒）。同步上报的脚本不受影响 */
 const INITED_WAIT = 2000;
-/** 动态探测等异步 inited 的上限（毫秒）：与 INITED_WAIT 同量级且更短 */
-const PROBE_WAIT = Math.min(INITED_WAIT, 1500);
-/** 音源脚本长度与体积门槛（与控制台订阅拉取一致） */
+/** 动态探测等异步 inited 的上限（毫秒）：与正式导入的 INITED_WAIT 一致，避免慢初始化源被误拒 */
+const PROBE_WAIT = INITED_WAIT;
+/** 音源脚本长度与体积门槛（与控制台订阅拉取一致，统一 4 MB 上限） */
 const MIN_SCRIPT_LENGTH = 80;
-const MAX_SCRIPT_SIZE = 2 * 1024 * 1024;
-const MAX_FETCH_SCRIPT_SIZE = 4 * 1024 * 1024;
+const MAX_SCRIPT_SIZE = 4 * 1024 * 1024;
 /** 播放前对返回地址做 Range 试播校验的超时（毫秒） */
 const PREFLIGHT_TIMEOUT = 2500;
 /** 单次回落取址 + 试播的总预算（毫秒）；QQ 可用源较少，封顶 10 秒避免连续等待慢源 */
@@ -809,7 +808,7 @@ function loadInto(name, source, importedAt, extra = {}) {
   if (!key) fail('setup', '请给音源起一个名字');
   if (loaded.size >= MAX_SCRIPTS && !loaded.has(key)) fail('setup', t('最多导入 {n} 个音源', { n: MAX_SCRIPTS }));
   if (!fullText.trim()) fail('setup', '脚本内容为空');
-  if (fullText.length > MAX_SCRIPT_SIZE) fail('setup', '脚本过大（上限 2 MB）');
+  if (fullText.length > MAX_SCRIPT_SIZE) fail('setup', '脚本过大（上限 4 MB）');
 
   const scriptInfo = parseScriptInfo(fullText, key);
   const infoName = scriptInfo.name || key;
@@ -965,6 +964,7 @@ export async function probeScript(name, source, { timeoutMs = PROBE_WAIT } = {})
   const previous = globalThis.lx;
   let executionError = null;
   try {
+    // 与正式导入同一沙箱信任级别：初始化期同样会执行脚本里的 lx.request / lx.on 等注册逻辑
     globalThis.lx = lx;
     new Function('lx', 'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', text)(
       lx,
@@ -2639,11 +2639,11 @@ export async function refreshScriptOrigin(item) {
   });
   if (!response.ok) throw new Error('HTTP ' + response.status);
   const text = await response.text();
-  if (!text || !text.trim() || text.length > MAX_FETCH_SCRIPT_SIZE) throw new Error('脚本内容异常');
-  // 先动态校验新版确实能初始化并注册音源，再写回 STORE_FILE，避免把旧的好脚本覆盖成坏脚本
+  if (!text || !text.trim() || text.length > MAX_SCRIPT_SIZE) throw new Error('脚本内容异常');
+  if (fingerprint(text) === fingerprint(item.source)) return false;
+  // 内容有变时先动态校验新版确实能初始化并注册音源，再写回 STORE_FILE，避免把旧的好脚本覆盖成坏脚本
   const probe = await probeScript(item.name, text);
   if (!probe.ok) throw new Error('新版洛雪脚本校验失败：' + probe.reason);
-  if (fingerprint(text) === fingerprint(item.source)) return false;
   const saved = readSavedState();
   const target = saved.scripts.find((entry) => scriptNameOf(entry) === scriptNameOf(item));
   if (!target) return false;
@@ -2978,10 +2978,16 @@ export async function fetchScriptPlayer(candidate) {
     try {
       const text = await fetchTextPlayer(url, 15000);
       if (text.length < MIN_SCRIPT_LENGTH) { errors.push('内容过短'); continue; }
-      if (text.length > MAX_FETCH_SCRIPT_SIZE) { errors.push('内容过大'); continue; }
+      if (text.length > MAX_SCRIPT_SIZE) { errors.push('内容过大'); continue; }
       if (looksLikeHtml(text)) { errors.push('返回了网页'); continue; }
       const probe = await probeScript(candidate.name || 'probe', text);
-      if (!probe.ok) { errors.push('不是洛雪音源脚本：' + probe.reason); continue; }
+      if (!probe.ok) {
+        // 体积 / 空内容等通用错误不包装成「不是洛雪音源脚本」，避免 2～4MB 合法脚本的误导提示
+        errors.push(/^内容过大$|^内容过短$|^脚本内容为空$/.test(probe.reason)
+          ? probe.reason
+          : '不是洛雪音源脚本：' + probe.reason);
+        continue;
+      }
       return { text, url };
     } catch (e) {
       errors.push(cleanErrorText(e));

@@ -51,6 +51,7 @@ function makeObfuscatedSource(options = {}) {
   const {
     platform = 'tx',
     asyncInit = false,
+    asyncInitDelay = 15,
     noInited = false,
     noRequest = false,
     timerLeak = false,
@@ -77,7 +78,7 @@ function makeObfuscatedSource(options = {}) {
   _0x6["${platform}"] = { name: "${platform}", qualitys: ['128k', '320k', 'flac'] };
   _0x5[_0x3(6)] = _0x6;
   var _0x7 = function () { ${noInited ? '' : `_0x4[_0x3(2)](_0x3(3), _0x5);`} };
-  ${asyncInit ? 'setTimeout(_0x7, 15);' : '_0x7();'}
+  ${asyncInit ? 'setTimeout(_0x7, ' + asyncInitDelay + ');' : '_0x7();'}
 })(1);
 `;
   assert.doesNotMatch(result, /globalThis\.lx|EVENT_NAMES/);
@@ -188,7 +189,7 @@ test('probeScript：语法错误 / 执行异常 / 过短 / 过大 / HTML 均被�
     ['语法错误', SYNTAX_ERROR, /语法错误/],
     ['执行异常', makeObfuscatedSource({ throwOnRun: true }), /执行失败：混淆脚本运行时异常/],
     ['过短', 'var a = 1;', /内容过短/],
-    ['过大', '/* @name 超大源 */\n' + 'a'.repeat(2 * 1024 * 1024 + 10), /内容过大/],
+    ['过大', '/* @name 超大源 */\n' + 'a'.repeat(4 * 1024 * 1024 + 10), /内容过大/],
     ['HTML', HTML_PAGE, /返回了网页/],
   ]) {
     const result = await probeScript(label, source, { timeoutMs: 120 });
@@ -255,14 +256,77 @@ test('refreshScriptOrigin：混淆新版通过才写回 STORE_FILE，HTML 新版
   assert.equal(JSON.parse(files.get(STORE_FILE)).scripts[0].source, newSource);
 });
 
+test('refreshScriptOrigin：fingerprint 未变直接返回 false，不重复执行 probeScript', async () => {
+  resetState();
+  const oldSource = makeObfuscatedSource({ platform: 'tx' });
+  // 与 item.source 完全一致的「合法 JS 但不会 send(inited)」内容：
+  // 若先跑 probeScript 会抛「没有完成初始化」；先比对 fingerprint 则应直接返回 false。
+  const unchanged = makeObfuscatedSource({ noInited: true });
+  assert.notEqual(unchanged, oldSource);
+  files.set(STORE_FILE, JSON.stringify({
+    version: 1,
+    scripts: [{ name: '自动更新源', source: oldSource, origin: 'https://example.com/latest.js', importedAt: 1 }],
+    order: ['自动更新源'],
+  }));
+  mockFetch({ 'https://example.com/latest.js': { text: unchanged } });
+  const changed = await refreshScriptOrigin({
+    name: '自动更新源', source: unchanged, origin: 'https://example.com/latest.js',
+  });
+  assert.equal(changed, false);
+  assert.equal(JSON.parse(files.get(STORE_FILE)).scripts[0].source, oldSource);
+});
+
+test('PROBE_WAIT 与 INITED_WAIT 一致：1700ms 异步 inited 的混淆源经订阅/自动更新通过', async () => {
+  resetState();
+  const slowSource = makeObfuscatedSource({ platform: 'mg', asyncInit: true, asyncInitDelay: 1700 });
+  const url = 'https://example.com/mirror/slow.js';
+  mockFetch({ [url]: { text: slowSource } });
+  const got = await fetchScriptPlayer({ name: '慢初始化混淆源', urls: [url] });
+  assert.equal(got.text, slowSource);
+  const oldSource = makeObfuscatedSource({ platform: 'tx' });
+  files.set(STORE_FILE, JSON.stringify({
+    version: 1,
+    scripts: [{ name: '慢初始化混淆源', source: oldSource, origin: url, importedAt: 1 }],
+    order: ['慢初始化混淆源'],
+  }));
+  const changed = await refreshScriptOrigin({ name: '慢初始化混淆源', source: oldSource, origin: url });
+  assert.equal(changed, true);
+  assert.equal(JSON.parse(files.get(STORE_FILE)).scripts[0].source, slowSource);
+});
+
+test('体积上限统一 4MB：2～4MB 混淆源放行，超 4MB 明确报内容过大', async () => {
+  resetState();
+  const bigSource = makeObfuscatedSource({ platform: 'wy' }) + '\n/* ' + 'p'.repeat(3 * 1024 * 1024) + ' */\n';
+  const tooBig = '/* @name 超大源 */\n' + 'x'.repeat(4 * 1024 * 1024 + 10);
+  assert.ok(bigSource.length > 2 * 1024 * 1024 && bigSource.length <= 4 * 1024 * 1024);
+  const probe = await probeScript('3MB 混淆源', bigSource);
+  assert.equal(probe.ok, true);
+  assert.deepEqual(probe.sources, ['wy']);
+  mockFetch({
+    'https://example.com/big.js': { text: bigSource },
+    'https://example.com/too-big.js': { text: tooBig },
+  });
+  const imported = await importFromUrl('3MB 混淆源', 'https://example.com/big.js');
+  assert.deepEqual(imported.sources, ['wy']);
+  const fetched = await fetchScriptPlayer({ name: '3MB 订阅源', urls: ['https://example.com/big.js'] });
+  assert.equal(fetched.text, bigSource);
+  await assert.rejects(
+    () => fetchScriptPlayer({ name: '超大订阅源', urls: ['https://example.com/too-big.js'] }),
+    (e) => /下载失败：内容过大/.test(e.message) && !/不是洛雪音源脚本：内容过大/.test(e.message),
+  );
+});
+
 test('console/sources.mjs 订阅下载：轻量校验放行混淆脚本，拒绝 HTML 与语法错误', async () => {
   resetState();
   const { createSourceManager } = await import('../console/sources.mjs');
-  const obfSource = makeObfuscatedSource({ platform: 'tx' });
+  const obfSource = makeObfuscatedSource({ platform: 'tx' }) + '\n/* ' + 'p'.repeat(3 * 1024 * 1024) + ' */\n';
   const imported = [];
   mockFetch((url) => {
     if (String(url).includes('lx-source.js')) return { text: obfSource };
     if (String(url).includes('lumen.js') && String(url).includes('jsdelivr.net')) return { text: SYNTAX_ERROR };
+    if (String(url).includes('lumen.js') && String(url).includes('raw.githubusercontent.com')) {
+      return { text: '/* @name 超大源 */\n' + 'x'.repeat(4 * 1024 * 1024 + 10) };
+    }
     return { text: HTML_PAGE };
   });
   const manager = createSourceManager({
@@ -285,5 +349,5 @@ test('console/sources.mjs 订阅下载：轻量校验放行混淆脚本，拒绝
   assert.ok(imported[0].meta.origin.includes('lx-source.js'));
   const failedText = JSON.stringify(state.subscription.lastResult?.failed || []) +
     JSON.stringify(state.subscription.lastError || '');
-  assert.match(failedText, /返回了网页|语法错误/);
+  assert.match(failedText, /返回了网页|语法错误|内容过大/);
 });

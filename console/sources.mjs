@@ -70,6 +70,8 @@ const HEALTH_VERSION = 3;
 const SYNC_INTERVAL = 6 * 60 * 60 * 1000;
 const RETRY_GUARD = 10 * 60 * 1000;
 const FETCH_TIMEOUT = 10000;
+/** 订阅下载脚本体积上限，与 shared/luoxue.js 的 MAX_SCRIPT_SIZE 保持一致 */
+const MAX_SCRIPT_SIZE = 4 * 1024 * 1024;
 // 与播放器回落阈值保持一致，避免把超过运行期上限的慢源写进路由表
 const SOURCE_TIMEOUT = 5000;
 const PROBE_TIMEOUT = 2500;
@@ -1804,7 +1806,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
       try {
         const text = await fetchText(url);
         if (text.length < 80) { errors.push('内容过短'); continue; }
-        if (text.length > 4 * 1024 * 1024) { errors.push('内容过大'); continue; }
+        if (text.length > MAX_SCRIPT_SIZE) { errors.push('内容过大'); continue; }
         const head = String(text).replace(/^\uFEFF/, '').trimStart().slice(0, 4096);
         if (/^(?:<!doctype\s+html\b|<html[\s>]|<head[\s>]|<body[\s>]|<\?xml\b[\s\S]*?<html[\s>])/i.test(head)) {
           errors.push('返回了网页');
