@@ -441,6 +441,8 @@ export function applyEvaluationResultAction(api, { job, platform, sourceName } =
       const needsFix = backend.enabled === false
         || backend.coolingDown === true
         || backend.autoSkipping === true
+        || backend.softQuarantined === true
+        || Number(backend.autoSkipStage) > 0
         || Number(backend.consecutiveFailures) > 0
         || Number(backend.autoSkipped) > 0
         || backend.lastRequestOk === false;

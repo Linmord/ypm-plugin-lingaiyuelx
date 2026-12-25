@@ -71,6 +71,25 @@ export const MAX_ROUTE_QUALITIES = 16;
 export const OVERFLOW_BACKEND_KEY = 'overflow:other';
 /** 首次失败自动跳过的短路 TTL 上限（再次试探失败后升级到策略完整 TTL） */
 export const AUTO_SKIP_FIRST_TTL_MS = 60 * 1000;
+/** 退避阶梯最高档封顶 TTL（第 3 档及以上） */
+export const AUTO_SKIP_CAP_TTL_MS = 60 * 60 * 1000;
+const AUTO_SKIP_FAILURE_KINDS = new Set(['', 'http', 'invalid_content', 'handler_error', 'rate_limit', 'timeout', 'abort', 'no_audio', 'auxiliary', 'disabled_probe']);
+function normalizeAutoSkipFailureKind(value) {
+  const kind = String(value == null ? '' : value).trim().toLowerCase();
+  return AUTO_SKIP_FAILURE_KINDS.has(kind) ? kind : '';
+}
+function isConfirmedAutoSkipFailureKind(kind) {
+  return kind === 'http' || kind === 'invalid_content' || kind === 'handler_error';
+}
+/** 退避阶梯：第 1 档 min(policy.autoSkipTtlMs, 60s)，第 2 档 policy.autoSkipTtlMs，第 3 档及以上 60 分钟封顶 */
+function autoSkipTtlForStage(stage, policy) {
+  const policyTtl = Number(policy && policy.autoSkipTtlMs) || 0;
+  if (policyTtl <= 0) return 0;
+  const level = Math.max(1, Math.min(3, Math.round(Number(stage) || 1)));
+  if (level <= 1) return Math.min(policyTtl, AUTO_SKIP_FIRST_TTL_MS);
+  if (level === 2) return policyTtl;
+  return AUTO_SKIP_CAP_TTL_MS;
+}
 
 export const DEFAULT_POLICY = Object.freeze({
   enabled: true,
@@ -174,13 +193,24 @@ function normalizePersistedRoutes(raw) {
       const calls = statsInt(cell.calls);
       const ok = statsInt(cell.ok);
       const fail = statsInt(cell.fail);
-      if (!calls && !ok && !fail) continue;
-      qs[quality] = {
+      const autoSkipUntil = statsInt(cell.autoSkipUntil, Number.MAX_SAFE_INTEGER);
+      const autoSkipStage = clampInt(cell.autoSkipStage, 0, 3, 0);
+      const autoSkipFailures = statsInt(cell.autoSkipFailures, 1e6);
+      const autoSkipLastFailureKind = normalizeAutoSkipFailureKind(cell.autoSkipLastFailureKind);
+      const autoSkipLastFailureAt = statsInt(cell.autoSkipLastFailureAt, Number.MAX_SAFE_INTEGER);
+      if (!calls && !ok && !fail && !autoSkipUntil && !autoSkipStage && !autoSkipFailures) continue;
+      const persistedCell = {
         calls, ok, fail,
         lastSeen: statsInt(cell.lastSeen, Number.MAX_SAFE_INTEGER),
         lastSuccessAt: statsInt(cell.lastSuccessAt, Number.MAX_SAFE_INTEGER),
         lastResultOk: cell.lastResultOk !== false,
       };
+      if (autoSkipUntil) persistedCell.autoSkipUntil = autoSkipUntil;
+      if (autoSkipStage) persistedCell.autoSkipStage = autoSkipStage;
+      if (autoSkipFailures) persistedCell.autoSkipFailures = autoSkipFailures;
+      if (autoSkipLastFailureKind) persistedCell.autoSkipLastFailureKind = autoSkipLastFailureKind;
+      if (autoSkipLastFailureAt) persistedCell.autoSkipLastFailureAt = autoSkipLastFailureAt;
+      qs[quality] = persistedCell;
       qualityCount++;
     }
     if (qualityCount) {
@@ -267,6 +297,7 @@ function normalizeStatsState(raw) {
  */
 export function summarizeSharedBackends(sourceList = []) {
   const grouped = new Map();
+  const current = Date.now();
   const list = Array.isArray(sourceList) ? sourceList : [];
   for (const item of list) {
     if (!item || typeof item !== 'object' || !Array.isArray(item.backends)) continue;
@@ -303,16 +334,27 @@ export function summarizeSharedBackends(sourceList = []) {
           const cellSeen = Number(cell.lastSeen) || 0;
           const cellSuccess = Number(cell.lastSuccessAt) || 0;
           if (cellSuccess > lastSuccessAt) lastSuccessAt = cellSuccess;
+          const cellUntil = Number(cell.autoSkipUntil) || 0;
+          const cellStage = Number(cell.autoSkipStage) || 0;
+          const cellFailures = Number(cell.autoSkipFailures) || 0;
           qs[quality] = {
             calls: cellCalls, ok: cellOk, fail: cellFail,
             lastSeen: cellSeen, lastSuccessAt: cellSuccess,
             lastResultOk: cell.lastResultOk !== false,
+            autoSkipUntil: cellUntil,
+            autoSkipping: Boolean(cellUntil > current),
+            softQuarantined: Boolean(cellUntil > current),
+            autoSkipStage: cellStage,
+            autoSkipFailures: cellFailures,
             ...(cellOk > 0 ? { success: true } : {}),
           };
           if (!bucket.routes[platform]) bucket.routes[platform] = nullDict();
           const target = bucket.routes[platform];
           if (!target[quality]) {
-            target[quality] = { calls: 0, ok: 0, fail: 0, lastSeen: 0, lastSuccessAt: 0, success: false };
+            target[quality] = {
+              calls: 0, ok: 0, fail: 0, lastSeen: 0, lastSuccessAt: 0, success: false,
+              autoSkipUntil: 0, autoSkipStage: 0, autoSkipFailures: 0,
+            };
           }
           const mergedCell = target[quality];
           mergedCell.calls += cellCalls;
@@ -320,12 +362,16 @@ export function summarizeSharedBackends(sourceList = []) {
           mergedCell.fail += cellFail;
           if (cellSeen > mergedCell.lastSeen) mergedCell.lastSeen = cellSeen;
           if (cellSuccess > mergedCell.lastSuccessAt) mergedCell.lastSuccessAt = cellSuccess;
+          if (cellUntil > (Number(mergedCell.autoSkipUntil) || 0)) mergedCell.autoSkipUntil = cellUntil;
+          if (cellStage > (Number(mergedCell.autoSkipStage) || 0)) mergedCell.autoSkipStage = cellStage;
+          if (cellFailures > (Number(mergedCell.autoSkipFailures) || 0)) mergedCell.autoSkipFailures = cellFailures;
+          mergedCell.softQuarantined = Boolean((Number(mergedCell.autoSkipUntil) || 0) > current);
           if (cellOk > 0) mergedCell.success = true;
         }
         if (Object.keys(qs).length) sourceRoutes[platform] = qs;
       }
-      const autoSkipping = backend.autoSkipping === true || Number(backend.autoSkipUntil) > Date.now();
-      const coolingDown = backend.coolingDown === true || Number(backend.cooldownUntil) > Date.now();
+      const autoSkipping = backend.autoSkipping === true || Number(backend.autoSkipUntil) > current;
+      const coolingDown = backend.coolingDown === true || Number(backend.cooldownUntil) > current;
       const sourceEntry = {
         name: sourceName,
         enabled,
@@ -338,6 +384,12 @@ export function summarizeSharedBackends(sourceList = []) {
         historical: backend.historical === true,
         autoSkip: backend.autoSkip !== false,
         autoSkipping,
+        softQuarantined: autoSkipping,
+        autoSkipUntil: autoSkipping ? Number(backend.autoSkipUntil) || 0 : 0,
+        autoSkipStage: Number(backend.autoSkipStage) || 0,
+        autoSkipFailures: Number(backend.autoSkipFailures) || 0,
+        autoSkipLastFailureKind: String(backend.autoSkipLastFailureKind || ''),
+        autoSkipLastFailureAt: Number(backend.autoSkipLastFailureAt) || 0,
         coolingDown,
         routes: sourceRoutes,
       };
@@ -351,6 +403,10 @@ export function summarizeSharedBackends(sourceList = []) {
         existing.lastSuccessAt = Math.max(existing.lastSuccessAt, lastSuccessAt);
         existing.historical = existing.historical && sourceEntry.historical;
         existing.autoSkipping = existing.autoSkipping || autoSkipping;
+        existing.softQuarantined = existing.autoSkipping;
+        existing.autoSkipUntil = Math.max(Number(existing.autoSkipUntil) || 0, sourceEntry.autoSkipUntil || 0);
+        existing.autoSkipStage = Math.max(Number(existing.autoSkipStage) || 0, sourceEntry.autoSkipStage || 0);
+        existing.autoSkipFailures = Math.max(Number(existing.autoSkipFailures) || 0, sourceEntry.autoSkipFailures || 0);
         existing.coolingDown = existing.coolingDown || coolingDown;
         existing.autoSkip = existing.autoSkip && sourceEntry.autoSkip;
         for (const [platform, table] of Object.entries(sourceRoutes)) {
@@ -400,6 +456,10 @@ export function summarizeSharedBackends(sourceList = []) {
       mixed,
       autoSkipDisabled: sources.some((s) => s.autoSkip === false),
       autoSkipping: sources.some((s) => s.autoSkipping),
+      softQuarantined: sources.some((s) => s.autoSkipping),
+      autoSkipUntil: Math.max(0, ...sources.map((s) => Number(s.autoSkipUntil) || 0)),
+      autoSkipStage: Math.max(0, ...sources.map((s) => Number(s.autoSkipStage) || 0)),
+      autoSkipFailures: Math.max(0, ...sources.map((s) => Number(s.autoSkipFailures) || 0)),
       coolingDown: sources.some((s) => s.coolingDown),
       historicalOnly: sources.length > 0 && sources.every((s) => s.historical),
       historical: sources.some((s) => s.historical),
@@ -543,6 +603,7 @@ function ensureRoute(runtime, platform, quality) {
       calls: 0, ok: 0, fail: 0, lastSeen: 0, lastSuccessAt: 0,
       lastResultOk: true,
       autoSkipUntil: 0, autoSkipProbeActive: false, autoSkipBypass: false,
+      autoSkipStage: 0, autoSkipFailures: 0, autoSkipLastFailureKind: '', autoSkipLastFailureAt: 0,
     };
   }
   return table[qKey];
@@ -570,14 +631,45 @@ function observedRuntimeBackendCount(rt, platform = '') {
   }
   return count;
 }
+/** 仅对确认的音乐候选失败写入/升级路由软隔离；辅助接口、单后端源、限流/超时/abort/无音频不升级 */
+function maybeSoftIsolateFailure(rt, b, cell, policy, platform, kind, current) {
+  if (!rt || !b || !cell || !isConfirmedAutoSkipFailureKind(kind)) return false;
+  if (!platform || b.musicCandidate !== true) return false;
+  const pol = policy || basePolicy();
+  if (pol.autoSkip === false || !(Number(pol.autoSkipTtlMs) > 0)) return false;
+  if (observedRuntimeBackendCount(rt, platform) < 2) return false;
+  if ((Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) < 1) return false;
+  if ((Number(cell.autoSkipUntil) || 0) > current) return false; // 窗口内不重复升级
+  const prevStage = Math.max(0, Math.min(3, Number(cell.autoSkipStage) || 0));
+  const nextStage = Math.min(3, Math.max(1, prevStage + 1));
+  const ttl = autoSkipTtlForStage(nextStage, pol);
+  if (ttl <= 0) return false;
+  cell.autoSkipStage = nextStage;
+  cell.autoSkipFailures = (Number(cell.autoSkipFailures) || 0) + 1;
+  cell.autoSkipUntil = current + ttl;
+  cell.autoSkipProbeActive = false;
+  cell.autoSkipBypass = false;
+  cell.autoSkipLastFailureKind = kind;
+  cell.autoSkipLastFailureAt = current;
+  return true;
+}
 
+function resetCellAutoSkip(cell) {
+  if (!cell || typeof cell !== 'object') return;
+  cell.autoSkipUntil = 0;
+  cell.autoSkipProbeActive = false;
+  cell.autoSkipBypass = false;
+  cell.autoSkipStage = 0;
+  cell.autoSkipFailures = 0;
+  cell.autoSkipLastFailureKind = '';
+  cell.autoSkipLastFailureAt = 0;
+}
 function clearAutoSkip(runtime) {
   if (!runtime || !runtime.routes) return;
   for (const table of Object.values(runtime.routes)) {
     for (const cell of Object.values(table || {})) {
       if (!cell || typeof cell !== 'object') continue;
-      cell.autoSkipUntil = 0;
-      cell.autoSkipProbeActive = false;
+      resetCellAutoSkip(cell);
       cell.autoSkipBypass = (Number(cell.fail) || 0) >= 1 && (Number(cell.ok) || 0) === 0 && cell.lastResultOk !== true;
     }
   }
@@ -600,6 +692,12 @@ function cloneRoutes(routes, current = Date.now()) {
         lastResultOk: cell.lastResultOk !== false,
         autoSkipUntil: until,
         autoSkipping: Boolean(until > current),
+        softQuarantined: Boolean(until > current),
+        autoSkipStage: Number(cell.autoSkipStage) || 0,
+        autoSkipFailures: Number(cell.autoSkipFailures) || 0,
+        autoSkipLastFailureKind: String(cell.autoSkipLastFailureKind || ''),
+        autoSkipLastFailureAt: Number(cell.autoSkipLastFailureAt) || 0,
+        autoSkipProbeActive: cell.autoSkipProbeActive === true,
       };
     }
     out[platform] = qs;
@@ -612,6 +710,19 @@ function httpTimeoutError(err) {
   const name = String(err.name || '');
   const msg = String(err.message || err);
   return name === 'TimeoutError' || name === 'AbortError' || /timed?\s*out|timeout|aborted/i.test(msg);
+}
+function classifyHttpFailure({ status = 0, err = null, timedOut = false, prefetch = false, disabledProbe = false } = {}) {
+  if (disabledProbe) return 'disabled_probe';
+  if (prefetch) return 'prefetch';
+  if (Number(status) === 429) return 'rate_limit';
+  const name = err && err.name ? String(err.name) : '';
+  const msg = err ? safeErrorMessage(err) : '';
+  if (name === 'TimeoutError' || /timed?\s*out|timeout|超时/i.test(msg)) return 'timeout';
+  if (timedOut && name !== 'AbortError') return 'timeout';
+  if (name === 'AbortError' || /abort|cancel|取消|中止/i.test(msg)) return 'abort';
+  if (err) return 'http';
+  if (Number(status) === 0) return 'http';
+  return 'http';
 }
 
 function safeErrorMessage(err) {
@@ -758,9 +869,13 @@ export function createBackendManager({ files = () => null, store = null, now = (
           lastSeen: cell.lastSeen || 0,
           lastSuccessAt: cell.lastSuccessAt || 0,
           lastResultOk: cell.lastResultOk !== false,
-          autoSkipUntil: 0,
+          autoSkipUntil: Number(cell.autoSkipUntil) || 0,
           autoSkipProbeActive: false,
           autoSkipBypass: false,
+          autoSkipStage: Number(cell.autoSkipStage) || 0,
+          autoSkipFailures: Number(cell.autoSkipFailures) || 0,
+          autoSkipLastFailureKind: String(cell.autoSkipLastFailureKind || ''),
+          autoSkipLastFailureAt: Number(cell.autoSkipLastFailureAt) || 0,
         };
       }
       if (Object.keys(qs).length) routes[platform] = qs;
@@ -799,7 +914,10 @@ export function createBackendManager({ files = () => null, store = null, now = (
       || (Number(b.unattributed) || 0) > 0 || (Number(b.lastSeen) || 0) > 0) return true;
     for (const table of Object.values(b.routes || {})) {
       for (const cell of Object.values(table || {})) {
-        if (cell && ((Number(cell.calls) || 0) > 0 || (Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) > 0)) return true;
+        if (!cell || typeof cell !== 'object') continue;
+        if ((Number(cell.calls) || 0) > 0 || (Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) > 0
+          || (Number(cell.autoSkipUntil) || 0) > 0 || (Number(cell.autoSkipStage) || 0) > 0
+          || (Number(cell.autoSkipFailures) || 0) > 0) return true;
       }
     }
     return false;
@@ -815,13 +933,24 @@ export function createBackendManager({ files = () => null, store = null, now = (
         const calls = Number(cell.calls) || 0;
         const ok = Number(cell.ok) || 0;
         const fail = Number(cell.fail) || 0;
-        if (!calls && !ok && !fail) continue;
-        qs[quality] = {
+        const autoSkipUntil = Number(cell.autoSkipUntil) || 0;
+        const autoSkipStage = Number(cell.autoSkipStage) || 0;
+        const autoSkipFailures = Number(cell.autoSkipFailures) || 0;
+        if (!calls && !ok && !fail && !autoSkipUntil && !autoSkipStage && !autoSkipFailures) continue;
+        const outCell = {
           calls, ok, fail,
           lastSeen: Number(cell.lastSeen) || 0,
           lastSuccessAt: Number(cell.lastSuccessAt) || 0,
           lastResultOk: cell.lastResultOk !== false,
         };
+        if (autoSkipUntil) outCell.autoSkipUntil = autoSkipUntil;
+        if (autoSkipStage) outCell.autoSkipStage = autoSkipStage;
+        if (autoSkipFailures) outCell.autoSkipFailures = autoSkipFailures;
+        const lastFailureKind = normalizeAutoSkipFailureKind(cell.autoSkipLastFailureKind);
+        if (lastFailureKind) outCell.autoSkipLastFailureKind = lastFailureKind;
+        const lastFailureAt = Number(cell.autoSkipLastFailureAt) || 0;
+        if (lastFailureAt) outCell.autoSkipLastFailureAt = lastFailureAt;
+        qs[quality] = outCell;
       }
       if (Object.keys(qs).length) routes[platform] = qs;
     }
@@ -982,10 +1111,27 @@ export function createBackendManager({ files = () => null, store = null, now = (
     const { host, path } = splitBackendKey(key);
     const current = now();
     let autoSkipUntil = 0;
+    let autoSkipStage = 0;
+    let autoSkipFailures = 0;
+    let autoSkipLastFailureKind = '';
+    let autoSkipLastFailureAt = 0;
+    let autoSkipProbeActive = false;
+    const autoSkipAllowed = pol.autoSkip !== false && Number(pol.autoSkipTtlMs) > 0;
     for (const table of Object.values(rt.routes || {})) {
       for (const cell of Object.values(table || {})) {
-        const until = Number(cell && cell.autoSkipUntil) || 0;
-        if (until > current && until > autoSkipUntil) autoSkipUntil = until;
+        if (!cell || typeof cell !== 'object') continue;
+        const until = Number(cell.autoSkipUntil) || 0;
+        if (autoSkipAllowed && until > current && until > autoSkipUntil) autoSkipUntil = until;
+        const stage = Number(cell.autoSkipStage) || 0;
+        if (stage > autoSkipStage) autoSkipStage = stage;
+        const failures = Number(cell.autoSkipFailures) || 0;
+        if (failures > autoSkipFailures) autoSkipFailures = failures;
+        const failedAt = Number(cell.autoSkipLastFailureAt) || 0;
+        if (failedAt >= autoSkipLastFailureAt && failedAt > 0) {
+          autoSkipLastFailureAt = failedAt;
+          autoSkipLastFailureKind = normalizeAutoSkipFailureKind(cell.autoSkipLastFailureKind);
+        }
+        if (cell.autoSkipProbeActive === true) autoSkipProbeActive = true;
       }
     }
     return {
@@ -1030,6 +1176,12 @@ export function createBackendManager({ files = () => null, store = null, now = (
       autoSkipped: rt.autoSkipped || 0,
       autoSkipUntil,
       autoSkipping: Boolean(autoSkipUntil > current),
+      softQuarantined: Boolean(autoSkipUntil > current),
+      autoSkipStage,
+      autoSkipFailures,
+      autoSkipLastFailureKind,
+      autoSkipLastFailureAt,
+      autoSkipProbeActive,
       lateCompletions: rt.lateCompletions || 0,
       abandonedFailures: rt.abandonedFailures || 0,
       firstSeen: rt.firstSeen || 0,
@@ -1111,6 +1263,8 @@ export function createBackendManager({ files = () => null, store = null, now = (
     delete persistent.resetStats;
     delete persistent.remove;
     delete persistent.delete;
+    const disableAutoSkip = persistent.autoSkip === false
+      || (Object.prototype.hasOwnProperty.call(persistent, 'autoSkipTtlMs') && Number(persistent.autoSkipTtlMs) === 0);
     if (Object.prototype.hasOwnProperty.call(persistent, 'enabled') && typeof persistent.enabled !== 'boolean') {
       throw new Error('enabled 必须是布尔值（true / false）');
     }
@@ -1167,11 +1321,14 @@ export function createBackendManager({ files = () => null, store = null, now = (
           b.cooldownUntil = 0;
           b.halfOpenInFlight = false;
           clearAutoSkip(b);
+        } else if (persistent.enabled === true || disableAutoSkip) {
+          // 手动启用 / 关闭自动跳过：清除软隔离与退避阶段（下一次请求可立即试探）
+          clearAutoSkip(b);
         }
       }
     }
     if (resetStatsFlag) writeStatsNow();
-    else if (changed || resetCooldown || remove) schedulePersistStats();
+    else if (changed || resetCooldown || remove || disableAutoSkip) schedulePersistStats();
     const listed = listSource(name);
     return listed.backends.find((b) => b.key === key) || null;
   }
@@ -1197,9 +1354,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       for (const table of Object.values(b.routes || {})) {
         for (const cell of Object.values(table || {})) {
           if (!cell || typeof cell !== 'object') continue;
-          cell.autoSkipUntil = 0;
-          cell.autoSkipProbeActive = false;
-          cell.autoSkipBypass = false;
+          resetCellAutoSkip(cell);
           if ((Number(cell.ok) || 0) === 0 && cell.lastResultOk !== true) {
             cell.fail = 0;
             cell.lastResultOk = true;
@@ -1439,6 +1594,25 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return trace;
   }
 
+  function reconcileTraceSoftIsolation(rt, trace, success) {
+    if (!rt || !trace || trace.prefetch || trace.abandoned || !trace.platform) return;
+    const seen = new Set();
+    for (const r of trace.requests || []) {
+      if (!r || !r.backendKey || r.blocked || r.notSelected || seen.has(r.backendKey)) continue;
+      seen.add(r.backendKey);
+      const b = rt.backends.get(r.backendKey);
+      if (!b || b.musicCandidate !== true) continue;
+      const policy = b.lastPolicy || policyFor(trace.source, r.backendKey);
+      if (policy.autoSkip === false || !(Number(policy.autoSkipTtlMs) > 0)) continue;
+      const table = b.routes && b.routes[trace.platform];
+      const cell = table && table[trace.quality || 'default'];
+      if (!cell || (Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) < 1 || cell.lastResultOk === true) continue;
+      if ((Number(cell.autoSkipStage) || 0) > 0 || (Number(cell.autoSkipFailures) || 0) > 0) continue;
+      const kind = normalizeAutoSkipFailureKind(cell.autoSkipLastFailureKind);
+      if (!isConfirmedAutoSkipFailureKind(kind)) continue;
+      maybeSoftIsolateFailure(rt, b, cell, policy, trace.platform, kind, now());
+    }
+  }
   function finishTrace(trace, outcome = {}) {
     if (!trace || trace.finalized) return;
     trace.finalized = true;
@@ -1524,12 +1698,11 @@ export function createBackendManager({ files = () => null, store = null, now = (
         winnerRt.halfOpenInFlight = false;
         const cell = ensureRoute(winnerRt, trace.platform, trace.quality);
         if (cell) {
+          resetCellAutoSkip(cell);
           cell.ok++;
           cell.lastSuccessAt = now();
           cell.lastSeen = now();
-          cell.autoSkipUntil = 0;
-          cell.autoSkipProbeActive = false;
-          cell.autoSkipBypass = false;
+          cell.lastResultOk = true;
         }
       }
       for (const [key, recs] of byKey) {
@@ -1541,6 +1714,10 @@ export function createBackendManager({ files = () => null, store = null, now = (
           if (isDirectMediaRecord(r, trace)) {
             r.mediaSuccess = true;
             b.musicCandidate = true;
+            if (trace.platform) {
+              const cell = ensureRoute(b, trace.platform, trace.quality);
+              if (cell) { resetCellAutoSkip(cell); cell.lastResultOk = true; }
+            }
           }
         }
         if (recs.some((r) => r.ok && !r.mediaSuccess)) {
@@ -1589,7 +1766,12 @@ export function createBackendManager({ files = () => null, store = null, now = (
           if (!hadRealFail && hadOk && b.musicCandidate === true) {
             b.lastRequestOk = false;
             noteFailure(b, reason, b.lastPolicy);
-            if (cell) { cell.fail++; cell.lastResultOk = false; }
+            if (cell) {
+              cell.fail++;
+              cell.lastResultOk = false;
+              cell.autoSkipLastFailureKind = 'no_audio';
+              cell.autoSkipLastFailureAt = now();
+            }
           } else if (!hadRealFail && hadOk) {
             // HTTP 200 辅助/令牌接口不因其它候选整体失败而被记失败/清 lastRequestOk
             b.unattributed++;
@@ -1602,6 +1784,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       if (r && r.body) r.body = '';
     }
     if (rt) {
+      if (!trace.prefetch && !abandoned) reconcileTraceSoftIsolation(rt, trace, success);
       rt.traces.push(trace);
       if (rt.traces.length > MAX_TRACE_HISTORY) rt.traces.splice(0, rt.traces.length - MAX_TRACE_HISTORY);
     }
@@ -1767,12 +1950,19 @@ export function createBackendManager({ files = () => null, store = null, now = (
         return block('backend cooling down', 'BACKEND_COOLDOWN');
       }
     }
-    // 动态多后端源：某后端在某路由「从未成功且已真实失败」时按路由自动跳过（TTL 内快速失败，到期/手动重置允许一次试探）
-    if (!disabledProbe && !retryBypass && !(trace && trace.prefetch) && policy.autoSkip !== false && policy.autoSkipTtlMs > 0 && trace && trace.platform && routeCell
+    // 动态多后端源：某后端在某路由「从未成功且已真实失败」时按路由软隔离（TTL 内快速失败，到期/手动重置允许一次试探）
+    const autoSkipEnabled = policy.autoSkip !== false && policy.autoSkipTtlMs > 0;
+    const persistedSoftState = Boolean(routeCell && ((Number(routeCell.autoSkipUntil) || 0) > current
+      || (Number(routeCell.autoSkipStage) || 0) > 0 || (Number(routeCell.autoSkipFailures) || 0) > 0));
+    const lastFailureKind = normalizeAutoSkipFailureKind(routeCell && routeCell.autoSkipLastFailureKind);
+    // 旧版统计没有失败分类字段时保留惰性兜底；限流/超时/无音频等非确认失败不得触发软隔离
+    const legacyConfirmedFail = Boolean(routeCell && routeCell.lastResultOk !== true
+      && (lastFailureKind === '' || isConfirmedAutoSkipFailureKind(lastFailureKind)));
+    if (!disabledProbe && !retryBypass && !(trace && trace.prefetch) && autoSkipEnabled && trace && trace.platform && routeCell
       && b.musicCandidate === true
       && observedRuntimeBackendCount(rt, trace.platform) >= 2
-      && routeCell.lastResultOk !== true
-      && (Number(routeCell.ok) || 0) === 0 && (Number(routeCell.fail) || 0) >= 1) {
+      && (Number(routeCell.ok) || 0) === 0 && (Number(routeCell.fail) || 0) >= 1
+      && (persistedSoftState || legacyConfirmedFail)) {
       if (routeCell.autoSkipProbeActive) {
         b.autoSkipped++;
         record.autoSkipped = true;
@@ -1783,20 +1973,29 @@ export function createBackendManager({ files = () => null, store = null, now = (
         routeCell.autoSkipUntil = 0;
         routeCell.autoSkipProbeActive = true;
         record.autoSkipProbe = true;
-      } else if (routeCell.autoSkipUntil > current) {
+      } else if ((Number(routeCell.autoSkipUntil) || 0) > current) {
         b.autoSkipped++;
         record.autoSkipped = true;
         return block('backend auto skipped', 'BACKEND_AUTO_SKIPPED');
-      } else if (routeCell.autoSkipUntil && routeCell.autoSkipUntil <= current) {
+      } else if ((Number(routeCell.autoSkipUntil) || 0) > 0 && (Number(routeCell.autoSkipUntil) || 0) <= current) {
         routeCell.autoSkipUntil = 0;
         routeCell.autoSkipProbeActive = true;
         record.autoSkipProbe = true;
+      } else if ((Number(routeCell.autoSkipStage) || 0) > 0 || (Number(routeCell.autoSkipFailures) || 0) > 0) {
+        // 上次探针被放弃/未完成：允许一次新的试探，阶段保留
+        routeCell.autoSkipProbeActive = true;
+        record.autoSkipProbe = true;
       } else {
-        // 首次失败用较短 TTL 试探；再次失败（fail>=2）后升级到策略完整 TTL
-        const ttl = (Number(routeCell.fail) || 0) <= 1
-          ? Math.min(policy.autoSkipTtlMs, AUTO_SKIP_FIRST_TTL_MS)
-          : policy.autoSkipTtlMs;
-        routeCell.autoSkipUntil = current + ttl;
+        // 兼容旧版统计：已有失败但尚无持久软隔离字段时补写第 1 档
+        const nextStage = Math.min(3, Math.max(1, Number(routeCell.autoSkipStage) || 0));
+        const ttl = autoSkipTtlForStage(nextStage, policy);
+        if (ttl > 0) {
+          routeCell.autoSkipStage = nextStage;
+          routeCell.autoSkipFailures = Math.max(1, Number(routeCell.autoSkipFailures) || 0);
+          routeCell.autoSkipUntil = current + ttl;
+          routeCell.autoSkipLastFailureKind = normalizeAutoSkipFailureKind(routeCell.autoSkipLastFailureKind) || 'http';
+          routeCell.autoSkipLastFailureAt = routeCell.autoSkipLastFailureAt || current;
+        }
         b.autoSkipped++;
         record.autoSkipped = true;
         return block('backend auto skipped', 'BACKEND_AUTO_SKIPPED');
@@ -1936,6 +2135,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     b.lastMs = duration;
     b.lastStatus = status;
     b.lastSeen = end;
+    const prefetch = plan.prefetch || (plan.trace && plan.trace.prefetch);
     if (ok) {
       b.httpOk++;
       b.lastRequestOk = true;
@@ -1944,7 +2144,6 @@ export function createBackendManager({ files = () => null, store = null, now = (
       b.lastError = '';
       if (plan.routeCell) {
         plan.routeCell.lastResultOk = true;
-        plan.routeCell.autoSkipUntil = 0;
         plan.routeCell.autoSkipProbeActive = false;
       }
       if (plan.isProbe) {
@@ -1955,18 +2154,35 @@ export function createBackendManager({ files = () => null, store = null, now = (
           b.cooldownUntil = 0;
         }
       }
-    } else if (plan.prefetch || (plan.trace && plan.trace.prefetch)) {
+    } else if (prefetch) {
       // 预取失败只记录 HTTP 失败，不污染后端 fail/连续失败/冷却/autoSkip 路由统计
       b.httpFail++;
     } else {
-      b.httpFail++;
-      b.lastRequestOk = false;
-      b.autoReenabled = false;
-      if (timedOut) b.timeouts++;
-      noteFailure(b, timedOut ? 'timeout' : (err ? safeErrorMessage(err) : `HTTP ${status || 'error'}`), plan.policy);
-      if (plan.trace && plan.trace.platform) {
-        const cell = ensureRoute(b, plan.trace.platform, plan.trace.quality);
-        if (cell) { cell.fail++; cell.lastResultOk = false; }
+      const failureKind = classifyHttpFailure({ status, err, timedOut, prefetch, disabledProbe: plan.disabledProbe });
+      if (failureKind === 'abort') {
+        // 用户取消/中止完全不惩罚：不记 fail/route.fail，也不进入软隔离
+        record.realFail = false;
+        record.aborted = true;
+      } else {
+        b.httpFail++;
+        b.lastRequestOk = false;
+        b.autoReenabled = false;
+        if (timedOut && failureKind !== 'rate_limit') b.timeouts++;
+        noteFailure(b, timedOut ? 'timeout' : (err ? safeErrorMessage(err) : `HTTP ${status || 'error'}`), plan.policy);
+        if (plan.trace && plan.trace.platform) {
+          const cell = ensureRoute(b, plan.trace.platform, plan.trace.quality);
+          if (cell) {
+            cell.fail++;
+            cell.lastResultOk = false;
+            const kind = normalizeAutoSkipFailureKind(failureKind) || 'http';
+            cell.autoSkipLastFailureKind = kind;
+            cell.autoSkipLastFailureAt = end;
+            if (isConfirmedAutoSkipFailureKind(kind)) {
+              const rt = plan.sourceRuntime || runtimeSource(plan.trace.source);
+              maybeSoftIsolateFailure(rt, b, cell, plan.policy, plan.trace.platform, kind, end);
+            }
+          }
+        }
       }
     }
     b.inFlight = Math.max(0, b.inFlight - 1);

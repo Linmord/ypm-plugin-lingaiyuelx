@@ -1292,8 +1292,15 @@ function lxBackendStatus(backend) {
   if (backend.coolingDown || (Number(backend.cooldownUntil) || 0) > now) {
     return { cls: 'info', text: '冷却至 ' + fmtTime(backend.cooldownUntil) };
   }
-  if (backend.autoSkipping || (Number(backend.autoSkipUntil) || 0) > now) {
-    return { cls: 'warn', text: '自动跳过至 ' + fmtTime(backend.autoSkipUntil) };
+  if (backend.autoSkipping || backend.softQuarantined || (Number(backend.autoSkipUntil) || 0) > now) {
+    const stage = Number(backend.autoSkipStage) || 0;
+    const stageText = stage > 0 ? ' · 第' + stage + '档' : '';
+    const kind = backend.autoSkipLastFailureKind ? '；最后失败分类：' + backend.autoSkipLastFailureKind : '';
+    return {
+      cls: 'warn',
+      text: '自动软隔离' + stageText + '至 ' + fmtTime(backend.autoSkipUntil),
+      title: '自动软隔离（非手动禁用）：该平台·档位路由连续确认失败后按退避阶梯临时跳过，到期自动放行探针，成功后自动恢复；不修改 backends.json 的 enabled 手动策略' + kind,
+    };
   }
   if (backend.halfOpenInFlight) return { cls: 'warn', text: '半开试探中' };
   const calls = Number(backend.calls) || 0;
@@ -1337,8 +1344,9 @@ function lxBackendRoutes(routes) {
     if (!table || typeof table !== 'object') continue;
     for (const [quality, cell] of Object.entries(table)) {
       if (!cell || (!cell.calls && !cell.ok && !cell.fail)) continue;
-      const skipped = cell.autoSkipping || Number(cell.autoSkipUntil) > Date.now();
-      parts.push(platform + '·' + (lxQualityLabel(quality) || quality) + ' ' + (Number(cell.ok) || 0) + '/' + (Number(cell.calls) || 0) + (skipped ? '（自动跳过）' : ''));
+      const skipped = cell.autoSkipping || cell.softQuarantined || Number(cell.autoSkipUntil) > Date.now();
+      const stage = Number(cell.autoSkipStage) || 0;
+      parts.push(platform + '·' + (lxQualityLabel(quality) || quality) + ' ' + (Number(cell.ok) || 0) + '/' + (Number(cell.calls) || 0) + (skipped ? '（自动软隔离' + (stage > 0 ? '第' + stage + '档' : '') + '）' : ''));
     }
   }
   return parts.join('，') || '—';
@@ -1357,7 +1365,7 @@ function backendRowsHtml(backends) {
         '<button class="ghost sm" data-act="lx-backend-disable-zero" data-source="' + esc(sourceName) + '" type="button" title="只禁用已实际调用、存在真实失败且成功数为 0 的后端；绝不触碰从未调用或纯 HTTP 200 的辅助/令牌后端"' + (zeroOkEnabled.length ? '' : ' disabled') + '>一键禁用 0 成功后端（' + zeroOkEnabled.length + '）</button>' +
         '<button class="ghost sm" data-act="lx-backend-enable-all" data-source="' + esc(sourceName) + '" type="button"' + (disabledBackends.length ? '' : ' disabled') + '>全部启用（' + disabledBackends.length + '）</button>' +
         '<button class="ghost sm" data-act="eval-source" data-name="' + esc(sourceName) + '" type="button" title="前往音源评测，可为该源勾选后端">去评测此源</button>' +
-        '<span class="hint">一键禁用只针对已调用、有真实失败且 0 成功后端；自动跳过按平台·档位生效</span>' +
+        '<span class="hint">一键禁用只针对已调用、有真实失败且 0 成功后端；自动软隔离按平台·档位生效（退避阶梯 60s→10m→60m，不写手动禁用）</span>' +
       '</div>'
     : '';
   const rows = backends.map((backend) => {
@@ -1375,8 +1383,8 @@ function backendRowsHtml(backends) {
       '<td><span class="badge ' + status.cls + '"' + (status.title ? ' title="' + esc(status.title) + '"' : '') + '>' + esc(status.text) + '</span></td>' +
       '<td><div class="lx-backend-acts">' +
         '<button class="ghost sm" data-act="lx-backend-toggle" data-source="' + esc(backend.source || '') + '" data-key="' + esc(key) + '" data-enabled="' + (backend.enabled === false ? '0' : '1') + '" type="button">' + (backend.enabled === false ? '启用' : '禁用') + '</button>' +
-        '<button class="ghost sm" data-act="lx-backend-autoskip" data-source="' + esc(backend.source || '') + '" data-key="' + esc(key) + '" data-enabled="' + (backend.autoSkip === false ? '0' : '1') + '" type="button" title="自动跳过：动态多后端源在某平台档位已失败且从未成功时快速跳过（TTL 到期/重置/成功后恢复）">' + (backend.autoSkip === false ? '开启自动跳过' : '关闭自动跳过') + '</button>' +
-        '<button class="ghost sm" data-act="lx-backend-reset" data-source="' + esc(backend.source || '') + '" data-key="' + esc(key) + '" type="button" title="清除连续失败、冷却与自动跳过，下一次请求可立即试探">重置冷却</button>' +
+        '<button class="ghost sm" data-act="lx-backend-autoskip" data-source="' + esc(backend.source || '') + '" data-key="' + esc(key) + '" data-enabled="' + (backend.autoSkip === false ? '0' : '1') + '" type="button" title="自动软隔离：动态多后端源在某平台档位连续确认失败且从未成功时按退避阶梯临时跳过（到期/重置/成功后恢复；不修改手动禁用）">' + (backend.autoSkip === false ? '开启自动跳过' : '关闭自动跳过') + '</button>' +
+        '<button class="ghost sm" data-act="lx-backend-reset" data-source="' + esc(backend.source || '') + '" data-key="' + esc(key) + '" type="button" title="清除连续失败、冷却与自动软隔离，下一次请求可立即试探">重置冷却</button>' +
         '<button class="ghost sm" data-act="lx-backend-reset-stats" data-source="' + esc(backend.source || '') + '" data-key="' + esc(key) + '" type="button" title="清空该后端的调用与成功统计">清统计</button>' +
       '</div></td>' +
     '</tr>';
@@ -1398,7 +1406,7 @@ function sharedBackendStatusBadges(item) {
   else badges.push('<span class="badge off">暂无成功</span>');
   if (item.shared) badges.push('<span class="tag" title="共享该后端的音源数">共享 ' + item.sourceCount + ' 源</span>');
   else badges.push('<span class="tag">单源</span>');
-  if (item.autoSkipping) badges.push('<span class="badge warn">自动跳过</span>');
+  if (item.autoSkipping || item.softQuarantined) badges.push('<span class="badge warn" title="自动软隔离（非手动禁用）' + (Number(item.autoSkipStage) > 0 ? ' · 第' + Number(item.autoSkipStage) + '档' : '') + '">自动软隔离</span>');
   if (item.coolingDown) badges.push('<span class="badge info">冷却中</span>');
   if (item.autoSkipDisabled) badges.push('<span class="tag" title="至少一个源关闭了自动跳过">自动跳过已关</span>');
   if (item.historicalOnly) badges.push('<span class="tag" title="仅来自历史持久统计，本轮尚未复测">历史</span>');
@@ -2421,7 +2429,7 @@ function evalSourcesStatsSig(entries, platform) {
   return JSON.stringify(entries.map((entry) => [
     entry.health && entry.health.status,
     evalBackendList(entry).map((b) => [
-      b.calls, b.ok, b.fail, b.autoSkipping ? 1 : 0, b.coolingDown ? 1 : 0,
+      b.calls, b.ok, b.fail, b.autoSkipping ? 1 : 0, b.softQuarantined ? 1 : 0, b.autoSkipStage || 0, b.coolingDown ? 1 : 0,
       evalPlatformRouteStats(b, platform).has ? 1 : 0,
       evalPlatformRouteStats(b, platform).ok,
     ]),
@@ -3287,8 +3295,11 @@ function lxSignature(lx) {
       (script.backends || []).map((b) => [
         b.key, b.enabled, b.calls, b.ok, b.fail, b.blocked, b.autoSkipped, b.avgMs, b.cooldownUntil,
         b.coolingDown ? 1 : 0, b.autoSkipping ? 1 : 0, b.autoSkipUntil || 0,
+        b.softQuarantined ? 1 : 0, b.autoSkipStage || 0, b.autoSkipFailures || 0,
+        b.autoSkipLastFailureKind || '', b.autoSkipLastFailureAt || 0,
         b.halfOpenInFlight ? 1 : 0, b.consecutiveFailures, b.lateCompletions || 0, b.routes || 0,
         b.lastRequestOk === false ? 0 : 1, b.musicCandidate === false ? 0 : 1, b.lastStatus || 0,
+        b.softQuarantined ? 1 : 0, b.autoSkipStage || 0, b.autoSkipFailures || 0,
         b.historical ? 1 : 0, b.policyUpdatedAt || 0, b.lastSuccessAt || 0,
       ]),
     ]),
