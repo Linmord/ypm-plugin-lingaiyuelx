@@ -1944,11 +1944,9 @@ function evalEnsureBackendSelection(script) {
   const sig = evalState.platform + '|' + keys.join('\u0001') + '|' + allList.map((b) => (b.enabled === false ? '0' : '1')).join('');
   const prev = evalState.backendSelections[key];
   if (!prev || prev.sig !== sig) {
-    // 默认全选所有后端（包含已禁用后端），让检查/评测可对禁用后端做复检探针；用户可手动取消
-    const selected = new Set();
-    for (const b of allList) {
-      selected.add(b.key || b.backendKey || '');
-    }
+    // 默认只选当前平台相关后端（当前平台有 route 记录或从未测过的 unknown 后端，含已禁用后端以便复检探针）；
+    // 仅其它平台有记录的后端不默认选中，避免一打开评测页就落入跨平台冲突。
+    const selected = new Set(evalRelevantBackendKeys(script, evalState.platform));
     evalState.backendSelections[key] = { sig, platform: evalState.platform, sourceName: script.name, keys, selected };
   } else {
     prev.keys = keys;
@@ -2060,6 +2058,33 @@ function evalBackendPlatformRelevant(backend, platform = evalState.platform) {
   return info.current || info.others.length === 0;
 }
 
+function evalRelevantBackendKeys(script, platform = evalState.platform) {
+  return evalBackendList(script)
+    .filter((b) => evalBackendPlatformRelevant(b, platform))
+    .map((b) => b.key || b.backendKey || '')
+    .filter(Boolean);
+}
+
+const evalHealToastSeen = new Set();
+
+/** 旧状态/旧版持久化的全跨平台冲突选择自愈：只恢复当前平台相关后端；用户显式选择不自动覆盖。 */
+function evalHealBackendSelection(script, selection) {
+  if (!script || !selection) return false;
+  const conflict = evalBackendSelectionConflict(script, selection, evalState.platform);
+  if (!conflict) return false;
+  if (selection.userTouched) return false;
+  const relevantKeys = evalRelevantBackendKeys(script, evalState.platform);
+  selection.selected = new Set(relevantKeys);
+  selection.healedFrom = conflict.selectedKeys.slice();
+  const toastSig = evalSelectionKey(script.name, evalState.platform);
+  if (!evalHealToastSeen.has(toastSig)) {
+    evalHealToastSeen.add(toastSig);
+    toast('音源「' + script.name + '」原选择均为其它平台后端，已恢复当前平台 ' + evalState.platform +
+      ' 相关后端' + (relevantKeys.length ? '' : '（当前平台无相关后端，已清空选择）'));
+  }
+  return true;
+}
+
 function applySharedKeysToEval(keys) {
   const wanted = new Set((Array.isArray(keys) ? keys : []).map((item) => String(item || '').trim()).filter(Boolean));
   const platform = evalState.platform;
@@ -2084,6 +2109,7 @@ function applySharedKeysToEval(keys) {
       continue;
     }
     sel.selected = new Set(relevant);
+    sel.userTouched = true;
     result.appliedSources++;
     for (const key of relevant) {
       if (!result.selectedKeys.includes(key)) result.selectedKeys.push(key);
@@ -2523,15 +2549,7 @@ function syncEvalSources(force = false, options = {}) {
   let healedConflicts = 0;
   for (const entry of entries) {
     const sel = evalEnsureBackendSelection(entry);
-    if (sel && evalBackendSelectionConflict(entry, sel, evalState.platform)) {
-      // 旧版本一键选取可能把其它平台 key 写进当前平台选择；全部为其它平台后端时恢复当前平台默认全选
-      const allKeys = evalBackendList(entry).map((b) => b && (b.key || b.backendKey) || '').filter(Boolean);
-      if (allKeys.length) {
-        sel.selected = new Set(allKeys);
-        healedConflicts++;
-        toast('音源「' + entry.name + '」原选择均为其它平台后端，已恢复当前平台 ' + evalState.platform + ' 默认全选');
-      }
-    }
+    if (sel && evalHealBackendSelection(entry, sel)) healedConflicts++;
     if (sel) seenSelectionKeys.add(evalSelectionKey(entry.name));
   }
   // 保留另一平台的已选后端：平台切换只隔离显示与应用，不应清空另一平台的勾选
@@ -3940,6 +3958,7 @@ document.addEventListener('click', async (event) => {
     if (sel) {
       const list = script ? evalBackendList(script) : [];
       if (act === 'eval-backend-all') {
+        sel.userTouched = true;
         sel.selected = new Set(evalBackendAllEnabledKeys(script));
       } else if (act === 'eval-backend-success') {
         const okKeys = evalBackendPlatformSuccessKeys(script, evalState.platform);
@@ -3947,14 +3966,17 @@ document.addEventListener('click', async (event) => {
           toast('当前平台 ' + evalState.platform + ' 暂无可用的成功后端记录；已保留当前选择，可点「全选已启用」允许试探');
           return;
         }
+        sel.userTouched = true;
         sel.selected = new Set(okKeys);
       } else if (act === 'eval-backend-invert') {
+        sel.userTouched = true;
         const next = new Set();
         for (const key of sel.keys || []) {
           if (!sel.selected.has(key)) next.add(key);
         }
         sel.selected = next;
       } else {
+        sel.userTouched = true;
         sel.selected = new Set();
       }
     }
@@ -4296,6 +4318,7 @@ document.addEventListener('change', async (event) => {
     const key = backendInput.dataset.key || '';
     const sel = evalState.backendSelections[evalSelectionKey(sourceName)];
     if (sel) {
+      sel.userTouched = true;
       if (backendInput.checked) sel.selected.add(key);
       else sel.selected.delete(key);
     }

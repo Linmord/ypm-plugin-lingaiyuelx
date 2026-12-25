@@ -192,6 +192,7 @@ export function deferNotice(trackId, kind, text) {
   pendingNotices.set(key, { kind, text: message, at: now });
   rememberNotice(key, kind, message, { now });
   pruneNotices(now);
+  ensureNoticeWatch();
   return true;
 }
 
@@ -275,6 +276,131 @@ export function consumeNoticeStart(trackId) {
     shown: true, kind: mem.kind, text: mem.text, trackId: key,
     storedKey: memKey || key, source: 'memory',
   };
+}
+
+// ---------- 开播观察器：宿主不再回调 playback/nowPlaying 时兜底补发预取提示 ----------
+// 只在存在 pendingNotice 时运行；每轮通过 host.player.current() 读取当前曲目并匹配 pending key。
+// 宿主 playback 事件仍走原路径，consumeNoticeStart 内的 liveAck/startAt 去重保证不重复 toast。
+const NOTICE_WATCH_INTERVAL_MS = 800;
+const defaultNoticeWatchOptions = {
+  intervalMs: NOTICE_WATCH_INTERVAL_MS,
+  now: () => Date.now(),
+  schedule: (fn, ms) => setTimeout(fn, ms),
+  cancel: (id) => clearTimeout(id),
+};
+const noticeWatchOptions = { ...defaultNoticeWatchOptions };
+let noticeStartHandler = null;
+let noticeWatchTimer = null;
+let noticeWatchScheduled = false;
+let noticeWatchRunning = false;
+
+/** 测试/诊断可注入轮询间隔、时钟与定时器；传 null 恢复默认。 */
+export function configureNoticeWatch(options = {}) {
+  if (Object.prototype.hasOwnProperty.call(options, 'intervalMs')) {
+    const value = Number(options.intervalMs);
+    if (Number.isFinite(value) && value > 0) noticeWatchOptions.intervalMs = Math.max(1, Math.min(value, 60000));
+  }
+  if (Object.prototype.hasOwnProperty.call(options, 'now')) {
+    noticeWatchOptions.now = options.now === null ? defaultNoticeWatchOptions.now
+      : (typeof options.now === 'function' ? options.now : noticeWatchOptions.now);
+  }
+  if (Object.prototype.hasOwnProperty.call(options, 'setTimeout')) {
+    noticeWatchOptions.schedule = options.setTimeout === null ? defaultNoticeWatchOptions.schedule
+      : (typeof options.setTimeout === 'function' ? options.setTimeout : noticeWatchOptions.schedule);
+  }
+  if (Object.prototype.hasOwnProperty.call(options, 'clearTimeout')) {
+    noticeWatchOptions.cancel = options.clearTimeout === null ? defaultNoticeWatchOptions.cancel
+      : (typeof options.clearTimeout === 'function' ? options.clearTimeout : noticeWatchOptions.cancel);
+  }
+  stopNoticeWatch();
+  ensureNoticeWatch();
+}
+
+/** 注册开播消费回调（index.js 注册 handleTrackStart）；注册时若有 pending 会立即开始观察。 */
+export function setNoticeStartHandler(handler) {
+  noticeStartHandler = typeof handler === 'function' ? handler : null;
+  if (noticeStartHandler) ensureNoticeWatch();
+  else stopNoticeWatch();
+}
+
+export function hasAnyPendingNotice() {
+  pruneNotices(noticeWatchOptions.now());
+  return pendingNotices.size > 0;
+}
+
+export function stopNoticeWatch() {
+  if (noticeWatchScheduled) {
+    try { noticeWatchOptions.cancel(noticeWatchTimer); } catch (_) { /* 清理定时器失败不影响播放 */ }
+  }
+  noticeWatchScheduled = false;
+  noticeWatchTimer = null;
+}
+
+function ensureNoticeWatch() {
+  if (noticeWatchScheduled || noticeWatchRunning) return;
+  if (!noticeStartHandler) return;
+  try {
+    pruneNotices(noticeWatchOptions.now());
+    if (pendingNotices.size === 0) return;
+    const timer = noticeWatchOptions.schedule(() => {
+      noticeWatchScheduled = false;
+      noticeWatchTimer = null;
+      noticeWatchTick();
+    }, noticeWatchOptions.intervalMs);
+    noticeWatchTimer = timer;
+    noticeWatchScheduled = true;
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  } catch (_) {
+    noticeWatchScheduled = false;
+    noticeWatchTimer = null;
+  }
+}
+
+function noticeSnapshotStopped(state) {
+  if (!state || typeof state !== 'object') return true;
+  if (state.playing === false || state.playing === 0) return true;
+  if (state.paused === true || state.stopped === true) return true;
+  const status = String(state.status || state.state || '').trim().toLowerCase();
+  return status === 'stopped' || status === 'paused' || status === 'idle';
+}
+
+function noticeSnapshotTrackId(state) {
+  if (!state || typeof state !== 'object') return '';
+  if (state.track && typeof state.track === 'object' && state.track.id != null) return String(state.track.id);
+  if (typeof state.track === 'string' && state.track) return state.track;
+  if (state.trackId != null) return String(state.trackId);
+  return '';
+}
+
+async function noticeWatchTick() {
+  if (noticeWatchRunning) return;
+  noticeWatchRunning = true;
+  try {
+    pruneNotices(noticeWatchOptions.now());
+    const handler = noticeStartHandler;
+    if (!handler || pendingNotices.size === 0) return;
+    let state = null;
+    try {
+      if (typeof host === 'undefined' || !host || !host.player || typeof host.player.current !== 'function') return;
+      state = await host.player.current();
+    } catch (_) {
+      return; // 读不到当前曲/权限缺失时静默，等待下一次轮询
+    }
+    if (noticeSnapshotStopped(state)) return;
+    const trackId = noticeSnapshotTrackId(state);
+    if (!trackId) return;
+    if (!findEntryKey(pendingNotices, trackId)) return;
+    try { handler(trackId); } catch (_) { /* 提示失败不影响播放 */ }
+  } catch (_) {
+    /* 定时器/宿主异常不影响播放 */
+  } finally {
+    noticeWatchRunning = false;
+    try {
+      pruneNotices(noticeWatchOptions.now());
+      if (pendingNotices.size > 0) ensureNoticeWatch();
+      else stopNoticeWatch();
+    } catch (_) { /* 收尾失败也不抛出 */ }
+  }
 }
 
 loadNoticeMemories();

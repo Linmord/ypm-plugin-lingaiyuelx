@@ -18,7 +18,7 @@ import { rankOfficialCandidates } from './shared/official-match.js';
 import { fallbackEnabled } from './shared/policy.js';
 import {
   currentNoticeMode, noticeSeen, hasPendingNotice, deferNotice,
-  showLiveNotice, consumeNoticeStart, sameNoticeTrack,
+  showLiveNotice, consumeNoticeStart, sameNoticeTrack, setNoticeStartHandler,
 } from './shared/notice.js';
 import { buildTerminalLogCommand } from './shared/terminal-command.js';
 // 副作用导入：模块加载时把 Web 控制台拉起来，宿主关插件它就跟着结束
@@ -1157,6 +1157,9 @@ function handleTrackStart(trackId) {
     }
   } catch (_) { /* 提示失败不影响播放 */ }
 }
+
+// 预取提示兜底：宿主未回调 playback/nowPlaying 时，由开播观察器轮询当前曲目后补发
+setNoticeStartHandler(handleTrackStart);
 
 function rememberOfficialMatch(key, targetId, accountId = '') {
   if (!officialMatches.has(key) && officialMatches.size >= OFFICIAL_MATCH_LIMIT) {

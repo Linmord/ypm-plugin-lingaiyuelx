@@ -68,17 +68,17 @@ function makeDialenScript(txSuccess = false) {
   };
 }
 
-test('平台隔离纯函数：默认全选含当前平台/未测后端；tx 只选 wy 后端被判定平台冲突；成功过滤只按当前平台', () => {
+test('平台隔离纯函数：默认只选当前平台相关/未测后端；tx 只选 wy 后端被判定平台冲突；成功过滤只按当前平台', () => {
   const state = { platform: 'tx', backendSelections: {} };
   const api = extractUiSelectionApi()(state);
   const script = makeDialenScript(false);
 
-  // tx 平台默认全选所有已启用后端（含从未测过的 tx 后端），不会只选 wy 已测后端导致全被 allowlist 挡住
+  // tx 平台默认只选当前平台相关后端：排除只有 wy 记录的后端，保留未测过的 tx 后端
   const txSel = api.evalEnsureBackendSelection(script);
   assert.ok(txSel);
   assert.equal(txSel.platform, 'tx');
-  assert.deepEqual([...txSel.selected].sort(), [...DIALEN_WY, ...DIALEN_TX].sort());
-  assert.equal(api.evalBackendSelectionConflict(script, txSel, 'tx'), null, '默认全选不能与当前平台冲突');
+  assert.deepEqual([...txSel.selected].sort(), [...DIALEN_TX].sort());
+  assert.equal(api.evalBackendSelectionConflict(script, txSel, 'tx'), null, '默认选择不能与当前平台冲突');
 
   // 用户把 tx 选择改成仅 wy 后端：必须被判为平台冲突，启动前可明确阻止
   txSel.selected = new Set(DIALEN_WY);
@@ -187,11 +187,11 @@ test('一键选取按当前平台过滤：tx 不写入 wy-only 后端、不制�
   assert.ok(sel.selected.size > 0);
 });
 
-test('一键选取：源仅命中 wy-only key 时整源跳过，保留原选择/默认全选且不产生冲突', () => {
+test('一键选取：源仅命中 wy-only key 时整源跳过，保留当前平台默认选择且不产生冲突', () => {
   const script = makeDialenScript(false);
   const state = { platform: 'tx', backendSelections: {} };
   const api = extractUiApplyApi()(state, { scripts: [script], sharedBackends: [] });
-  const defaultKeys = [...DIALEN_WY, ...DIALEN_TX].sort();
+  const defaultKeys = [...DIALEN_TX].sort();
   const result = api.applySharedKeysToEval([DIALEN_WY[0]]);
 
   assert.equal(result.appliedSources, 0);
@@ -200,7 +200,7 @@ test('一键选取：源仅命中 wy-only key 时整源跳过，保留原选择/
   assert.deepEqual(result.selectedKeys, []);
   assert.deepEqual(result.appliedKeys, []);
   const sel = state.backendSelections['tx:Dialen音源'];
-  assert.deepEqual([...sel.selected].sort(), defaultKeys, '无当前平台匹配时不得覆盖默认全选');
+  assert.deepEqual([...sel.selected].sort(), defaultKeys, '无当前平台匹配时不得覆盖当前平台默认选择');
   assert.equal(api.evalBackendSelectionConflict(script, sel, 'tx'), null);
 });
 
@@ -256,7 +256,7 @@ test('一键选取：共享聚合当前平台成功记录也视为当前平台�
   assert.equal(wyResult.appliedSources, 0);
   assert.equal(wyResult.skippedByPlatform, 1);
   assert.deepEqual([...state.backendSelections['wy:共享成功源'].selected].sort(),
-    [sharedKey, 'api.shared-local.test/music/url'].sort(), 'wy 保持默认全选');
+    ['api.shared-local.test/music/url'].sort(), 'wy 默认只选当前平台相关/未测后端，排除仅 tx 有记录的 key');
 });
 
 test('UI 源码断言：一键选取按平台过滤提示、toast 跳过说明与旧冲突选择自愈', () => {

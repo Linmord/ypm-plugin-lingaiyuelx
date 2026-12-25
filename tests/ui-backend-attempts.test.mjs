@@ -121,7 +121,7 @@ test('UI：全局一键禁用失败后端、禁用后端复检/自动启用状�
   assert.match(html, /已禁用复检探针/);
   assert.match(html, /已自动重新启用/);
   assert.match(html, /已禁用（评测可在选中时复检，有效后自动启用）/);
-  assert.match(html, /默认全选所有后端（包含已禁用后端）/);
+  assert.match(html, /默认只选当前平台相关后端/);
   assert.match(html, /item\.status === 'ok' \|\| item\.status === 'media-ok'/);
   assert.match(html, /const preview = \[\.\.\.bySource\.entries\(\)\]/);
 });
