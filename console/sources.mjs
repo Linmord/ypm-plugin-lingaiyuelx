@@ -13,6 +13,7 @@ import {
 } from '../shared/audio-probe.js';
 import { unmaskText, unwrapMaskedUrl } from '../shared/unmask.js';
 import { cleanErrorText } from '../shared/error-text.js';
+import { validateEvaluationBackends } from './backends.mjs';
 
 const SUBSCRIPTION_REPOS = [
   {
@@ -90,6 +91,7 @@ const MULTI_PLATFORM_GAP_MS = 1500;
 const MULTI_SOURCE_GAP_MS = 1500;
 const PENDING_GRACE_MS = 3000;
 const RETRY_BUDGET_MS = 4000;
+const MAX_CELL_BACKEND_TRACE = 40;
 let retryBudgetMs = RETRY_BUDGET_MS;
 /** 测试可调整超时重试总预算；不传/非法值恢复默认 RETRY_BUDGET_MS */
 export function setRetryBudgetForTest(ms) {
@@ -499,7 +501,7 @@ function observedBackendCount(backends) {
       for (const table of Object.values(b.routes)) {
         if (!table || typeof table !== 'object') continue;
         for (const cell of Object.values(table)) {
-          if (cell && (Number(cell.calls) || 0) > 0) return true;
+          if (cell && ((Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) > 0)) return true;
         }
       }
       return false;
@@ -508,27 +510,39 @@ function observedBackendCount(backends) {
   }).length;
 }
 
-function entryDynamicBackendCount(entry) {
+function entryDynamicBackendCount(entry, platform = '') {
+  const platformName = String(platform || '');
   try {
     if (entry && typeof entry.backendStatus === 'function') {
-      const info = entry.backendStatus();
+      let info;
+      try {
+        info = platformName ? entry.backendStatus(platformName) : entry.backendStatus();
+      } catch (_) {
+        info = platformName ? entry.backendStatus() : null;
+      }
       if (info && Number.isFinite(Number(info.observedCount))) return Number(info.observedCount);
       if (info && Number.isFinite(Number(info.dynamicBackendCount))) return Number(info.dynamicBackendCount);
     }
   } catch (_) { /* 旧插件或异常时回退静态字段 */ }
-  if (entry && Number.isFinite(Number(entry.dynamicBackendCount))) return Number(entry.dynamicBackendCount);
+  if (entry && !platformName && Number.isFinite(Number(entry.dynamicBackendCount))) return Number(entry.dynamicBackendCount);
   if (entry && Array.isArray(entry.backends)) return observedBackendCount(entry.backends);
   return 0;
 }
 
-function entryAbandonedFailureCount(entry) {
+function entryAbandonedFailureCount(entry, platform = '') {
+  const platformName = String(platform || '');
   try {
     if (entry && typeof entry.backendStatus === 'function') {
-      const info = entry.backendStatus();
+      let info;
+      try {
+        info = platformName ? entry.backendStatus(platformName) : entry.backendStatus();
+      } catch (_) {
+        info = platformName ? entry.backendStatus() : null;
+      }
       if (info && Number.isFinite(Number(info.abandonedFailures))) return Number(info.abandonedFailures);
     }
   } catch (_) { /* ignore */ }
-  if (entry && Number.isFinite(Number(entry.abandonedFailures))) return Number(entry.abandonedFailures);
+  if (entry && !platformName && Number.isFinite(Number(entry.abandonedFailures))) return Number(entry.abandonedFailures);
   return 0;
 }
 
@@ -584,7 +598,11 @@ async function requestSource(entry, source, quality, info, options = {}) {
     ? Math.max(10, Math.round(Number(options.timeoutMs)))
     : sourceTimeoutMs;
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const requestOptions = controller ? { signal: controller.signal } : undefined;
+  const requestOptions = { ...(options || {}) };
+  delete requestOptions.timeoutMs;
+  delete requestOptions.pendingGraceMs;
+  delete requestOptions.waitBudgetMs;
+  if (controller) requestOptions.signal = controller.signal;
   const task = Promise.resolve().then(() => entry.request(source, quality, info, requestOptions));
   const tracked = task.finally(() => {
     if (pendingSourceRuns.get(entry) === tracked) pendingSourceRuns.delete(entry);
@@ -1094,29 +1112,40 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
     const logsSince = () => (typeof entry.recentLogs === 'function' ? entry.recentLogs(logStart) : []);
     let cell;
     let retried = false;
+    let firstTrace = null;
+    let retryTrace = null;
+    const beforeObserved = entryDynamicBackendCount(entry, source);
+    const beforeAbandoned = entryAbandonedFailureCount(entry, source);
     try {
       let hit;
       try {
-        hit = await requestSource(entry, source, quality, sample.info);
+        hit = await requestSource(entry, source, quality, sample.info, {
+          onTrace: (attempts) => { firstTrace = attempts; },
+        });
       } catch (firstErr) {
         const firstMessage = sanitizeMessage(firstErr);
         const firstTimedOut = /音源取址超时|超时|timeout|timed out/i.test(firstMessage);
         if (firstTimedOut && !/仍在运行/.test(firstMessage)) {
-          // 首次超时时串行脚本可能只观察到一个后端：先等上一请求收尾（受重试总预算封顶），再判断是否动态多后端
+          // 首次超时时串行脚本可能只观察到一个后端：先等上一请求收尾（受重试总预算封顶），
+          // 再按本次 source+platform 观察数与 abandoned 增量判断是否重试。
           const budgetStart = Date.now();
           const budget = Math.max(20, Number(retryBudgetMs) || RETRY_BUDGET_MS);
           const pendingSettled = await waitPendingSourceRun(entry, budget);
           const elapsedWait = Date.now() - budgetStart;
           const remaining = budget - elapsedWait;
-          const observedAfter = entryDynamicBackendCount(entry);
-          const abandonedAfter = entryAbandonedFailureCount(entry);
-          if (pendingSettled && remaining >= 150 && (observedAfter >= 2 || abandonedAfter > 0)) {
+          const observedAfter = entryDynamicBackendCount(entry, source);
+          const abandonedAfter = entryAbandonedFailureCount(entry, source);
+          const observedDelta = Math.max(0, observedAfter - beforeObserved);
+          const abandonedDelta = Math.max(0, abandonedAfter - beforeAbandoned);
+          const dynamicEvidence = observedAfter >= 2 || (abandonedDelta > 0 && observedDelta > 0);
+          if (pendingSettled && remaining >= 150 && dynamicEvidence) {
             retried = true;
             const timeoutForRetry = Math.min(sourceTimeoutMs, remaining);
             hit = await requestSource(entry, source, quality, sample.info, {
               timeoutMs: timeoutForRetry,
               pendingGraceMs: 0,
               waitBudgetMs: 0,
+              onTrace: (attempts) => { retryTrace = attempts; },
             });
           } else {
             throw firstErr;
@@ -1233,6 +1262,31 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
       cell.retried = true;
       cell.retryReason = 'timeout_auto_skip_retry';
     }
+    const firstList = Array.isArray(firstTrace) ? firstTrace.map((item) => ({ ...item, phase: item.phase || 'first' })) : [];
+    const retryList = Array.isArray(retryTrace) ? retryTrace.map((item) => ({ ...item, phase: 'retry' })) : [];
+    let backendList = [];
+    let backendTraceTruncated = false;
+    if (firstList.length + retryList.length <= MAX_CELL_BACKEND_TRACE) {
+      backendList = [...firstList, ...retryList];
+    } else {
+      backendTraceTruncated = true;
+      const firstQuota = retryList.length ? Math.max(1, Math.min(firstList.length, Math.floor(MAX_CELL_BACKEND_TRACE / 2))) : MAX_CELL_BACKEND_TRACE;
+      const firstPart = firstList.slice(0, firstQuota);
+      const retryPart = retryList.slice(0, Math.max(0, MAX_CELL_BACKEND_TRACE - firstPart.length));
+      backendList = [...firstPart, ...retryPart];
+    }
+    if (!backendList.length && !cell.ok) {
+      const reason = String(cell.error || cell.reason || '脚本同步失败或未经过 lx.request').slice(0, 240);
+      backendList = [{
+        backendKey: '', key: '', host: '', path: '', method: '',
+        url: '', status: 'no-request', label: '未发起网络请求', statusCode: 0,
+        durationMs: Math.max(0, Number(cell.elapsedMs) || 0), error: reason,
+        responsePreview: '', responseTruncated: false,
+        route: { platform: source, quality }, phase: retried ? 'retry' : 'first',
+        blocked: false, notSelected: false, autoSkipped: false,
+        note: '脚本同步失败或未经过 lx.request',
+      }];
+    }
     attempts.push({
       sample: sample.title,
       state: cell.state,
@@ -1242,6 +1296,8 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
       requestUrl: cell.requestUrl || '',
       finalUrl: cell.finalUrl || '',
       elapsedMs: cell.elapsedMs,
+      backends: backendList,
+      ...(backendTraceTruncated ? { backendTraceTruncated: true } : {}),
       ...(retried ? { retried: true, retryReason: 'timeout_auto_skip_retry' } : {}),
     });
     if (cell.state === 'cooldown') { lastError = cell; break; }
@@ -1305,6 +1361,12 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
   result.retried = attempts.some((item) => item.retried === true);
   result.testSong = String((bestSample || samples[0] || {}).title || '');
   result.testMode = evaluation ? 'manual' : 'auto';
+  const allBackends = attempts.flatMap((item) => (Array.isArray(item.backends) ? item.backends : []));
+  const attemptedKeys = new Set(allBackends.map((item) => item && item.backendKey).filter(Boolean));
+  const successKeys = new Set(allBackends.filter((item) => item && item.status === 'ok' && item.backendKey).map((item) => item.backendKey));
+  result.backendAttempts = attemptedKeys.size;
+  result.backendSuccesses = successKeys.size;
+  result.backendTraceTruncated = attempts.some((item) => item.backendTraceTruncated === true);
   return result;
 }
 
@@ -1315,22 +1377,34 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
 async function testCapability(entry, source, quality, tracks = null, evaluation = false, options = {}) {
   const selected = options && Array.isArray(options.backends) ? options.backends.map(String) : null;
   let applied = false;
-  if (selected && entry && typeof entry.setBackendAllowlist === 'function') {
-    try {
-      entry.setBackendAllowlist(selected);
-      applied = true;
-    } catch (_) { applied = false; }
+  let token = null;
+  let legacyApplied = false;
+  if (selected && entry) {
+    if (typeof entry.acquireBackendAllowlist === 'function') {
+      // 并发重叠会抛出 BACKEND_ALLOWLIST_BUSY，由上层如实报告，不覆盖其他调用正在使用的 allowlist
+      token = entry.acquireBackendAllowlist(selected);
+      applied = Boolean(token);
+    } else if (typeof entry.setBackendAllowlist === 'function') {
+      try {
+        entry.setBackendAllowlist(selected);
+        applied = true;
+        legacyApplied = true;
+      } catch (_) { applied = false; }
+    }
   }
   try {
     const result = await testCapabilityInner(entry, source, quality, tracks, evaluation);
-    if (selected) {
+    if (selected && applied) {
       result.backendSelectionLimited = true;
       result.selectedBackendCount = selected.length;
     }
     return result;
   } finally {
-    if (applied && typeof entry.clearBackendAllowlist === 'function') {
-      try { entry.clearBackendAllowlist(); } catch (_) { /* 恢复失败不阻塞结果 */ }
+    if (applied) {
+      try {
+        if (token && typeof entry.releaseBackendAllowlist === 'function') entry.releaseBackendAllowlist(token);
+        else if (legacyApplied && typeof entry.clearBackendAllowlist === 'function') entry.clearBackendAllowlist();
+      } catch (_) { /* 恢复失败不阻塞结果 */ }
     }
   }
 }
@@ -1739,15 +1813,9 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
       .sort((a, b) => CORE_QUALITIES.indexOf(a) - CORE_QUALITIES.indexOf(b));
     if (!requestedQualities.length) throw new Error('请至少选择一个评测档位');
 
-    const backendSelection = new Map();
-    if (backends && typeof backends === 'object' && !Array.isArray(backends)) {
-      for (const [sourceName, list] of Object.entries(backends)) {
-        const cleanName = String(sourceName || '').trim();
-        if (!cleanName || !Array.isArray(list)) continue;
-        backendSelection.set(cleanName, [...new Set(list.map((key) => String(key || '').trim()).filter(Boolean))]);
-      }
-    }
     const api = await getApi();
+    const validatedBackends = validateEvaluationBackends(api, backends);
+    const backendSelection = new Map(Object.entries(validatedBackends || {}));
     let loaded = [];
     try {
       loaded = typeof api.getLoadedSourcesForHealth === 'function'
@@ -2539,15 +2607,22 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     checking = true;
     if (Array.isArray(names)) for (const name of names) queuedNames.add(String(name));
     progress = { phase: 'check', done: 0, total: 0, current: '' };
+    let finishCheck = null;
+    const done = new Promise((resolve) => { finishCheck = resolve; });
     enqueue(async () => {
+      let checkError = '';
       try {
         await checkNow({ reason, names });
+      } catch (e) {
+        checkError = sanitizeMessage(e);
+        logf('[sources] 检查任务异常：' + checkError);
       } finally {
         checking = false;
         if (!syncing) progress = { phase: '', done: 0, total: 0, current: '' };
+        if (typeof finishCheck === 'function') finishCheck({ ok: !checkError, error: checkError });
       }
     });
-    return { started: true };
+    return { started: true, done };
   }
 
   function clearHealthFor(name) {
@@ -2561,14 +2636,39 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     writeHealth(health);
   }
 
-  function enableSource(name) {
+  async function enableSource(name) {
     const key = String(name || '').trim();
     if (!key) throw new Error('缺少音源名称');
     if (syncing || checking || (activeEvaluation && activeEvaluation.status === 'running')) {
       throw new Error('正在同步、检查或评测，请稍后再试');
     }
     clearHealthFor(key);
-    startCheck('enable', [key]);
+    const started = startCheck('enable', [key]);
+    if (!started.started) throw new Error('正在同步、检查或评测，请稍后再试');
+    if (started.done) await started.done;
+    const health = readHealth();
+    const record = health.sources[key] || null;
+    let enabled = false;
+    let status = 'unknown';
+    let message = '复检未完成，请稍后重试';
+    if (record) {
+      status = String(record.status || 'untested');
+      enabled = record.enabled !== false && status !== 'unhealthy' && status !== 'removed';
+      if (enabled) {
+        const label = status === 'healthy' ? '可用' : (status === 'degraded' ? '部分可用' : (status === 'cooldown' ? '冷却中（暂不禁用）' : '已通过复检'));
+        message = '已重新启用：' + label;
+      } else {
+        message = '复检仍不可用，已自动禁用：' + (record.error || '所有平台档位均不可用');
+      }
+    }
+    return {
+      name: key,
+      enabled,
+      status,
+      message,
+      record,
+      error: enabled ? '' : ((record && record.error) || (record ? '' : '复检未完成')),
+    };
   }
 
   function onManualImport(name) {

@@ -1304,13 +1304,24 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       reject: null,
       signal: null,
       signalListener: null,
+      emitTrace: null,
     };
+    let traceEmitted = false;
+    const emitTrace = () => {
+      if (traceEmitted) return;
+      traceEmitted = true;
+      const cb = options && typeof options.onTrace === 'function' ? options.onTrace : null;
+      if (!cb) return;
+      try { cb(backendManager.summarizeTrace(trace)); } catch (_) { /* 采集回调不得影响脚本 */ }
+    };
+    job.emitTrace = emitTrace;
     const abandonTrace = (reason) => {
       if (trace.finalized) return false;
       let err = reason;
       if (!(err instanceof Error)) err = new Error(typeof reason === 'string' && reason ? reason : 'request abandoned');
       if (!err.code) err.code = 'REQUEST_ABANDONED';
       backendManager.finishTrace(trace, { ok: false, error: err, abandoned: true });
+      emitTrace();
       return true;
     };
     job.abandonTrace = abandonTrace;
@@ -1333,6 +1344,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
         signal.removeEventListener('abort', job.signalListener);
       }
       backendManager.finishTrace(trace, { ok: false, error: e });
+      emitTrace();
       if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
       throw e;
     }
@@ -1343,6 +1355,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       }
       const url = traceResultUrl(result);
       backendManager.finishTrace(trace, { ok: Boolean(url), url });
+      emitTrace();
       if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
       return { sync: true, value: result };
     }
@@ -1364,6 +1377,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
       if (trace.finalized) {
         // trace 已因超时/放弃提前收尾：迟到 settle 只正常结束当前调用（不重复归因成功/失败）
+        emitTrace();
         if (ok) job.resolve(valueOrErr);
         else job.reject(valueOrErr);
         return true;
@@ -1371,9 +1385,11 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       if (ok) {
         const url = traceResultUrl(valueOrErr);
         backendManager.finishTrace(trace, { ok: Boolean(url), url });
+        emitTrace();
         job.resolve(valueOrErr);
       } else {
         backendManager.finishTrace(trace, { ok: false, error: valueOrErr });
+        emitTrace();
         job.reject(valueOrErr);
       }
       return true;
@@ -1480,6 +1496,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
         const err = new Error('source unloaded');
         err.code = 'SOURCE_UNLOADED';
         backendManager.finishTrace(job.trace, { ok: false, error: err });
+        if (typeof job.emitTrace === 'function') job.emitTrace();
         if (typeof job.reject === 'function') job.reject(err);
       }
     }
@@ -2439,8 +2456,11 @@ function buildAutoFallbackGroups(scripts, health, source) {
   ];
 }
 
-function dynamicBackendSummary(name) {
-  const observedCount = backendManager.observedBackendCount(name);
+function dynamicBackendSummary(name, platform = '') {
+  const platformName = String(platform || '');
+  const observedCount = platformName
+    ? backendManager.observedBackendCount(name, platformName)
+    : backendManager.observedBackendCount(name);
   const listed = backendManager.listSource(name);
   return {
     observedCount,
@@ -2530,13 +2550,16 @@ export async function getLoadedSources() {
       backendCount: Math.max(Number(entry.backendCount) || 0, backendInfo.observedCount),
       backendGroups: Number(entry.backendGroups) || 0,
       backends: backendInfo.backends,
-      backendStatus() {
-        const live = dynamicBackendSummary(entry.name);
+      backendStatus(platform = '') {
+        const platformName = String(platform || '');
+        const live = dynamicBackendSummary(entry.name, platformName);
         return {
           observedCount: live.observedCount,
           totalCount: live.totalCount,
           dynamicMultiBackend: live.dynamicMultiBackend,
-          abandonedFailures: backendManager.abandonedFailureCount(entry.name),
+          abandonedFailures: platformName
+            ? backendManager.abandonedFailureCount(entry.name, platformName)
+            : backendManager.abandonedFailureCount(entry.name),
           backendCount: Math.max(Number(entry.backendCount) || 0, live.observedCount),
         };
       },
@@ -2548,6 +2571,12 @@ export async function getLoadedSources() {
       },
       getBackendAllowlist() {
         return backendManager.getSourceBackendAllowlist(entry.name);
+      },
+      acquireBackendAllowlist(keys) {
+        return backendManager.acquireSourceBackendAllowlist(entry.name, keys);
+      },
+      releaseBackendAllowlist(token) {
+        return backendManager.releaseSourceBackendAllowlist(entry.name, token);
       },
       logCount() {
         return Array.isArray(entry.consoleLogs) ? entry.consoleLogs.length : 0;
@@ -2564,15 +2593,28 @@ export async function getLoadedSources() {
           return Promise.reject(new Error('内嵌子源「' + entry.blockedBy.join('、') + '」已禁用，已自动跳过'));
         }
         const type = pickQuality(entry.qualities?.[source], requestedQuality);
+        let latestTrace = null;
+        const requestOptions = { ...(options || {}) };
+        const originalOnTrace = typeof requestOptions.onTrace === 'function' ? requestOptions.onTrace : null;
+        requestOptions.onTrace = (attempts) => {
+          latestTrace = Array.isArray(attempts) ? attempts : [];
+          if (originalOnTrace) {
+            try { originalOnTrace(latestTrace); } catch (_) { /* ignore */ }
+          }
+        };
         return Promise.resolve()
           .then(() => entry.handler({
             action: 'musicUrl',
             source,
             info: { type, musicInfo },
-          }, options))
+          }, requestOptions))
           .then((rawUrl) => {
             const url = unwrapMaskedUrl(rawUrl);
-            return { url, type: effectiveSourceType(type, url) };
+            return {
+              url,
+              type: effectiveSourceType(type, url),
+              ...(latestTrace ? { backendTrace: latestTrace } : {}),
+            };
           });
       },
     };

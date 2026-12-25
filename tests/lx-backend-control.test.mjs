@@ -43,6 +43,7 @@ const {
   setHandlerWatchdogMsForTest,
 } = await import('../shared/luoxue.js');
 const { normalizeBackendKey, BACKENDS_FILE } = await import('../shared/lx-backends.js');
+const { bulkBackendAction } = await import('../console/backends.mjs');
 
 function resetAll() {
   try { clearScripts(); } catch (_) { /* 清理失败不影响后续用例 */ }
@@ -1456,4 +1457,154 @@ test('评测临时 allowlist：未选中快速失败不联网不计统计/不改
   assert.equal(fetchLog.length, 0);
   assert.equal(backendOf(name, goodKey).calls, 3, '未选中的 good 不增加调用（此前 r1/r2/r3 共 3 次）');
   entry.clearBackendAllowlist();
+});
+
+
+test('P1-1 / P2-1：纯 HTTP 200 令牌辅助接口不被自动跳过、不被一键禁用；1 音频 + 1 令牌仍按单后端处理', async () => {
+  resetAll();
+  const name = '令牌辅助接口源';
+  const bad = 'https://api.bad-token.test/music/url';
+  const token = 'https://api.token-aux.test/music/token';
+  const audio = 'https://api.audio-real.test/music/url';
+  const cdn = 'https://cdn.example.test/token-aux.flac';
+  makeFetchMap({
+    [bad]: { status: 500, body: 'bad' },
+    [token]: { status: 200, body: JSON.stringify({ token: 'abc', expires: 3600 }) },
+    [audio]: { status: 200, body: JSON.stringify({ url: cdn }) },
+  });
+  await importScript(name, makeBackendSource(name, [bad, token, audio]));
+  await callSource(name);
+  const entry = (await getLoadedSources()).find((item) => item.name === name);
+  const badKey = 'api.bad-token.test/music/url';
+  const tokenKey = 'api.token-aux.test/music/token';
+  const audioKey = 'api.audio-real.test/music/url';
+  const tokenB = backendOf(name, tokenKey);
+  assert.equal(tokenB.calls, 1);
+  assert.equal(tokenB.ok, 0);
+  assert.equal(tokenB.fail, 0, 'HTTP 200 辅助接口不应记真实失败');
+  assert.equal(tokenB.httpOk, 1);
+  assert.equal(backendOf(name, badKey).fail, 1);
+
+  fetchLog = [];
+  const r2 = await entry.request('tx', '320k', { songmid: '2' });
+  assert.equal(r2.url, cdn);
+  assert.deepEqual(fetchLog, [token, audio], '仅真实失败后端被自动跳过，令牌辅助接口必须照常请求');
+  assert.equal(backendOf(name, tokenKey).calls, 2);
+  assert.equal(backendOf(name, tokenKey).autoSkipped, 0);
+  assert.equal(backendOf(name, badKey).autoSkipped, 1);
+
+  const bulk = bulkBackendAction(
+    { listSourceBackends, setSourceBackendPolicy },
+    { name, action: 'disable-zero-ok' }
+  );
+  assert.equal(bulk.ok, true);
+  assert.deepEqual(bulk.keys, [badKey]);
+  assert.equal(backendOf(name, tokenKey).enabled, true);
+  assert.equal(backendOf(name, audioKey).enabled, true);
+  fetchLog = [];
+  const r3 = await entry.request('tx', '320k', { songmid: '3' });
+  assert.equal(r3.url, cdn);
+  assert.deepEqual(fetchLog, [token, audio]);
+
+  resetAll();
+  const singleName = '单音频加令牌助手源';
+  const token2 = 'https://api.token-helper.test/music/token';
+  const audio2 = 'https://api.audio-only.test/music/url';
+  const cdn2 = 'https://cdn.example.test/single-audio.flac';
+  makeFetchMap({
+    [token2]: { status: 200, body: JSON.stringify({ token: 'ok' }) },
+    [audio2]: { status: 200, body: JSON.stringify({ url: cdn2 }) },
+  });
+  await importScript(singleName, makeBackendSource(singleName, [token2, audio2]));
+  const singleEntry = (await getLoadedSources()).find((item) => item.name === singleName);
+  const r4 = await singleEntry.request('tx', '320k', { songmid: '4' });
+  assert.equal(r4.url, cdn2);
+  const singleAfter = (await getLoadedSources()).find((item) => item.name === singleName);
+  assert.equal(singleAfter.backendStatus().observedCount, 1, '仅真实结果后端（ok>0||fail>0）参与多后端判定');
+  assert.equal(singleAfter.dynamicBackendCount, 1);
+  assert.equal(singleAfter.dynamicMultiBackend, false);
+  assert.equal(singleAfter.multiBackend, false);
+  assert.equal(backendOf(singleName, 'api.token-helper.test/music/token').calls, 1);
+  assert.equal(backendOf(singleName, 'api.token-helper.test/music/token').fail, 0);
+});
+
+test('P2-3：临时 allowlist 并发重叠拒绝（BACKEND_ALLOWLIST_BUSY），token 释放不误清当前持有者', async () => {
+  resetAll();
+  const name = 'allowlist并发保护源';
+  const u1 = 'https://api.allow-one.test/music/url';
+  const u2 = 'https://api.allow-two.test/music/url';
+  const cdn = 'https://cdn.example.test/allow-token.flac';
+  makeFetchMap({
+    [u1]: { status: 500, body: 'no' },
+    [u2]: { status: 200, body: JSON.stringify({ url: cdn }) },
+  });
+  await importScript(name, makeBackendSource(name, [u1, u2]));
+  const entry = (await getLoadedSources()).find((item) => item.name === name);
+  const k1 = 'api.allow-one.test/music/url';
+  const k2 = 'api.allow-two.test/music/url';
+  const token1 = entry.acquireBackendAllowlist([k2]);
+  assert.ok(token1);
+  assert.deepEqual(entry.getBackendAllowlist(), [k2]);
+  assert.throws(() => entry.acquireBackendAllowlist([k1]), (err) => err && err.code === 'BACKEND_ALLOWLIST_BUSY');
+  assert.equal(entry.releaseBackendAllowlist('wrong-token'), false, '错误 token 不得释放当前 allowlist');
+  assert.deepEqual(entry.getBackendAllowlist(), [k2], '并发失败调用不能覆盖/清除原持有者 allowlist');
+  assert.equal(entry.releaseBackendAllowlist(token1), true);
+  assert.equal(entry.getBackendAllowlist(), null);
+  const token2 = entry.acquireBackendAllowlist([k1]);
+  assert.ok(token2 && token2 !== token1);
+  assert.equal(entry.releaseBackendAllowlist(token1), false, '旧 token 不能释放新持有者');
+  assert.deepEqual(entry.getBackendAllowlist(), [k1]);
+  assert.equal(entry.releaseBackendAllowlist(token2), true);
+  assert.equal(entry.getBackendAllowlist(), null);
+});
+
+test('m00940：request 返回 backendTrace 摘要（状态/HTTP/耗时/响应预览截断），未选中后端记录 not-selected 且零统计', async () => {
+  resetAll();
+  const name = 'trace摘要源';
+  const bad = 'https://api.trace-bad.test/music/url';
+  const good = 'https://api.trace-good.test/music/url';
+  const cdn = 'https://cdn.example.test/trace.flac';
+  const longBody = JSON.stringify({ url: cdn, pad: 'x'.repeat(800) });
+  makeFetchMap({
+    [bad]: { status: 500, body: 'backend failed body' },
+    [good]: { status: 200, body: longBody },
+  });
+  await importScript(name, makeBackendSource(name, [bad, good]));
+  const entry = (await getLoadedSources()).find((item) => item.name === name);
+  let captured = null;
+  const r1 = await entry.request('tx', 'flac', { songmid: 'trace1' }, { onTrace: (list) => { captured = list; } });
+  assert.equal(r1.url, cdn);
+  assert.ok(Array.isArray(captured));
+  assert.equal(captured.length, 2);
+  assert.equal(captured[0].backendKey, 'api.trace-bad.test/music/url');
+  assert.equal(captured[0].status, 'failed');
+  assert.equal(captured[0].statusCode, 500);
+  assert.equal(captured[0].route.platform, 'tx');
+  assert.equal(captured[0].route.quality, 'flac');
+  assert.ok(captured[0].responsePreview.includes('backend failed body'));
+  assert.ok(captured[0].durationMs >= 0);
+  assert.equal(captured[1].backendKey, 'api.trace-good.test/music/url');
+  assert.equal(captured[1].status, 'ok');
+  assert.equal(captured[1].statusCode, 200);
+  assert.equal(captured[1].responsePreview.length, 300, '响应体预览截断到 300 字');
+  assert.equal(captured[1].responseTruncated, true);
+  assert.ok(Array.isArray(r1.backendTrace), '成功后返回 backendTrace 供评测 cell 使用');
+  assert.deepEqual(r1.backendTrace, captured);
+
+  const token = entry.acquireBackendAllowlist(['api.trace-good.test/music/url']);
+  fetchLog = [];
+  captured = null;
+  const r2 = await entry.request('tx', 'flac', { songmid: 'trace2' }, { onTrace: (list) => { captured = list; } });
+  assert.equal(r2.url, cdn);
+  assert.deepEqual(fetchLog, [good]);
+  assert.equal(captured.length, 2);
+  assert.equal(captured[0].status, 'not-selected');
+  assert.equal(captured[0].label, '未选中');
+  assert.equal(captured[0].notSelected, true);
+  assert.equal(captured[0].statusCode, 0);
+  assert.equal(captured[0].error, 'backend not selected');
+  assert.equal(captured[1].status, 'ok');
+  assert.equal(backendOf(name, 'api.trace-bad.test/music/url').calls, 1, 'not-selected 不得增加调用统计');
+  assert.equal(backendOf(name, 'api.trace-good.test/music/url').calls, 2);
+  assert.equal(entry.releaseBackendAllowlist(token), true);
 });

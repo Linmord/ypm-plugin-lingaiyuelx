@@ -209,36 +209,78 @@ test('重试总预算封顶：pending 长期不收尾时在预算内结束、不
   }
 });
 
-test('P1-2：observed 仍为 1 但已有 abandonedFailures>0 时也允许重试一次', async () => {
+test('P2-2：单后端 abandonedDelta>0 但同平台 observed 未增加时不误重试，并按平台取 observed', async () => {
   const originalFetch = globalThis.fetch;
   let callNo = 0;
+  let abandoned = 0;
+  const platforms = [];
   globalThis.fetch = async (url) => audioFetch(url);
   setSourceTimeoutForTest(30);
   setRetryBudgetForTest(300);
   try {
     const entry = {
-      name: 'abandoned条件重试源',
+      name: '单后端abandoned不误重试源',
       hash: 'hash-abandoned-retry',
       sources: ['wy'],
       qualities: { wy: ['flac'] },
-      backendStatus: () => ({ observedCount: 1, totalCount: 1, dynamicMultiBackend: false, abandonedFailures: 1, backendCount: 1 }),
+      backendStatus: (platform = '') => {
+        platforms.push(String(platform || ''));
+        return { observedCount: 1, totalCount: 1, dynamicMultiBackend: false, abandonedFailures: abandoned, backendCount: 1 };
+      },
       setBackendAllowlist() {},
       clearBackendAllowlist() {},
       async request(source, quality) {
         callNo++;
-        if (callNo === 1) {
-          await new Promise((resolve) => setTimeout(resolve, 40));
-          return { url: 'https://cdn.example.test/late-abandoned.flac', type: quality };
-        }
-        return { url: 'https://cdn.example.test/abandoned-retry-ok.flac', type: quality };
+        setTimeout(() => { abandoned++; }, 20);
+        await new Promise((resolve) => setTimeout(resolve, 45));
+        return { url: 'https://cdn.example.test/late-abandoned.flac', type: quality };
       },
     };
     const manager = makeManager(entry);
     const cell = await manager.testCapability(entry, 'wy', 'flac', null, true, { backends: ['api.sel.one'] });
-    assert.equal(callNo, 2, 'abandonedFailures>0 时应重试一次');
-    assert.equal(cell.ok, true);
-    assert.equal(cell.retried, true);
-    assert.equal(cell.backendSelectionLimited, true);
+    assert.equal(callNo, 1, '单后端且 observed 未增加时不应因本次 abandonedDelta 误重试');
+    assert.notEqual(cell.retried, true);
+    assert.equal(cell.ok, false);
+    assert.ok(platforms.includes('wy'), 'entry.backendStatus 应按当前平台查询');
+  } finally {
+    setSourceTimeoutForTest();
+    setRetryBudgetForTest();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('P2-2：跨平台 observed 不计入当前平台，不因其他平台已有 2 个后端而误重试', async () => {
+  const originalFetch = globalThis.fetch;
+  let callNo = 0;
+  const platforms = [];
+  globalThis.fetch = async (url) => audioFetch(url);
+  setSourceTimeoutForTest(30);
+  setRetryBudgetForTest(300);
+  try {
+    const entry = {
+      name: '跨平台observed作用域源',
+      hash: 'hash-platform-scope',
+      sources: ['wx', 'tx'],
+      qualities: { tx: ['flac'] },
+      backendStatus: (platform = '') => {
+        platforms.push(String(platform || ''));
+        const scoped = platform === 'tx' ? 1 : 2;
+        return { observedCount: scoped, totalCount: scoped, dynamicMultiBackend: scoped >= 2, abandonedFailures: 0, backendCount: scoped };
+      },
+      setBackendAllowlist() {},
+      clearBackendAllowlist() {},
+      async request(source, quality) {
+        callNo++;
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return { url: 'https://cdn.example.test/cross-platform-late.flac', type: quality };
+      },
+    };
+    const manager = makeManager(entry);
+    const cell = await manager.testCapability(entry, 'tx', 'flac', null, true, { backends: ['api.sel.tx'] });
+    assert.equal(callNo, 1, 'tx 平台 observed=1，不应拿 wy 平台的 2 触发重试');
+    assert.notEqual(cell.retried, true);
+    assert.ok(platforms.includes('tx'));
+    assert.ok(!platforms.includes(''), '重试判定应传平台参数');
   } finally {
     setSourceTimeoutForTest();
     setRetryBudgetForTest();
@@ -324,7 +366,7 @@ test('startEvaluation：透传 backends 选中集合到临时 allowlist（任务
   const api = {
     getLoadedSourcesForHealth: async () => [entry],
     listSources: () => [entry],
-    listSourceBackends: () => [],
+    listSourceBackends: () => ({ name: entry.name, backends: [{ key: 'api.sel.backend', calls: 1, ok: 0, fail: 1 }] }),
   };
   const manager = createSourceManager({
     getApi: async () => api,
@@ -390,4 +432,168 @@ test('startEvaluation：透传 backends 选中集合到临时 allowlist（任务
     setSourceTimeoutForTest();
     globalThis.fetch = originalFetch;
   }
+});
+
+
+test('m00940：评测 cell 记录后端尝试摘要，失败→重试保留两阶段并限制 40 条、标记成功数', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => audioFetch(url);
+  setSourceTimeoutForTest(35);
+  setRetryBudgetForTest(400);
+  let callNo = 0;
+  let fakeObserved = 0;
+  try {
+    const makeTraceList = (prefix, okCount) => Array.from({ length: 26 }, (_, i) => ({
+      backendKey: 'api.' + prefix + '.test/music/' + (i === 0 ? 'good' : 'bad-' + i),
+      key: 'api.' + prefix + '.test/music/' + (i === 0 ? 'good' : 'bad-' + i),
+      host: 'api.' + prefix + '.test',
+      path: '/music/' + (i === 0 ? 'good' : 'bad-' + i),
+      method: 'GET',
+      url: 'https://api.' + prefix + '.test/music/' + (i === 0 ? 'good' : 'bad-' + i) + '?songmid=1234567890',
+      status: i < okCount ? 'ok' : 'failed',
+      label: i < okCount ? '成功' : '失败',
+      statusCode: i < okCount ? 200 : 500,
+      durationMs: 5 + i,
+      error: i < okCount ? '' : 'boom ' + i,
+      responsePreview: i < okCount ? JSON.stringify({ url: 'https://cdn.example.test/trace-retry.flac' }) : ('x'.repeat(400)),
+      responseTruncated: i >= okCount,
+      route: { platform: 'wy', quality: 'flac' },
+      phase: '',
+      blocked: false,
+      notSelected: false,
+      autoSkipped: false,
+    }));
+    const entry = {
+      name: '后端尝试详情报错重试源',
+      hash: 'hash-trace-attempts',
+      sources: ['wy'],
+      qualities: { wy: ['flac'] },
+      backendStatus: () => ({ observedCount: fakeObserved, totalCount: 2, dynamicMultiBackend: fakeObserved >= 2, abandonedFailures: 0, backendCount: 2 }),
+      setBackendAllowlist() {},
+      clearBackendAllowlist() {},
+      async request(source, quality, info, options) {
+        callNo++;
+        if (callNo === 1) {
+          if (options && typeof options.onTrace === 'function') options.onTrace(makeTraceList('first', 0));
+          await new Promise((resolve) => setTimeout(resolve, 75));
+          fakeObserved = 2;
+          return { url: 'https://cdn.example.test/trace-first-late.flac', type: quality };
+        }
+        if (options && typeof options.onTrace === 'function') options.onTrace(makeTraceList('retry', 1));
+        return { url: 'https://cdn.example.test/trace-retry.flac', type: quality };
+      },
+    };
+    const manager = makeManager(entry);
+    const cell = await manager.testCapability(entry, 'wy', 'flac', null, true, { backends: ['api.sel.good'] });
+    assert.equal(callNo, 2);
+    assert.equal(cell.ok, true);
+    assert.equal(cell.retried, true);
+    const backends = cell.attempts[0].backends;
+    assert.ok(Array.isArray(backends));
+    assert.equal(backends.length, 40, '后端尝试最多保留 40 条');
+    assert.equal(cell.attempts[0].backendTraceTruncated, true);
+    assert.equal(cell.backendTraceTruncated, true);
+    const firstPhase = backends.filter((b) => b.phase === 'first');
+    const retryPhase = backends.filter((b) => b.phase === 'retry');
+    assert.equal(firstPhase.length, 20, '超限时优先保留首次尝试前半段');
+    assert.equal(retryPhase.length, 20, '同时保留重试后半段，两阶段都可核对');
+    assert.ok(firstPhase.every((b) => b.statusCode === 500 && b.error.startsWith('boom ')));
+    assert.equal(retryPhase[0].status, 'ok');
+    assert.equal(retryPhase[0].statusCode, 200);
+    assert.equal(retryPhase[0].responseTruncated, false);
+    assert.equal(retryPhase[1].responseTruncated, true, '失败后端的截断标记原样保留');
+    assert.ok(retryPhase[0].responsePreview.length <= 400);
+    assert.equal(retryPhase[0].route.platform, 'wy');
+    assert.equal(retryPhase[0].route.quality, 'flac');
+    assert.equal(cell.backendAttempts, 40, '按 backendKey 去重统计尝试数');
+    assert.equal(cell.backendSuccesses, 1, '仅统计成功归因的后端');
+  } finally {
+    setSourceTimeoutForTest();
+    setRetryBudgetForTest();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('m00940：无网络请求的同步失败也有后端尝试说明（no-request 合成条目）', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => audioFetch(url);
+  setSourceTimeoutForTest(200);
+  try {
+    const entry = {
+      name: '同步失败无请求源',
+      hash: 'hash-sync-fail',
+      sources: ['wy'],
+      qualities: { wy: ['flac'] },
+      backendStatus: () => ({ observedCount: 0, totalCount: 0, dynamicMultiBackend: false, abandonedFailures: 0, backendCount: 0 }),
+      async request() { throw new Error('同步初始化失败'); },
+    };
+    const manager = makeManager(entry);
+    const cell = await manager.testCapability(entry, 'wy', 'flac', null, true);
+    assert.equal(cell.ok, false);
+    const backends = cell.attempts[0].backends;
+    assert.ok(Array.isArray(backends) && backends.length === 1);
+    assert.equal(backends[0].status, 'no-request');
+    assert.equal(backends[0].label, '未发起网络请求');
+    assert.match(backends[0].error, /同步/);
+    assert.equal(backends[0].route.platform, 'wy');
+    assert.equal(cell.backendAttempts, 0);
+    assert.equal(cell.backendSuccesses, 0);
+  } finally {
+    setSourceTimeoutForTest();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('P2-3：旧 entry 没有 allowlist 方法时不虚报 backendSelectionLimited', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => audioFetch(url);
+  setSourceTimeoutForTest(200);
+  try {
+    let calls = 0;
+    const legacyEntry = {
+      name: '旧entry无allowlist源',
+      hash: 'hash-legacy-no-allowlist',
+      sources: ['wy'],
+      qualities: { wy: ['flac'] },
+      async request(source, quality) {
+        calls++;
+        return { url: 'https://cdn.example.test/legacy-no-allowlist.flac', type: quality };
+      },
+    };
+    const manager = makeManager(legacyEntry);
+    const cell = await manager.testCapability(legacyEntry, 'wy', 'flac', null, true, { backends: ['api.legacy.one'] });
+    assert.equal(calls, 1);
+    assert.equal(cell.ok, true);
+    assert.notEqual(cell.backendSelectionLimited, true, '未实际应用 allowlist 时不得标限定');
+    assert.equal(cell.selectedBackendCount, undefined);
+  } finally {
+    setSourceTimeoutForTest();
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
+test('P2-3：startEvaluation 拒绝包含空数组/空 key/未知后端的 backends 映射', async () => {
+  const entry = {
+    name: '评测校验源',
+    infoName: '评测校验源',
+    hash: 'hash-eval-validate',
+    sources: ['wy'],
+    qualities: { wy: ['flac'] },
+    backendStatus: () => ({ observedCount: 1, totalCount: 1, dynamicMultiBackend: false, abandonedFailures: 0, backendCount: 1 }),
+    async request(source, quality) { return { url: 'https://cdn.example.test/never.flac', type: quality }; },
+  };
+  const api = {
+    getLoadedSourcesForHealth: async () => [entry],
+    listSources: () => [entry],
+    listSourceBackends: (name) => ({ name, backends: name === entry.name ? [{ key: 'api.valid/backend' }] : [] }),
+  };
+  const manager = createSourceManager({ getApi: async () => api, files: { readText: () => '', write: () => {} }, log: () => {}, getSettings: () => ({}) });
+  const track = { key: 'validate-track', platform: 'wy', title: '校验曲', artist: 'x', durationSec: 200, musicInfo: { id: 'v1', name: '校验曲', artist: 'x', duration: 200, source: 'wy' } };
+  const base = { track, platform: 'wy', qualities: ['flac'], sources: [entry.name] };
+  await assert.rejects(manager.startEvaluation({ ...base, backends: { [entry.name]: [] } }), /未选择任何后端/);
+  await assert.rejects(manager.startEvaluation({ ...base, backends: { [entry.name]: [''] } }), /空后端 key/);
+  await assert.rejects(manager.startEvaluation({ ...base, backends: { [entry.name]: ['api.unknown/backend'] } }), /未找到后端/);
+  await assert.rejects(manager.startEvaluation({ ...base, backends: { '不存在的源': ['api.valid/backend'] } }), /未找到后端/);
+  await assert.rejects(manager.startEvaluation({ ...base, backends: ['bad'] }), /backends 必须为/);
 });

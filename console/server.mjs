@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { installHost } from './host-shim.mjs';
 import { manualCommand, planTerminalWindow } from './logcmd.mjs';
 import { createSourceManager } from './sources.mjs';
-import { bulkBackendAction } from './backends.mjs';
+import { bulkBackendAction, validateEvaluationBackends } from './backends.mjs';
 import { withRemoved } from '../shared/accounts.js';
 import { normalizeQualityMode } from '../shared/audio-probe.js';
 import { unmaskText } from '../shared/unmask.js';
@@ -844,9 +844,17 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/sources/enable' && req.method === 'POST') {
       const { name } = await readBody(req);
       try {
-        sourceManager.enableSource(name);
-        log('重新启用音源「' + String(name || '').trim() + '」，正在复检');
-        return json(res, 200, { ok: true, state: await sourceManager.getState() });
+        const result = await sourceManager.enableSource(name);
+        log('重新启用音源「' + String(name || '').trim() + '」：' + result.message);
+        return json(res, 200, {
+          ok: true,
+          enabled: result.enabled,
+          status: result.status,
+          message: result.message,
+          error: result.error,
+          result,
+          state: await sourceManager.getState(),
+        });
       } catch (e) {
         return json(res, 400, { error: e && e.message ? e.message : String(e) });
       }
@@ -939,12 +947,14 @@ const server = http.createServer(async (req, res) => {
       const track = evaluationTracks.get(trackKey);
       if (!track) return json(res, 404, { error: '歌曲信息已过期，请重新搜索并选择' });
       try {
+        const api = await pluginApi();
+        const backends = validateEvaluationBackends(api, body.backends);
         const result = await sourceManager.startEvaluation({
           track,
           platform: body.platform,
           qualities: body.qualities,
           sources: body.sources,
-          backends: body.backends,
+          ...(backends ? { backends } : {}),
         });
         if (!result.started) {
           return json(res, 409, { error: '已有评测任务正在运行，请等待完成或先停止', ...result });

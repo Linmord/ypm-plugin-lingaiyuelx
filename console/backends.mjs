@@ -1,4 +1,4 @@
-// 控制台动态后端批量操作（纯逻辑，供 server 路由与测试共用）。
+// 控制台动态后端批量操作与评测选中校验（纯逻辑，供 server 路由与测试共用）。
 
 export const BACKEND_BULK_ACTIONS = ['disable-zero-ok', 'enable-all', 'enable', 'disable'];
 
@@ -15,10 +15,12 @@ export function bulkBackendAction(api, { name, action, backendKeys } = {}) {
   let matched = 0;
   let targets = [];
   if (cleanAction === 'disable-zero-ok') {
-    // 只针对已实际调用且成功数为 0 的后端；绝不触碰从未调用过的后端
-    const zeroOk = backends.filter((b) => b && Number(b.calls) > 0 && Number(b.ok) === 0);
-    matched = zeroOk.length;
-    targets = zeroOk.filter((b) => b.enabled !== false);
+    // 只针对已实际调用、已有真实失败且成功数为 0 的后端；纯 200 辅助接口（fail=0）与从未调用后端绝不触碰
+    const zeroOkFailed = backends.filter((b) =>
+      b && Number(b.calls) > 0 && Number(b.fail) > 0 && Number(b.ok) === 0
+    );
+    matched = zeroOkFailed.length;
+    targets = zeroOkFailed.filter((b) => b.enabled !== false);
   } else if (cleanAction === 'enable-all') {
     const disabled = backends.filter((b) => b && b.enabled === false);
     matched = disabled.length;
@@ -53,7 +55,48 @@ export function bulkBackendAction(api, { name, action, backendKeys } = {}) {
     matched,
     changed,
     skipped: Math.max(0, matched - changed),
+    keys: targets.map((target) => target.key),
     errors,
     source,
   };
+}
+
+/**
+ * 校验 /api/evaluate/start 的可选 backends 选择：
+ * { 源名: [backendKey...] }；null/undefined 表示不限定（向后兼容旧请求）。
+ * 拒绝非对象/数组、空数组、空 key、未知源/后端 key，返回去重后的干净映射。
+ */
+export function validateEvaluationBackends(api, rawBackends) {
+  if (rawBackends === undefined || rawBackends === null) return null;
+  if (typeof rawBackends !== 'object' || Array.isArray(rawBackends)) {
+    throw new Error('backends 必须为 { 音源名: [后端key...] } 对象');
+  }
+  const clean = {};
+  for (const [rawName, rawList] of Object.entries(rawBackends)) {
+    const name = String(rawName || '').trim();
+    if (!name) throw new Error('backends 中包含空音源名');
+    if (!Array.isArray(rawList)) throw new Error('音源「' + name + '」的 backends 必须为后端 key 数组');
+    if (!rawList.length) throw new Error('音源「' + name + '」未选择任何后端');
+    const keys = [];
+    const seen = new Set();
+    for (const item of rawList) {
+      const key = String(item == null ? '' : item).trim();
+      if (!key) throw new Error('音源「' + name + '」的 backends 包含空后端 key');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      keys.push(key);
+    }
+    if (api && typeof api.listSourceBackends === 'function') {
+      const listed = api.listSourceBackends(name);
+      const available = new Set((listed && Array.isArray(listed.backends) ? listed.backends : [])
+        .map((b) => b && (b.key || b.backendKey))
+        .filter(Boolean));
+      const unknown = keys.filter((key) => !available.has(key));
+      if (unknown.length) {
+        throw new Error('音源「' + name + '」未找到后端：' + unknown.slice(0, 3).join('、') + (unknown.length > 3 ? ' 等' : ''));
+      }
+    }
+    clean[name] = keys;
+  }
+  return Object.keys(clean).length ? clean : null;
 }

@@ -1,7 +1,7 @@
 // 动态后端批量操作纯逻辑测试：一键禁用只动已调用且 0 成功后端，全部启用恢复，持久化调用与错误处理。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bulkBackendAction } from '../console/backends.mjs';
+import { bulkBackendAction, validateEvaluationBackends } from '../console/backends.mjs';
 
 function makeApi() {
   const policies = new Map();
@@ -13,6 +13,7 @@ function makeApi() {
     ['mixed-backend', { key: 'mixed-backend', calls: 2, ok: 1, fail: 1, enabled: true }],
     ['disabled-ok', { key: 'disabled-ok', calls: 2, ok: 1, enabled: false }],
     ['disabled-unused', { key: 'disabled-unused', calls: 0, ok: 0, enabled: false }],
+    ['token-aux', { key: 'token-aux', calls: 3, ok: 0, fail: 0, enabled: true }],
   ]);
   const api = {
     listSourceBackends(name) {
@@ -50,6 +51,9 @@ test('bulk disable-zero-ok：只禁用已实际调用且 ok===0 的后端，绝�
   assert.equal(disabled.matched, 2, '已调用的 0 成功后端共 2 个（含已禁用的）');
   assert.equal(disabled.changed, 1, '只对当前启用的 0 成功后端执行禁用');
   assert.equal(disabled.skipped, 1);
+  assert.deepEqual(disabled.keys, ['zero-enabled'], '返回本次实际禁用的后端 key，供确认框与结果提示展示');
+  assert.equal(api.policyOf('token-aux'), null, '纯 HTTP 200 辅助/令牌接口 fail=0 不能被一键禁用');
+  assert.equal(api.backendOf('token-aux').enabled, true);
   assert.equal(api.policyOf('zero-enabled').enabled, false);
   assert.equal(api.policyOf('unused'), null, '从未调用的后端绝不能被写策略/禁用');
   assert.equal(api.backendOf('unused').enabled, true);
@@ -109,4 +113,48 @@ test('bulk 显式 enable/disable 与错误处理：缺少 keys/未知后端/未�
   assert.ok(partial.errors.some((item) => item.key === 'zero-disabled' && /write fail/.test(item.error)));
   assert.equal(partial.changed, 2);
   assert.ok(count >= 3);
+});
+
+test('P1-1：纯 HTTP 200 辅助/令牌接口（calls>0 ok=0 fail=0）不被一键禁用，也不计入 matched', () => {
+  const policies = new Map();
+  const backends = new Map([
+    ['api.example/token', { key: 'api.example/token', calls: 5, ok: 0, fail: 0, enabled: true }],
+    ['api.example/audio', { key: 'api.example/audio', calls: 5, ok: 5, fail: 0, enabled: true }],
+  ]);
+  const api = {
+    listSourceBackends(name) {
+      return { name, backends: [...backends.values()].map((b) => ({ ...b, enabled: policies.get(b.key)?.enabled ?? b.enabled })) };
+    },
+    setSourceBackendPolicy({ name, backendKey, patch }) {
+      assert.equal(name, '令牌源');
+      assert.ok(backends.has(backendKey));
+      policies.set(backendKey, { ...(policies.get(backendKey) || {}), ...patch });
+    },
+  };
+  const result = bulkBackendAction(api, { name: '令牌源', action: 'disable-zero-ok' });
+  assert.equal(result.ok, true);
+  assert.equal(result.matched, 0);
+  assert.equal(result.changed, 0);
+  assert.deepEqual(result.keys, []);
+  assert.equal(policies.size, 0, '只有 200 辅助接口和成功音频源时不应产生任何禁用策略');
+});
+
+test('validateEvaluationBackends：校验 backends 映射、拒绝空数组/空 key/未知 key、去重并保持旧请求兼容', () => {
+  const api = {
+    listSourceBackends(name) {
+      if (name === '测试源') return { name, backends: [{ key: 'api.one/a' }, { key: 'api.one/b' }] };
+      return { name, backends: [] };
+    },
+  };
+  assert.equal(validateEvaluationBackends(api, undefined), null);
+  assert.equal(validateEvaluationBackends(api, null), null);
+  assert.deepEqual(validateEvaluationBackends(api, { '测试源': ['api.one/a', 'api.one/b', 'api.one/a'] }), { '测试源': ['api.one/a', 'api.one/b'] });
+  assert.throws(() => validateEvaluationBackends(api, []), /backends 必须为/);
+  assert.throws(() => validateEvaluationBackends(api, 'x'), /backends 必须为/);
+  assert.throws(() => validateEvaluationBackends(api, { '': ['api.one/a'] }), /空音源名/);
+  assert.throws(() => validateEvaluationBackends(api, { '测试源': 'api.one/a' }), /必须为后端 key 数组/);
+  assert.throws(() => validateEvaluationBackends(api, { '测试源': [] }), /未选择任何后端/);
+  assert.throws(() => validateEvaluationBackends(api, { '测试源': [''] }), /空后端 key/);
+  assert.throws(() => validateEvaluationBackends(api, { '测试源': ['api.one/unknown'] }), /未找到后端/);
+  assert.throws(() => validateEvaluationBackends(api, { '不存在源': ['api.one/a'] }), /未找到后端/);
 });

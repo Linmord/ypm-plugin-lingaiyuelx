@@ -11,6 +11,8 @@ export const MAX_TRACE_HISTORY = 30;
 export const MAX_TRACE_REQUESTS = 40;
 export const MAX_TRACE_ACTIVE = 12;
 export const MAX_RESPONSE_BODY = 64 * 1024;
+export const MAX_TRACE_PREVIEW_CHARS = 300;
+export const MAX_BACKEND_TRACE_ENTRIES = 40;
 export const MAX_ROUTE_PLATFORMS = 12;
 export const MAX_ROUTE_QUALITIES = 16;
 export const OVERFLOW_BACKEND_KEY = 'overflow:other';
@@ -142,6 +144,7 @@ function emptyRuntime() {
     autoSkipped: 0,
     lateCompletions: 0,
     abandonedFailures: 0,
+    abandonedByPlatform: nullDict(),
     totalMs: 0,
     completed: 0,
     avgMs: 0,
@@ -224,7 +227,7 @@ function routeAttemptedBackend(b, platform) {
   for (const table of tables) {
     if (!table || typeof table !== 'object') continue;
     for (const cell of Object.values(table)) {
-      if (cell && (Number(cell.calls) || 0) > 0) return true;
+      if (cell && ((Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) > 0)) return true;
     }
   }
   return false;
@@ -309,6 +312,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
   let traceSeq = 0;
   const traceStack = [];
   const sourceAllowlists = new Map();
+  let allowSeq = 0;
 
   function filesApi() {
     try {
@@ -501,15 +505,22 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return [...names].map((name) => listSource(name));
   }
 
-  function observedBackendCount(source) {
-    return observedRuntimeBackendCount(peekRuntime(String(source || '')));
+  function observedBackendCount(source, platform = '') {
+    return observedRuntimeBackendCount(peekRuntime(String(source || '')), String(platform || ''));
   }
 
-  function abandonedFailureCount(source) {
+  function abandonedFailureCount(source, platform = '') {
     const rt = peekRuntime(String(source || ''));
     if (!rt || !rt.backends) return 0;
     let count = 0;
-    for (const b of rt.backends.values()) count += Number(b.abandonedFailures) || 0;
+    const platformName = String(platform || '');
+    for (const b of rt.backends.values()) {
+      if (platformName) {
+        count += Number(b.abandonedByPlatform && b.abandonedByPlatform[platformName]) || 0;
+      } else {
+        count += Number(b.abandonedFailures) || 0;
+      }
+    }
     return count;
   }
 
@@ -620,6 +631,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     b.autoSkipped = 0;
     b.lateCompletions = 0;
     b.abandonedFailures = 0;
+    b.abandonedByPlatform = nullDict();
     b.routes = nullDict();
   }
 
@@ -660,14 +672,8 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return listSource(name);
   }
 
-  function setSourceBackendAllowlist(source, keys) {
-    const name = String(source || '').trim();
-    if (!name) throw new Error('缺少音源名称');
-    if (keys === null || keys === undefined) {
-      sourceAllowlists.delete(name);
-      return null;
-    }
-    const list = Array.isArray(keys) ? keys : [keys];
+  function allowlistKeySet(keys) {
+    const list = Array.isArray(keys) ? keys : (keys === null || keys === undefined ? [] : [keys]);
     const set = new Set();
     for (const item of list) {
       const raw = String(item == null ? '' : item).trim();
@@ -675,13 +681,46 @@ export function createBackendManager({ files = () => null, store = null, now = (
       const key = /^https?:\/\//i.test(raw) ? normalizeBackendKey('GET', raw) : raw;
       if (!isForbiddenKey(key)) set.add(key);
     }
-    sourceAllowlists.set(name, set);
+    return set;
+  }
+
+  function setSourceBackendAllowlist(source, keys) {
+    const name = String(source || '').trim();
+    if (!name) throw new Error('缺少音源名称');
+    if (keys === null || keys === undefined) {
+      sourceAllowlists.delete(name);
+      return null;
+    }
+    const set = allowlistKeySet(keys);
+    sourceAllowlists.set(name, { token: 'set-' + (++allowSeq), keys: set });
     return [...set];
   }
 
+  function acquireSourceBackendAllowlist(source, keys) {
+    const name = String(source || '').trim();
+    if (!name) throw new Error('缺少音源名称');
+    if (sourceAllowlists.has(name)) {
+      const err = new Error('该音源正在使用临时 allowlist，拒绝重叠调用');
+      err.code = 'BACKEND_ALLOWLIST_BUSY';
+      throw err;
+    }
+    const set = allowlistKeySet(keys);
+    const token = 'acq-' + (++allowSeq);
+    sourceAllowlists.set(name, { token, keys: set });
+    return token;
+  }
+
+  function releaseSourceBackendAllowlist(source, token) {
+    const name = String(source || '').trim();
+    const current = sourceAllowlists.get(name);
+    if (!current || !token || current.token !== token) return false;
+    sourceAllowlists.delete(name);
+    return true;
+  }
+
   function getSourceBackendAllowlist(source) {
-    const set = sourceAllowlists.get(String(source || '').trim());
-    return set ? [...set] : null;
+    const current = sourceAllowlists.get(String(source || '').trim());
+    return current ? [...current.keys] : null;
   }
 
   function removeSource(source) {
@@ -903,7 +942,16 @@ export function createBackendManager({ files = () => null, store = null, now = (
             }
             if (r.realFail) touched = true;
           }
-          if (touched) b.abandonedFailures = (b.abandonedFailures || 0) + 1;
+          if (touched) {
+            b.abandonedFailures = (b.abandonedFailures || 0) + 1;
+            if (trace.platform) {
+              if (!b.abandonedByPlatform || typeof b.abandonedByPlatform !== 'object') b.abandonedByPlatform = nullDict();
+              const platformName = String(trace.platform);
+              if (!isForbiddenKey(platformName)) {
+                b.abandonedByPlatform[platformName] = (Number(b.abandonedByPlatform[platformName]) || 0) + 1;
+              }
+            }
+          }
         } else {
           const hadOk = recs.some((r) => r.ok);
           if (!hadRealFail && hadOk) {
@@ -950,15 +998,46 @@ export function createBackendManager({ files = () => null, store = null, now = (
     const allowlist = sourceAllowlists.get(name);
     if (allowlist) {
       const resolvedKey = resolveBackendKey(rt, rawKey);
-      if (!allowlist.has(resolvedKey)) {
+      if (!allowlist.keys.has(resolvedKey)) {
         // 本次评测临时 allowlist 未选中的后端：快速失败、不联网、不写任何运行统计/策略/自动跳过
         const trace = givenTrace || traceForRequest(name) || null;
+        const nowAt = now();
+        const record = {
+          backendKey: resolvedKey,
+          method: verb,
+          url: typeof url === 'string' ? url : String(url == null ? '' : url),
+          startedAt: nowAt,
+          finishedAt: nowAt,
+          durationMs: 0,
+          status: 0,
+          ok: false,
+          realFail: false,
+          timeout: false,
+          blocked: true,
+          notSelected: true,
+          finished: true,
+          isProbe: false,
+          autoSkipProbe: false,
+          autoSkipped: false,
+          attributed: false,
+          error: 'backend not selected',
+          body: '',
+          preview: '',
+          previewTruncated: false,
+        };
+        if (trace) {
+          trace.sawRequest = true;
+          if (traceRecord !== false) {
+            trace.requests.push(record);
+            if (trace.requests.length > MAX_TRACE_REQUESTS) trace.requests.splice(0, trace.requests.length - MAX_TRACE_REQUESTS);
+          }
+        }
         const resp = makeResp(503);
         const err = fastFailError('backend not selected', 'BACKEND_NOT_SELECTED', resolvedKey);
         err.notSelected = true;
         return {
           action: 'block', backendKey: resolvedKey, policy: basePolicy(),
-          error: err, resp, record: null, runtime: null, sourceRuntime: rt,
+          error: err, resp, record, runtime: null, sourceRuntime: rt,
           trace, routeCell: null, notSelected: true,
         };
       }
@@ -992,6 +1071,8 @@ export function createBackendManager({ files = () => null, store = null, now = (
       attributed: false,
       error: '',
       body: '',
+      preview: '',
+      previewTruncated: false,
     };
     let routeCell = null;
     if (trace) {
@@ -1166,6 +1247,8 @@ export function createBackendManager({ files = () => null, store = null, now = (
     if (outcome.body !== undefined) {
       const text = String(outcome.body == null ? '' : outcome.body);
       record.body = text.length > MAX_RESPONSE_BODY ? text.slice(0, MAX_RESPONSE_BODY) : text;
+      record.preview = text.slice(0, MAX_TRACE_PREVIEW_CHARS);
+      record.previewTruncated = text.length > MAX_TRACE_PREVIEW_CHARS;
     }
     if (plan.trace && plan.trace.abandoned) {
       // 超时/放弃后迟到的 HTTP 完成：只记 late，不污染 ok/fail/路由/冷却统计
@@ -1208,6 +1291,66 @@ export function createBackendManager({ files = () => null, store = null, now = (
     pumpBackend(b);
   }
 
+  function summarizeTrace(trace) {
+    if (!trace) return [];
+    const platform = String(trace.platform || '');
+    const quality = String(trace.quality || 'default');
+    const list = Array.isArray(trace.requests) ? trace.requests.slice(-MAX_BACKEND_TRACE_ENTRIES) : [];
+    const current = now();
+    return list.map((r) => {
+      const key = String(r.backendKey || '');
+      const { host, path } = splitBackendKey(key);
+      let status = 'pending';
+      let label = '未完成';
+      if (r.notSelected) {
+        status = 'not-selected'; label = '未选中';
+      } else if (r.blocked) {
+        const errText = String(r.error || '');
+        if (/auto skipped/i.test(errText)) { status = 'auto-skipped'; label = '自动跳过'; }
+        else if (/disabled/i.test(errText)) { status = 'disabled'; label = '已禁用'; }
+        else if (/cooling/i.test(errText)) { status = 'cooling'; label = '冷却中'; }
+        else { status = 'blocked'; label = '已阻断'; }
+      } else if (r.late) {
+        status = 'late'; label = '迟到完成';
+      } else if (!r.finished) {
+        if (trace.abandoned || r.abandoned) { status = 'timeout'; label = '超时放弃'; }
+        else { status = 'pending'; label = '未完成'; }
+      } else if (r.ok) {
+        if (r.attributed) { status = 'ok'; label = '成功'; }
+        else if (trace.abandoned) { status = 'unattributed'; label = '未产出（已放弃）'; }
+        else { status = 'unattributed'; label = '未产出/未归因'; }
+      } else if (r.timeout) {
+        status = 'timeout'; label = '超时';
+      } else {
+        status = 'failed'; label = '失败';
+      }
+      const durationMs = r.finished
+        ? Math.max(0, Number(r.durationMs) || 0)
+        : Math.max(0, current - (Number(r.startedAt) || current));
+      const noHttp = Boolean(r.blocked || r.notSelected);
+      return {
+        backendKey: key,
+        key,
+        host,
+        path,
+        method: r.method || 'GET',
+        url: String(r.url || '').slice(0, 512),
+        status,
+        label,
+        statusCode: noHttp ? 0 : (Number(r.status) || 0),
+        durationMs: Math.round(durationMs),
+        error: String(r.error || '').slice(0, 240),
+        responsePreview: String(r.preview || '').slice(0, MAX_TRACE_PREVIEW_CHARS),
+        responseTruncated: Boolean(r.previewTruncated),
+        route: { platform, quality },
+        phase: r.phase || '',
+        blocked: Boolean(r.blocked),
+        notSelected: Boolean(r.notSelected),
+        autoSkipped: Boolean(r.autoSkipped),
+      };
+    });
+  }
+
   return {
     // 查询/管理
     listSource,
@@ -1222,12 +1365,15 @@ export function createBackendManager({ files = () => null, store = null, now = (
     clearRuntime,
     setSourceBackendAllowlist,
     getSourceBackendAllowlist,
+    acquireSourceBackendAllowlist,
+    releaseSourceBackendAllowlist,
     // 运行时
     currentTrace,
     withTrace,
     traceForRequest,
     beginTrace,
     finishTrace,
+    summarizeTrace,
     beginRequest,
     scheduleRequest,
     finishHttp,
