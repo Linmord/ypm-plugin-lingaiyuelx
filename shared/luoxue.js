@@ -2306,6 +2306,33 @@ function routeCapability(health, script, source, requestedQuality) {
   };
 }
 
+/** 判断音源在当前平台是否属于「尚未检查/无 cell」的待检查状态（与已检查失败/超时区分）。 */
+function pendingSourceInfo(health, script, source) {
+  const record = health && health.sources ? health.sources[script.name] : null;
+  if (!record) return { pending: true, state: 'pending', reason: '尚未检查（无平台档位记录）' };
+  if (record.hash && script.hash && record.hash !== script.hash) {
+    return { pending: true, state: 'pending', reason: '音源脚本已更新，等待重新检测' };
+  }
+  if (record.status === 'removed') return { pending: false, state: 'removed', reason: record.error || '音源已移除' };
+  if (record.manualDisabled === true) return { pending: false, state: 'disabled', reason: '已在控制台手动禁用' };
+  if (record.enabled === false) {
+    return { pending: false, state: 'disabled', reason: record.error || '控制台评估无可用平台档位，已禁用' };
+  }
+  const route = record.routes && record.routes[source];
+  const cells = route && route.qualities && typeof route.qualities === 'object' ? route.qualities : null;
+  const hasCheckedCell = Boolean(cells && Object.values(cells).some((cell) => cell && typeof cell === 'object'));
+  if (!hasCheckedCell) return { pending: true, state: 'pending', reason: '尚未检查（无平台档位记录）' };
+  return { pending: false, state: '', reason: '' };
+}
+
+function pendingCandidateEntry(script, source, requestedQuality, info) {
+  return {
+    script,
+    type: pickQuality(script.qualities?.[source], requestedQuality),
+    cap: { state: 'pending', usable: true, unknown: true, reason: (info && info.reason) || '尚未检查' },
+  };
+}
+
 function routeTableRows(health, source, requestedQuality) {
   const table = health && health.routeTable;
   if (!table || typeof table !== 'object') return null;
@@ -2342,6 +2369,7 @@ function collectSequentialCandidates(scripts, health, source, requestedQuality) 
   const primary = [];
   const aggregate = [];
   const skipped = [];
+  const pending = [];
   const eligible = new Map();
   for (const script of scripts) {
     if (!script || script.managed) continue;
@@ -2383,14 +2411,24 @@ function collectSequentialCandidates(scripts, health, source, requestedQuality) 
     }
     for (const [name, script] of eligible) {
       if (used.has(name)) continue;
+      if (script.blockedBy && script.blockedBy.length > 0) {
+        skipped.push({ name, state: 'blocked', reason: '内嵌子源已禁用' });
+        continue;
+      }
+      const pendingInfo = pendingSourceInfo(health, script, source);
+      if (pendingInfo.pending) {
+        skipped.push({ name, state: 'pending', reason: pendingInfo.reason || '尚未检查（待自动检查完成）' });
+        pending.push(pendingCandidateEntry(script, source, requestedQuality, pendingInfo));
+        continue;
+      }
       const cap = routeCapability(health, script, source, requestedQuality);
       skipped.push({
         name,
         state: cap.state || 'unavailable',
-        reason: cap.reason || '路由表未收录（当前平台×档位不可用或未证实）',
+        reason: cap.reason || '路由表未收录（已检查 ' + (cap.state || 'unavailable') + '，当前平台×档位不可用或未证实）',
       });
     }
-    return { runnable: [...primary, ...aggregate], skipped };
+    return { runnable: [...primary, ...aggregate], skipped, pending };
   }
 
   for (const script of scripts) {
@@ -2412,8 +2450,10 @@ function collectSequentialCandidates(scripts, health, source, requestedQuality) 
     };
     if (script.multiBackend) aggregate.push(entry);
     else primary.push(entry);
+    const pendingInfo = pendingSourceInfo(health, script, source);
+    if (pendingInfo.pending) pending.push(entry);
   }
-  return { runnable: [...primary, ...aggregate], skipped };
+  return { runnable: [...primary, ...aggregate], skipped, pending };
 }
 
 function collectPassedTiers(scripts, health, source) {
@@ -2980,6 +3020,9 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
       console.warn('[luoxue] 路由表跳过「' + item.name + '」(' + source + ' 128k): ' + item.reason);
     }
     const routedCount = groups.reduce((sum, group) => sum + group.entries.length, 0);
+    const pendingPlan = collectSequentialCandidates(scripts, health, source, requested);
+    const pendingEntries = (pendingPlan.pending || []).filter((entry) =>
+      !tried.has(entry.script.name + '\u0000' + entry.type));
     if (routedCount) {
       for (let i = 0; i < groups.length; i++) {
         const group = groups[i];
@@ -2999,15 +3042,40 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
         if (deadline - Date.now() < 1000) break;
         console.warn('[luoxue] 自动回落：' + group.label + '未命中' + (i + 1 < groups.length ? '，继续下一组' : ''));
       }
+      // 自动检查尚未跑完时，路由表只有已测 ok 的少数源；已测组全部未命中后，
+      // 再按用户顺序对尚未检查（pending，无 cell）的源兜底一次，已检查失败的源不重试。
+      if (pendingEntries.length) {
+        console.warn('[luoxue] 自动回落：' + pendingEntries.length + ' 个源尚未检查完成，按顺序兜底尝试（' +
+          pendingEntries.map((entry) => entry.script.name).join(' → ') + '）');
+        for (const entry of pendingEntries) {
+          if (deadline - Date.now() < 1000) break;
+          if (tried.has(entry.script.name + '\u0000' + entry.type)) continue;
+          const result = await attemptOne(entry, requested, '待检查源兜底', { acceptBelow: true });
+          if (result.status === 'hit') return finishResolve(result.hit, '待检查源兜底 · ' + qualityLabel(result.hit.type));
+        }
+        if (!lastErrorText) lastErrorText = '自动模式待检查源兜底尝试仍未命中';
+      }
     } else {
       // 没有任何 ok 路由（从未在控制台检查、或路由表未收录该平台）时不要空手返回：
-      // 按用户顺序逐个尝试已加载音源，自动档接受实际可达档位。健康表传 null 表示不按路由过滤。
+      // 按用户顺序逐个尝试已加载音源，自动档接受实际可达档位。健康表传 null 表示不按路由过滤；
+      // 存在 pending 源时只保留待检查源与仍可用的路由能力，已检查失败的源不重试。
       const fallbackPlan = collectSequentialCandidates(scripts, null, source, requested);
-      if (fallbackPlan.runnable.length) {
+      const fallbackEntries = pendingEntries.length
+        ? fallbackPlan.runnable.filter((entry) => {
+            const info = pendingSourceInfo(health, entry.script, source);
+            if (info.pending) return true;
+            return routeCapability(health, entry.script, source, requested).usable;
+          })
+        : fallbackPlan.runnable;
+      if (fallbackEntries.length) {
         console.warn('[luoxue] 自动模式无可用路由（' + (health ? '路由表未收录该平台' : '尚未检查音源') +
-          '），回落按用户顺序尝试 ' + fallbackPlan.runnable.length + ' 个音源（' +
-          fallbackPlan.runnable.map((entry) => entry.script.name).join(' → ') + '）');
-        for (const entry of fallbackPlan.runnable) {
+          '），回落按用户顺序尝试 ' + fallbackEntries.length + ' 个音源（' +
+          fallbackEntries.map((entry) => entry.script.name).join(' → ') + '）');
+        if (pendingEntries.length) {
+          console.warn('[luoxue] 自动回落：' + pendingEntries.length + ' 个源尚未检查完成，按顺序兜底尝试（' +
+            pendingEntries.map((entry) => entry.script.name).join(' → ') + '）');
+        }
+        for (const entry of fallbackEntries) {
           if (deadline - Date.now() < 1000) break;
           if (tried.has(entry.script.name + '\u0000' + entry.type)) continue;
           const result = await attemptOne(entry, requested, '无路由顺序尝试', { acceptBelow: true });
@@ -3040,7 +3108,21 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
       return finishResolve(result.hit, '固定 ' + qualityLabel(requested) + ' 不降级');
     }
   }
-  if (!plan.runnable.length) {
+  const runnableNames = new Set(plan.runnable.map((entry) => entry.script.name));
+  const pendingFallback = (plan.pending || []).filter((entry) => !runnableNames.has(entry.script.name));
+  const pendingToTry = pendingFallback.filter((entry) => !tried.has(entry.script.name + '\u0000' + entry.type));
+  if (pendingToTry.length) {
+    console.warn('[luoxue] 固定档位路由表未完成：' + pendingToTry.length +
+      ' 个源尚未检查完成，按顺序兜底尝试（仍校验实际档位）：' +
+      pendingToTry.map((entry) => entry.script.name).join(' → '));
+    for (const entry of pendingToTry) {
+      if (deadline - Date.now() < 1000) break;
+      if (tried.has(entry.script.name + '\u0000' + entry.type)) continue;
+      const result = await attemptOne(entry, requested, '待检查源兜底');
+      if (result.status === 'hit') return finishResolve(result.hit, '待检查源兜底 · ' + qualityLabel(requested));
+    }
+    if (!lastErrorText) lastErrorText = '固定档位待检查源兜底仍未达标';
+  } else if (!plan.runnable.length) {
     // 固定档同样不能因路由表为空直接空手：顺序尝试全部音源，但仍按实际档位校验，不降级语义不变
     const fallbackPlan = collectSequentialCandidates(scripts, null, source, routeTier);
     if (fallbackPlan.runnable.length) {
@@ -3185,9 +3267,36 @@ function pickAutoCheckJob(entries) {
   return null;
 }
 
+function autoCheckableEntries() {
+  return sortedLoaded().filter((entry) => entry && !entry.managed && entry.handler);
+}
+
+function countPendingAutoCheck(entries) {
+  const health = readHealth();
+  const now = Date.now();
+  let count = 0;
+  for (const entry of entries) {
+    if (!entry || entry.managed || !entry.handler) continue;
+    if (entry.blockedBy && entry.blockedBy.length) continue;
+    const record = health && health.sources ? health.sources[entry.name] : null;
+    if (record && record.manualDisabled === true) continue;
+    const hashMatch = !record || !record.hash || record.hash === entry.hash;
+    for (const platform of (entry.sources || []).filter((name) => name === 'wy' || name === 'tx')) {
+      for (const quality of CORE_QUALITIES) {
+        const cell = hashMatch && record && record.routes && record.routes[platform] && record.routes[platform].qualities
+          ? record.routes[platform].qualities[quality]
+          : null;
+        if (!cell || now - (Number(cell.checkedAt) || 0) > AUTO_CHECK_TTL_MS) count++;
+      }
+    }
+  }
+  return count;
+}
+
 async function runAutoCheckJob({ entry, platform, quality }) {
   const startedAt = Date.now();
   const sample = AUTO_SAMPLES[platform];
+  console.warn('[luoxue][auto] 开始检查「' + entry.name + '」(' + platform + ' ' + qualityLabel(quality) + ')');
   const pickedType = pickQuality(entry.qualities && entry.qualities[platform], quality);
   const failCell = (state, reason, extra = {}) => ({
     ok: false,
@@ -3282,7 +3391,8 @@ async function runAutoCheckJob({ entry, platform, quality }) {
     elapsedMs: cell.elapsedMs,
   }];
   applyHealthCell(entry, platform, quality, cell);
-  console.warn('[luoxue][auto] 检查「' + entry.name + '」(' + platform + ' ' + qualityLabel(quality) + '): ' + cell.state + (cell.reason ? '，' + cell.reason : ''));
+  console.warn('[luoxue][auto] 检查「' + entry.name + '」(' + platform + ' ' + qualityLabel(quality) + '): ' + cell.state +
+    (cell.reason ? '，' + cell.reason : '') + '，耗时 ' + cell.elapsedMs + 'ms');
 }
 
 const BOOTSTRAP_REPOS = [
@@ -3566,7 +3676,7 @@ async function bootstrapStep(state) {
   return true;
 }
 
-async function autoMaintenanceStep() {
+async function autoMaintenanceStep(stats = null) {
   const state = readAutoState();
   if (!state) return false;
   if (await bootstrapStep(state)) return true;
@@ -3582,7 +3692,7 @@ async function autoMaintenanceStep() {
     return true;
   }
   syncFromDisk();
-  const usableEntries = () => sortedLoaded().filter((entry) => entry && !entry.managed && entry.handler);
+  const usableEntries = autoCheckableEntries;
   let job = pickAutoCheckJob(usableEntries());
   if (!job && readSourceSelection().mode !== 'manual') {
     const saved = readSavedState();
@@ -3601,12 +3711,14 @@ async function autoMaintenanceStep() {
   }
   if (!job) return false;
   await runAutoCheckJob(job);
+  if (stats) stats.checked = (Number(stats.checked) || 0) + 1;
   return true;
 }
 
 async function autoMaintenanceLoop() {
   const sliceStart = Date.now();
   const savedAmbient = pushAmbientDeadline(AUTO_SLICE_MS + TIMEOUT + PREFLIGHT_TIMEOUT + 2000);
+  const stats = { checked: 0 };
   let progressed = false;
   let paused = false;
   try {
@@ -3616,13 +3728,20 @@ async function autoMaintenanceLoop() {
         await sleepMs(250);
         continue;
       }
-      const did = await autoMaintenanceStep();
+      const did = await autoMaintenanceStep(stats);
       if (!did) break;
       progressed = true;
       await sleepMs(AUTO_GAP_MS);
     }
   } finally {
     popAmbientDeadline(savedAmbient);
+    if (stats.checked > 0) {
+      try {
+        const remaining = countPendingAutoCheck(autoCheckableEntries());
+        console.warn('[luoxue][auto] 本轮检查汇总：完成 ' + stats.checked + ' 项，' +
+          (remaining > 0 ? '剩余待检查 ' + remaining + ' 项' : '已全部完成'));
+      } catch (_) { /* 汇总日志失败不影响维护 */ }
+    }
   }
   if (progressed || paused) setTimeout(() => kickAutoMaintenance(), 4000);
 }
