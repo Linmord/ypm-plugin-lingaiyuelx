@@ -381,3 +381,44 @@ test('固定档位：pending 兜底仍校验实际档位，低档音频不得命
   assert.equal(accepted.from, '待检查源B');
   assert.match(warnings(), /固定档位路由表未完成：1 个源尚未检查完成，按顺序兜底尝试（仍校验实际档位）/);
 });
+
+test('失败通知不递归：非 silent/liveContext 仅通知一次，suppressed 与 silent 不通知', async () => {
+  const resolveFailing = async (extra = {}) => {
+    resetState();
+    await importScript('失败源', makeSource('失败源', { reject: true }));
+    writeHealth({}, emptyRouteTable());
+    fetchImpl = async (url) => { throw new Error('unexpected fetch ' + String(url)); };
+    return await resolveUrlWithId({
+      musicInfo: { id: '4001', name: '测试歌', singer: '测试歌手', source: 'tx', duration: 200 },
+      source: 'tx', quality: '320k', mode: 'auto_best',
+      notice: { trackId: 'tx:1001' },
+      deadline: Date.now() + 10000,
+      ...extra,
+    });
+  };
+
+  // suppressFailureNotice=false 且 liveContext=true：不得栈溢出/无限递归，且只 toast 一次
+  const hit = await resolveFailing();
+  assert.equal(hit, null);
+  assert.equal(toasts.length, 1, '失败通知只应触发一次 toast');
+  assert.match(toasts[0], /无可用音源/);
+
+  // suppressFailureNotice=true：不通知
+  const suppressedHit = await resolveFailing({ suppressFailureNotice: true });
+  assert.equal(suppressedHit, null);
+  assert.equal(toasts.length, 0, 'suppressFailureNotice=true 不通知');
+
+  // notice.silent=true：不通知
+  resetState();
+  await importScript('失败源', makeSource('失败源', { reject: true }));
+  writeHealth({}, emptyRouteTable());
+  fetchImpl = async (url) => { throw new Error('unexpected fetch ' + String(url)); };
+  const silentHit = await resolveUrlWithId({
+    musicInfo: { id: '4002', name: '测试歌', singer: '测试歌手', source: 'tx', duration: 200 },
+    source: 'tx', quality: '320k', mode: 'auto_best',
+    notice: { trackId: 'tx:1001', silent: true },
+    deadline: Date.now() + 10000,
+  });
+  assert.equal(silentHit, null);
+  assert.equal(toasts.length, 0, 'silent 通知不触发 toast');
+});

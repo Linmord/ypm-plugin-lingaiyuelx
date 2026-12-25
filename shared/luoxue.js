@@ -2825,7 +2825,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   const liveContext = typeof live === 'boolean' ? live : (notice ? await noticeIsLive(notice) : true);
   const notifyFailure = async (reason) => {
     if (suppressFailureNotice || !liveContext) return;
-    await notifyFailure( reason);
+    await notifyFinalFailure(notice, reason);
   };
   const resolveStartedAt = startedAt || Date.now();
   let deadline = Number.isFinite(globalDeadline) ? globalDeadline : resolveStartedAt + (playerRuntime ? PLAYER_RESOLVE_BUDGET : RESOLVE_BUDGET);
