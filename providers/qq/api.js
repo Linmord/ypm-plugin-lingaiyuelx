@@ -10,6 +10,7 @@ import { detectTrialUrl } from '../../shared/audio-probe.js';
 import { remainingMs } from '../../shared/deadline.js';
 import { cleanErrorText } from '../../shared/error-text.js';
 import { credGet } from '../../shared/credential-store.js';
+import { markQQSignInInvalid } from './login.js';
 // 显式导出，便于宿主安装前静态识别能力。
 export { account, signIn, signOut, clearAll, accounts_, switchAccount, removeAccount, verifyAccounts } from './login.js';
 
@@ -58,7 +59,11 @@ function currentCredential() {
   return session();
 }
 
-const signedIn = () => Boolean(currentCredential().musickey);
+const signedIn = () => {
+  const saved = accountStore.current('qq');
+  if (saved?.invalid) return false;
+  return Boolean(currentCredential().musickey);
+};
 const specialDir = (id) => Number(id) >= 201 && Number(id) <= 206;
 const mapTracks = (items) => model.list(items).map(model.track).filter((item) => item.id);
 const mapAlbums = (items) => model.list(items).map(model.album).filter((item) => item.id);
@@ -66,6 +71,7 @@ const mapArtists = (items) => model.list(items).map(model.artist).filter((item) 
 const mapPlaylists = (items) => model.list(items).map((item) => model.playlist(item)).filter((item) => item.id);
 async function quiet(promise, label) {
   try { return await promise; } catch (error) {
+    if (error?.code === 'signIn') markQQSignInInvalid(error);
     console.warn(`[qq] ${label}: ${error?.message || error}`);
     return null;
   }
@@ -221,6 +227,7 @@ export async function artist({ id }) {
       const v = st?.map_singer_status?.[id];
       if (typeof v === 'number') info.following = v === 1;
     } catch (e) {
+      if (e?.code === 'signIn') markQQSignInInvalid(e);
       console.warn('[qq] 读取歌手关注状态失败：' + cleanErrorText(e));
     }
   }
@@ -743,7 +750,8 @@ export async function playlist({ id }) {
   if (signedIn()) {
     try {
       createdMatch = findCreatedPlaylist(await fetchCreatedPlaylists(currentCredential()), raw);
-    } catch (_) {
+    } catch (e) {
+      if (e?.code === 'signIn') markQQSignInInvalid(e);
       // 自建列表拉取失败时保守判非自建，写入口还有 GetPlaylistByUin 二次白名单。
     }
   }
@@ -1085,7 +1093,11 @@ export async function saveAlbum({ id: value, on } = {}) {
       const candidate = meta?.albumID ?? meta?.albumId ?? meta?.id ?? meta?.album_id;
       const num = Number(candidate);
       if (Number.isSafeInteger(num) && num > 0) albumId = num;
-    } catch (e) { detailError = e; }
+    } catch (e) {
+      // 主动操作遇到登录失效时保留 signIn 错误交给宿主提示，同时标记当前账号失效。
+      if (e?.code === 'signIn') { markQQSignInInvalid(e); throw e; }
+      detailError = e;
+    }
   }
   if (albumId == null || !Number.isSafeInteger(albumId) || albumId <= 0) {
     fail('unavailable', detailError ? `QQ 音乐专辑信息获取失败（mid=${String(rawId).slice(0, 20)}）：${String(detailError.message || '').slice(0, 120)}` : 'QQ 音乐未返回有效的专辑编号，请稍后重试');
@@ -1147,11 +1159,13 @@ export async function followArtist({ id: value, on } = {}) {
   if (/^\d+$/.test(mid)) {
     try {
       const info = await cgi('music.UnifiedHomepage.UnifiedHomepageSrv', 'GetHomepageHeader', { SingerMid: mid }, { session: credential, platform: 'android' }).catch((e) => {
+        if (e?.code === 'signIn') markQQSignInInvalid(e);
         console.warn('[qq] 查询歌手 MID 失败，使用原始 ID：' + cleanErrorText(e));
         return null;
       });
       if (info?.SingerMid) mid = String(info.SingerMid);
     } catch (e) {
+      if (e?.code === 'signIn') markQQSignInInvalid(e);
       console.warn('[qq] 处理歌手 MID 失败：' + cleanErrorText(e));
     }
   }
@@ -1507,6 +1521,9 @@ let lastQQReport = { mid: '', at: 0 };
 // QQ 播放上报：开始播放时记一次（PlayRecentlyWrite），与读侧 PlayRecentlyRead 同一份云端记录。
 async function reportQQPlay(midValue) {
   try {
+    // 当前账号已标记失效：后台播放上报直接跳过，避免每首歌重复请求/日志/提示；
+    // 重新登录清除 invalid 后自动恢复。
+    if (accountStore.current('qq')?.invalid) return;
     const credential = currentCredential();
     if (!credential?.musickey) return;
     const mid = String(midValue || '').trim();
@@ -1516,6 +1533,7 @@ async function reportQQPlay(midValue) {
     let numId = qqNumericIdCache.get(mid);
     if (!numId) {
       const song = await songDetail(mid).catch((e) => {
+        if (e?.code === 'signIn') markQQSignInInvalid(e);
         console.warn('[qq] 播放上报查询歌曲 ID 失败：' + cleanErrorText(e));
         return null;
       });
@@ -1526,6 +1544,7 @@ async function reportQQPlay(midValue) {
     lastQQReport = { mid, at: now };
     await cgi('music.musicasset.PlayRecentlyWrite', 'ReportPlayRecentlyInfo', { data: [{ id: String(numId), type: 2, lastTime: Math.floor(now / 1000), listenCnt: 1, auxillaryID: mid }] }, { session: credential });
   } catch (e) {
+    if (e?.code === 'signIn') markQQSignInInvalid(e);
     console.warn('[qq] 播放上报失败：' + cleanErrorText(e));
   }
 }
@@ -1553,6 +1572,7 @@ export async function profile() {
   const user = { id: String(saved.id || credential.uin), name: saved.name || t('QQ音乐用户'), imageUrl: saved.imageUrl || '' };
   const euin = String(credential.encryptUin || credential.euin || '');
   const safe = (promise) => Promise.resolve(promise).then((value) => value || null).catch((e) => {
+    if (e?.code === 'signIn') markQQSignInInvalid(e);
     console.warn('[qq] 个人资料分段读取失败：' + cleanErrorText(e));
     return null;
   });
@@ -1634,7 +1654,8 @@ async function homeChartCard(item) {
   try {
     const detail = await fetchTopDetail(numeric(String(item?.topId ?? item?.id ?? "")), 3);
     return detail.tracks.length ? { ...base, tracks: detail.tracks.slice(0, 3) } : base;
-  } catch (_) {
+  } catch (e) {
+    if (e?.code === 'signIn') markQQSignInInvalid(e);
     return base;
   }
 }
@@ -2027,7 +2048,8 @@ export async function detail(value, options = {}) {
       artist: names.join(' / '),
       duration: Math.round((song.interval || 0)),
     };
-  } catch (_) {
+  } catch (e) {
+    if (e?.code === 'signIn') markQQSignInInvalid(e);
     return null;
   }
 }
