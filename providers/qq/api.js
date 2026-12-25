@@ -14,17 +14,17 @@ import { credGet } from '../../shared/credential-store.js';
 export { account, signIn, signOut, clearAll, accounts_, switchAccount, removeAccount, verifyAccounts } from './login.js';
 
 /**
- * 歌单一次最多载入多少首：与网易云一致设为 10000，超过直接拒绝载入。
+ * 歌单一次最多载入多少首：与网易云一致设为 10000，超过时载入前 10000 首并标 truncated，
+ * trackCount 仍显示真实总数，禁止拖拽排序以免只提交前 10000 首打乱远端顺序。
  * 旧宿主（mygo 3.2.0 之前）一次给 1240 首 / 575 KB 会渲染到内存耗尽闪退；
  * 新宿主实测 5000 首约 0.3 s 正常，但超出 10000 首有 128 MB QuickJS OOM 风险，故设硬顶。
  */
 const PLAYLIST_MAX = 10000;
-const TOO_LONG_MESSAGE = '该歌单超过一万首，暂不支持一次载入，请拆分后再打开';
 const ORDER_PAGE_SIZE = 1000;
 const DISPLAY_PAGE_SIZE = 1000;
 const ORDER_MAX_PAGES = Math.ceil(PLAYLIST_MAX / ORDER_PAGE_SIZE) + 5;
 const DISPLAY_MAX_PAGES = Math.ceil(PLAYLIST_MAX / 500) + 10;
-const ORDER_TOO_LONG_KEY = '这个歌单共 {count} 首，仅展示前 10000 首，超出部分不支持拖拽排序以免打乱顺序';
+const ORDER_TOO_LONG_KEY = '这个歌单共 {count} 首，超过一万首暂不支持拖拽排序以免打乱顺序';
 const orderTooLong = (count) => t(ORDER_TOO_LONG_KEY, { count: Number(count) || PLAYLIST_MAX });
 /** 服务端 filtered_song / invalid_song 剔除的曲目数：数组取长度，仅接受非负整数，其余为 0。 */
 const filteredCount = (value) => {
@@ -414,7 +414,7 @@ async function aiDissInfoPlaylist(id, start = 0, size = 1000) {
 async function fetchPlaylistPages({
   id, dirId, credential, sameSession,
   limit = PLAYLIST_MAX, maxPages, pageSize = DISPLAY_PAGE_SIZE,
-  verifyOwner = false, cooldownOnRateLimit = false, mapRow = null, stopOnTooLong = false,
+  verifyOwner = false, cooldownOnRateLimit = false, mapRow = null,
   switchedMessage = 'QQ 音乐账号已切换，请重新操作',
   incompleteMessage = 'QQ 音乐没有返回完整的歌单曲目，无法排序',
   mismatchMessage = 'QQ 音乐返回的歌单与目标不一致',
@@ -483,12 +483,8 @@ async function fetchPlaylistPages({
         if (!verifyOwner) return { rows: [], total: 0, info };
         fail('unavailable', incompleteMessage);
       }
-      if (total > limit) {
-        // 展示路径首页发现超限即停（只发 1 次 CGI），交给 playlist() 统一抛 TOO_LONG_MESSAGE；
-        // 写路径仍保持 fail-closed 拒绝，绝不提交部分 v_songPair。
-        if (stopOnTooLong) return { rows: [], total, info, tooLong: true };
-        if (verifyOwner) fail('unsupported', orderTooLong(total));
-      }
+      // 展示路径超限不报错，仅拉满 limit 首；写路径 fail-closed 拒绝，绝不提交部分 v_songPair。
+      if (verifyOwner && total > limit) fail('unsupported', orderTooLong(total));
     } else if (pageTotal && Math.abs(pageTotal - total) > Math.max(50, total * 0.05)) {
       // 非首页总数大幅漂移（>5% 且 >50）说明拉取途中歌单被外部大幅改动，fail-closed。
       fail('unavailable', incompleteMessage);
@@ -531,15 +527,15 @@ async function fetchPlaylistPages({
   return { rows, total, info };
 }
 
-/** 登录态 CGI 展示分页：webPlaylist 失效时流式拉精简 track；首页超限即停等 playlist() 拒绝。 */
+/** 登录态 CGI 展示分页：webPlaylist 失效时流式拉满 min(total, PLAYLIST_MAX) 首精简 track。 */
 async function cgiPlaylist(id, sameSession = () => true) {
-  const { rows, total, info, tooLong } = await fetchPlaylistPages({
+  const { rows, total, info } = await fetchPlaylistPages({
     id, credential: currentCredential(), sameSession,
     limit: PLAYLIST_MAX, maxPages: DISPLAY_MAX_PAGES, pageSize: DISPLAY_PAGE_SIZE,
-    verifyOwner: false, cooldownOnRateLimit: true, mapRow: model.playlistTrack, stopOnTooLong: true,
+    verifyOwner: false, cooldownOnRateLimit: true, mapRow: model.playlistTrack,
     incompleteMessage: 'QQ 音乐未返回这个歌单',
   });
-  return { info, rows, total, slim: true, tooLong };
+  return { info, rows, total, slim: true };
 }
 
 async function fetchDailyPage(id, start, size) {
@@ -722,26 +718,22 @@ export async function playlist({ id }) {
     webError = e;
   }
   if (!sameSession()) fail('signIn', switchedMessage);
-  // 超过 10000 首直接拒绝载入，与网易云一致：网页版一旦给出超限总数就立即报错，不白拉分页。
-  if (Number(page?.total) > PLAYLIST_MAX) fail('unsupported', TOO_LONG_MESSAGE);
   // 公开歌单优先走网页版接口；网页版失败、返回空列表或条数不足时，
-  // 走登录态 CGI 分页拉取（大歌单网页接口常返回空列表；首页超限即停，只发 1 次请求）。
+  // 走登录态 CGI 分页拉满 min(total, PLAYLIST_MAX) 首（大歌单网页接口常返回空列表）。
   const expected = Math.min(page?.total || 0, PLAYLIST_MAX);
   if (!page || page.rows.length === 0 || page.rows.length < expected) {
     try {
       const fallback = await cgiPlaylist(playlistId, sameSession);
-      if (fallback.tooLong) fail('unsupported', TOO_LONG_MESSAGE);
       if (!page || fallback.rows.length > page.rows.length) page = fallback;
     } catch (e) {
-      if (e.code === 'signIn' || e.code === 'unsupported') throw e;
+      if (e.code === 'signIn') throw e;
       if (!page) throw webError?.code === 'signIn' ? webError : e;
     }
   }
   if (!sameSession()) fail('signIn', switchedMessage);
   if (!page) throw webError || fail('unavailable', 'QQ 音乐未返回这个歌单');
-  // 超限统一快速拒绝，绝不把前 10000 首当成完整歌单展示（截断展示会让宿主误放行拖拽排序）。
+  // 到上限就停，不再继续翻页：超 10000 首标 truncated 禁拖拽，trackCount 保留真实总数。
   const total = Number(page.total) || page.rows.length;
-  if (total > PLAYLIST_MAX) fail('unsupported', TOO_LONG_MESSAGE);
   const capped = page.rows.slice(0, PLAYLIST_MAX);
   const info = page.info || {};
   // 网页版 webPlaylist 的自建歌单顶层字段是 dirid:1 / owndir:0，且没有 creator.musicid；
@@ -767,11 +759,17 @@ export async function playlist({ id }) {
     fixed,
     saved: Number(info.accessed_byfav) === 1,
   });
-  // 服务端 filtered_song 会让可见条数比 total_song_num 少几条，属于正常过滤而非「展示截断」；
-  // 仅在异常短缺（>5% 且 >20 首）时标记 truncated 并禁拖拽；超过 10000 首已在前面直接拒绝载入。
-  const truncated = capped.length < total - Math.max(20, total * 0.05);
-  // CGI 分页已在每页流式产出精简 track；网页接口仍是原始行，此处才做全量 map。
-  const result = { ...base, tracks: page.slim ? capped : mapTracks(capped), trackCount: total || capped.length, truncated };
+  // 超过 PLAYLIST_MAX 一定标 truncated 禁拖拽；服务端 filtered_song 让可见条数少几条属正常过滤，
+  // 仅异常短缺（>5% 且 >20 首）才额外标 truncated。
+  const displayTarget = Math.min(total, PLAYLIST_MAX);
+  const truncated = total > PLAYLIST_MAX || capped.length < displayTarget - Math.max(20, displayTarget * 0.05);
+  // 所有歌单展示行统一用精简 playlistTrack，webPlaylist 一次给 10000 首也不会触发 128 MB OOM。
+  const result = {
+    ...base,
+    tracks: page.slim ? capped : capped.map(model.playlistTrack).filter(Boolean),
+    trackCount: total || capped.length,
+    truncated,
+  };
   if (!sameSession()) fail('signIn', switchedMessage);
   cacheSet(cacheKey, result);
   recordPlaylistOrder(raw, result);

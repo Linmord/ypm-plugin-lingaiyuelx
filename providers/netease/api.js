@@ -11,6 +11,11 @@ import * as accounts from "../../shared/accounts.js";
 import { createPodcasts, PODCASTS_PAGE, isPodcastPage, isPodcastPlaylist, isPodcastTrack } from "./podcasts.js";
 
 const PAGE = 50;
+// 歌单一次最多载入多少首：与 QQ 一致，超限只载入前 10000 首并标 truncated，禁拖拽排序防乱序。
+const NETEASE_PLAYLIST_MAX = 10000;
+const PLAYLIST_DETAIL_BUDGET_MS = 22000;
+const ORDER_TOO_LONG_KEY = '这个歌单共 {count} 首，超过一万首暂不支持拖拽排序以免打乱顺序';
+const orderTooLong = (count) => t(ORDER_TOO_LONG_KEY, { count: Number(count) || NETEASE_PLAYLIST_MAX });
 // 评论一页 20 条，和宿主评论页滚动加载的节奏一致。
 const COMMENT_PAGE = 20;
 const DAILY_PLAYLIST = /^daily-recommendations-\d{4}-\d{2}-\d{2}$/;
@@ -359,6 +364,49 @@ async function details(ids) {
   return result;
 }
 
+/**
+ * 歌单详情分批并发拉取（并发 4 批、软预算 22 秒）：按输入顺序返回与 ids 等长的数组。
+ * 单批失败或未及发起的批次留 { id, name: t("歌曲暂不可用"), unavailable: true } 兜底，
+ * 并在预算耗尽时标 incomplete，由 playlist() 标 truncated 防止半量拖拽。
+ */
+async function playlistDetails(ids, map = model.playlistTrack) {
+  if (!ids.length) return { tracks: [], incomplete: false };
+  const batches = [];
+  for (let i = 0; i < ids.length; i += 500) batches.push(ids.slice(i, i + 500).map(id));
+  const results = new Array(batches.length);
+  const started = Date.now();
+  let next = 0;
+  let incomplete = false;
+  const worker = async () => {
+    while (true) {
+      if (Date.now() - started > PLAYLIST_DETAIL_BUDGET_MS) { incomplete = true; break; }
+      const index = next++;
+      if (index >= batches.length) break;
+      const batch = batches[index];
+      let j;
+      try {
+        j = await api("/api/v3/song/detail", { c: JSON.stringify(batch.map((value) => ({ id: value }))) });
+      } catch (e) {
+        if (e?.code === "signIn") throw e;
+        incomplete = true;
+        results[index] = batch.map((value) => ({ id: value, name: t("歌曲暂不可用"), unavailable: true }));
+        continue;
+      }
+      const privileges = new Map((j.privileges || []).map((x) => [String(x.id), x]));
+      const songs = new Map((j.songs || []).map((x) => [String(x.id), map(x, privileges.get(String(x.id)))]));
+      results[index] = batch.map((value) => songs.get(value) || { id: value, name: t("歌曲暂不可用"), unavailable: true });
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, batches.length) }, worker));
+  const tracks = [];
+  for (let i = 0; i < batches.length; i++) {
+    const part = results[i] || batches[i].map((value) => ({ id: value, name: t("歌曲暂不可用"), unavailable: true }));
+    if (!results[i]) incomplete = true;
+    tracks.push(...part);
+  }
+  return { tracks, incomplete };
+}
+
 export async function album({ id: value }) {
   const albumId = id(value);
   const key = sessionKey(currentId());
@@ -469,15 +517,26 @@ export async function playlist({ id: value }) {
   const p = j.playlist;
   const entries = (p.trackIds || []).map((x) => ({ id: String(x.id), added: model.timestamp(x.at) }));
   const ids = entries.map((x) => x.id);
-  if (ids.length > 10000) fail("unsupported", "该歌单超过一万首，暂不支持一次载入，请拆分后再打开");
-  if (sessionKey(currentId()) === key) playlistOrders.set(`${key}:${playlistId}`, ids);
+  const truncatedByLimit = ids.length > NETEASE_PLAYLIST_MAX;
+  // 与 QQ 一致：超 1 万首只载入前 10000 首，trackCount 保留真实总数，标 truncated 禁拖拽。
+  const cappedEntries = truncatedByLimit ? entries.slice(0, NETEASE_PLAYLIST_MAX) : entries;
+  const cappedIds = cappedEntries.map((x) => x.id);
+  // 只给完整歌单记录可拖拽基线；截断歌单在 movePlaylistTrack 里直接拒绝，绝不放行部分重排。
+  if (!truncatedByLimit && sessionKey(currentId()) === key) playlistOrders.set(`${key}:${playlistId}`, ids);
   const privileges = new Map((j.privileges || []).map((x) => [String(x.id), x]));
-  const known = new Map((p.tracks || []).map((x) => [String(x.id), model.track(x, privileges.get(String(x.id)))]));
-  const missing = ids.filter((x) => !known.has(x));
-  for (const t of await details(missing)) known.set(t.id, t);
-  const added = new Map(entries.map((x) => [x.id, x.added]));
-  const tracks = ids.length ? ids.map((x) => attachAdded(known.get(x), added.get(x))) : [...known.values()];
-  return { ...model.playlist(p, currentId()), tracks, trackCount: p.trackCount ?? tracks.length };
+  const known = new Map((p.tracks || []).map((x) => [String(x.id), model.playlistTrack(x, privileges.get(String(x.id)))]));
+  // 只拉前 10000 首里缺失的详情，绝不请求被截断部分的 ID。
+  const missing = cappedIds.filter((x) => !known.has(x));
+  const { tracks: fetched, incomplete } = await playlistDetails(missing);
+  for (const item of fetched) known.set(item.id, item);
+  const added = new Map(cappedEntries.map((x) => [x.id, x.added]));
+  const tracks = cappedIds.length ? cappedIds.map((x) => attachAdded(known.get(x), added.get(x))) : [...known.values()];
+  return {
+    ...model.playlist(p, currentId()),
+    tracks,
+    trackCount: p.trackCount ?? entries.length,
+    truncated: truncatedByLimit || incomplete,
+  };
 }
 
 export async function savePlaylist({ id: value, on }) {
@@ -584,6 +643,8 @@ export async function movePlaylistTrack({ id: value, from, to } = {}) {
     const info = model.playlist(p, user.id);
     if (!info.mine || info.fixed) fail("unsupported", "这个歌单不支持排序");
     const ids = (p.trackIds || []).map((x) => String(x.id));
+    // 超 1 万首的歌单展示时被截断，禁止只提交部分曲目重排远端顺序。
+    if (ids.length > NETEASE_PLAYLIST_MAX) fail("unsupported", orderTooLong(p.trackCount ?? ids.length));
     // 远端顺序与打开歌单时（或队列中前一次拖拽后）不一致（别的客户端改过），拒绝覆盖。
     if (expected && (ids.length !== expected.length || ids.some((itemId, idx) => itemId !== expected[idx]))) {
       playlistOrders.delete(orderKey);

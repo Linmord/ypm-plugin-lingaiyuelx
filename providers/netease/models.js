@@ -41,6 +41,29 @@ export function track(x = {}, privilege = {}) {
   };
 }
 
+/**
+ * 歌单列表行专用精简 track：保留宿主渲染/菜单/播放/加入时间所需字段，
+ * 去掉 album.artists / images / released / kind / trackCount 与 artists[].imageUrl 等冗余，
+ * 使 1 万首歌单 JSON 体积控制在约 5 MB 内，避免 128 MB QuickJS 参数转换 OOM。
+ * added 由 api.js 的 attachAdded 在返回前附加，不影响宿主「加入时间」列。
+ */
+export function playlistTrack(x = {}, privilege = {}) {
+  const trackId = sid(x.id);
+  const al = x.al || x.album || {};
+  return {
+    id: trackId,
+    name: x.name || t("未知歌曲"),
+    artists: (x.ar || x.artists || []).map((a) => {
+      const artistId = sid(a.id);
+      return { id: artistId === "0" ? "" : artistId, name: a.name || t("未知歌手") };
+    }).filter((a) => a.id || a.name),
+    album: { id: sid(al.id), name: al.name || t("未知专辑"), imageUrl: image(al.picUrl || al.blurPicUrl) },
+    duration: x.dt ?? x.duration ?? 0,
+    url: `https://music.163.com/song?id=${trackId}`,
+    unavailable: playable(Number(privilege.st ?? x.privilege?.st ?? 0) < 0 || Boolean(x.noCopyrightRcmd)),
+  };
+}
+
 export function playlist(x = {}, userId = "") {
   const mine = Boolean(userId) && sid(x.creator?.userId || x.userId) === userId;
   return {

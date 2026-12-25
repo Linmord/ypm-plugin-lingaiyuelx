@@ -347,25 +347,23 @@ await runCase('并发两次 movePlaylistTrack 串行执行，第二次读取发�
   assert.deepEqual(allWrites[1].param.v_songPair.map((x) => x.songId), [100002, 100001, 100000]);
 });
 
-await runCase('超过 10000 首歌单快速拒绝载入（unsupported）与分页读取不全均拒绝写入', async () => {
+await runCase('超过 10000 首歌单只展示已返回曲目并标 truncated（禁拖拽）与分页读取不全均拒绝写入', async () => {
   reset(OWNER);
-  // 1) 网页版给出 total > 10000：立即抛 unsupported，与网易云一致，不拉取任何 CGI 分页。
+  // 1) 网页版给出 total > 10000：不抛错，展示已有曲目、trackCount 为真实总数、truncated 禁拖拽。
   const bigRows = makeRows(Array.from({ length: 300 }, (_, i) => 'm' + i));
   installRoutes({ rows: bigRows, total: 10001 });
   calls.length = 0;
-  await assert.rejects(
-    () => playlist({ id: PLAYLIST_ID }),
-    (e) => e.code === 'unsupported' && /该歌单超过一万首/.test(e.message),
-  );
-  assert.equal(calls.filter((c) => c.channel === 'cgi' && c.method === 'CgiGetDiss').length, 0, '超限不应拉 CGI 分页');
+  const opened = await playlist({ id: PLAYLIST_ID });
+  assert.equal(opened.tracks.length, 300);
+  assert.equal(opened.trackCount, 10001);
+  assert.equal(opened.truncated, true);
+  assert.ok(calls.filter((c) => c.channel === 'cgi' && c.method === 'CgiGetDiss').length <= 1, '网页版不足 10000 首时最多补拉一次 CGI，不翻整页');
   assert.equal(writes().length, 0);
 
-  // 1b) 无截断缓存但远端 total > 10000，写入口同样 fail-closed 拒绝（双保险）。
-  reset(OWNER);
-  installRoutes({ rows: bigRows, total: 10001 });
+  // 1b) 截断歌单调拖拽仍 fail-closed 拒绝（双保险）。
   await assert.rejects(
     () => movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 1 }),
-    (e) => e.code === 'unsupported' && /10000 首/.test(e.message) && /10001/.test(e.message),
+    (e) => e.code === 'unsupported' && /一万首/.test(e.message) && /10001/.test(e.message),
   );
   assert.equal(writes().length, 0);
 
@@ -502,7 +500,7 @@ await runCase('CgiGetDiss 报 500003 回退 uniform_get_Dissinfo 拉全量成功
   assert.equal(writes().length, 0, '回退仍失败时 fail-closed');
 });
 
-await runCase('webPlaylist 失效的 38770 首歌单：CGI 首页即拒绝载入，不翻后续页也不写缓存', async () => {
+await runCase('webPlaylist 失效的 38770 首歌单：展示前 10000 首并标 truncated，拖拽禁写', async () => {
   reset(OWNER);
   const HUGE_ID = '9129143173';
   const HUGE_TOTAL = 38770;
@@ -528,21 +526,19 @@ await runCase('webPlaylist 失效的 38770 首歌单：CGI 首页即拒绝载入
     return cgiResult({});
   };
   calls.length = 0;
-  await assert.rejects(
-    () => playlist({ id: HUGE_ID }),
-    (e) => e.code === 'unsupported' && /该歌单超过一万首/.test(e.message),
-  );
+  const opened = await playlist({ id: HUGE_ID });
+  assert.equal(opened.tracks.length, 10000, '38770 首歌单载入前 10000 首');
+  assert.equal(opened.trackCount, HUGE_TOTAL, 'trackCount 显示真实总数');
+  assert.equal(opened.truncated, true);
+  assert.ok(JSON.stringify(opened).length <= 5.5 * 1024 * 1024, '精简 track 整包 JSON 不超 5.5 MB');
   const diss = () => calls.filter((c) => c.channel === 'cgi' && (c.method === 'CgiGetDiss' || c.method === 'uniform_get_Dissinfo'));
-  assert.equal(diss().length, 1, '38770 首歌单只应发 1 次 CGI 首页请求，不翻后续 9 页');
+  assert.equal(diss().length, 10, '38770 首歌单分页拉满 10000 首即停，不再继续翻页');
   calls.length = 0;
-  await assert.rejects(
-    () => playlist({ id: HUGE_ID }),
-    (e) => e.code === 'unsupported' && /该歌单超过一万首/.test(e.message),
-  );
-  assert.equal(diss().length, 1, '拒绝时不得写入 playlistCache');
+  await playlist({ id: HUGE_ID });
+  assert.equal(diss().length, 0, '结果应写入 playlistCache，重复打开不重拉');
   await assert.rejects(
     () => movePlaylistTrack({ id: HUGE_ID, from: 0, to: 1 }),
-    (e) => e.code === 'unsupported' && /10000 首/.test(e.message) && /38770/.test(e.message),
+    (e) => e.code === 'unsupported' && /一万首/.test(e.message) && /38770/.test(e.message),
   );
   assert.equal(writes().length, 0, '超过 10000 首时禁止提交部分 v_songPair');
 });

@@ -631,7 +631,7 @@ await runCase('根路由集成：QQ 已登录、非自建歌单调 movePlaylistT
   assert.equal(calls.filter((c) => c.channel === 'write').length, 0);
 });
 
-await runCase('根路由集成：QQ 超一万首歌单 playlist() 保留 code=unsupported 提示，零 CGI 分页', async () => {
+await runCase('根路由集成：QQ 超一万首歌单 playlist() 展示前 10000 首并标 truncated，零 CGI 分页', async () => {
   reset('100');
   accounts.upsert('qq', {
     id: '100', name: 'q100', imageUrl: '',
@@ -646,11 +646,107 @@ await runCase('根路由集成：QQ 超一万首歌单 playlist() 保留 code=un
     }
     return { code: 0, req_0: { code: 0, data: {} } };
   };
+  const opened = await root.playlist({ id: 'qq:9129143173' });
+  assert.equal(opened.trackCount, 10001);
+  assert.equal(opened.truncated, true);
+  assert.equal(opened.tracks.length, 0);
+  assert.equal(calls.filter((c) => c.method === 'CgiGetDiss').length, 1, '网页版为空时仅补拉一次 CGI，不翻整页');
+});
+
+await runCase('网易云超一万首歌单：载入前 10000 首标 truncated，绝不拉超限详情且禁拖拽', async () => {
+  reset('100');
+  const TOTAL = 15000;
+  const requestedDetailIds = [];
+  const writes = [];
+  handler = async (call) => {
+    if (call.path === '/api/v6/playlist/detail') {
+      return {
+        playlist: {
+          id: 777, name: '网易云大歌单', trackCount: TOTAL, creator: { userId: 100 },
+          trackIds: Array.from({ length: TOTAL }, (_, i) => ({ id: i + 1, at: 1700000000000 + i })),
+        },
+        privileges: [],
+      };
+    }
+    if (call.path === '/api/v3/song/detail') {
+      const ids = (call.data.c ? JSON.parse(call.data.c) : []).map((x) => String(x.id));
+      requestedDetailIds.push(...ids);
+      return {
+        songs: ids.map((id) => ({
+          id, name: 'song-' + id,
+          ar: [{ id: 1, name: '歌手甲' }],
+          al: { id: 2, name: '专辑乙', picUrl: 'https://a.example/album.jpg' },
+          dt: 180000,
+        })),
+        privileges: [],
+      };
+    }
+    if (call.path === '/api/playlist/manipulate/tracks') { writes.push(call); return { code: 200 }; }
+    return { code: 200 };
+  };
+  const opened = await playlist({ id: '777' });
+  assert.equal(opened.tracks.length, 10000);
+  assert.equal(opened.trackCount, TOTAL);
+  assert.equal(opened.truncated, true);
+  assert.equal(opened.tracks[0].id, '1');
+  assert.equal(opened.tracks[9999].id, '10000');
+  assert.ok(opened.tracks[0].added, '保留加入时间 added');
+  assert.ok(requestedDetailIds.every((x) => Number(x) <= 10000), '绝不请求第 10001～15000 首详情');
+  const bytes = JSON.stringify(opened).length;
+  assert.ok(bytes <= 6 * 1024 * 1024, '1 万首歌单整包 JSON 不超 6 MB，实际 ' + bytes);
+  assert.ok(bytes / 10000 <= 550, '平均每首不超 550 字节，实际 ' + (bytes / 10000).toFixed(1));
   await assert.rejects(
-    () => root.playlist({ id: 'qq:9129143173' }),
-    (e) => e.code === 'unsupported' && /该歌单超过一万首/.test(e.message),
+    () => root.movePlaylistTrack({ id: 'netease:777', from: 0, to: 1 }),
+    (e) => e.code === 'unsupported' && /一万首/.test(e.message),
   );
-  assert.equal(calls.filter((c) => c.method === 'CgiGetDiss').length, 0, '超限不应拉 CGI 分页');
+  assert.equal(writes.length, 0, '超 1 万首歌单禁拖拽，0 远端写');
+});
+
+await runCase('网易云小歌单：added 与重复 trackId 按位置映射不变；并发详情结果顺序与请求一致', async () => {
+  reset('100');
+  const makeSong = (id) => ({
+    id, name: 'song-' + id,
+    ar: [{ id: 8, name: '歌手' }],
+    al: { id: 9, name: '专辑', picUrl: 'https://a.example/cover.jpg' },
+    dt: 200000,
+  });
+  // 50 首含 1 个重复 trackId（位置 10 重复位置 3）。
+  const ids50 = Array.from({ length: 50 }, (_, i) => (i === 10 ? 4 : i + 1));
+  // 1200 首分 3 批并发拉取，故意让后面的批次先返回以验证顺序。
+  const ids1200 = Array.from({ length: 1200 }, (_, i) => 10000 + i);
+  let currentIds = ids50;
+  handler = async (call) => {
+    if (call.path === '/api/v6/playlist/detail') {
+      return {
+        playlist: {
+          id: 888, name: '小歌单', trackCount: currentIds.length, creator: { userId: 100 },
+          trackIds: currentIds.map((id, i) => ({ id, at: 1700000000000 + i * 1000 })),
+        },
+        privileges: [],
+      };
+    }
+    if (call.path === '/api/v3/song/detail') {
+      const ids = (call.data.c ? JSON.parse(call.data.c) : []).map((x) => String(x.id));
+      // 越靠后的批次越先返回，验证并发结果严格按输入顺序归并。
+      await new Promise((r) => setTimeout(r, ids.length > 250 ? 5 : 20));
+      return { songs: ids.map(makeSong), privileges: [] };
+    }
+    return { code: 200 };
+  };
+  const small = await playlist({ id: '888' });
+  assert.equal(small.tracks.length, 50);
+  assert.equal(small.truncated, false);
+  assert.equal(small.trackCount, 50);
+  assert.equal(small.tracks[10].id, small.tracks[3].id, '重复 trackId 按位置映射，不去重');
+  assert.equal(small.tracks[10].added, new Date(1700000010000).toISOString(), 'added 按加入时间附加');
+  assert.equal(small.tracks[3].added, small.tracks[10].added, '同 ID 重复出现时与原实现一致按最后一次 added 附加');
+  assert.deepEqual(small.tracks.map((x) => x.id), ids50.map(String));
+
+  currentIds = ids1200;
+  const ordered = await playlist({ id: '888' });
+  assert.equal(ordered.tracks.length, 1200);
+  assert.equal(ordered.truncated, false);
+  assert.deepEqual(ordered.tracks.map((x) => x.id), ids1200.map(String), '并发详情结果顺序与请求 ID 一致');
 });
 
 after(() => {
