@@ -262,6 +262,56 @@ function makeWatchdogSource(name, url, platform = 'tx') {
   return source;
 }
 
+/** 按 (platform, quality) 路由到不同 URL 链的混淆多后端源，用于自动跳过按路由隔离测试 */
+function makeRoutedMultiSource(name, routes, platforms = ['wy', 'tx']) {
+  const routeExpr = Object.entries(routes).map(([key, urls]) => {
+    const [platform, quality] = key.split('|');
+    return `{ platform: ${lit(platform)}, quality: ${lit(quality)}, urls: [${urls.map((u) => lit(u)).join(', ')}] }`;
+  }).join(', ');
+  const sourceDecls = platforms.map((platform) =>
+    `_sources[${lit(platform)}] = { name: ${lit(platform)}, qualitys: [${lit('128k')}, ${lit('320k')}, ${lit('flac')}] };`
+  ).join('\n  ');
+  const source = `/* @name ${name} */
+(function () {
+  var _d = function (raw) { return String.fromCharCode.apply(null, raw.split(',').map(Number)); };
+  var _lx = globalThis[${lit('lx')}];
+  var _routes = [${routeExpr}];
+  _lx[${lit('on')}](${lit('request')}, function (payload) {
+    if (payload.action !== ${lit('musicUrl')}) return Promise.reject(new Error('unsupported'));
+    var platform = payload.source || '';
+    var quality = payload.info && payload.info.type || '';
+    var match = null;
+    for (var i = 0; i < _routes.length; i++) {
+      if (_routes[i].platform === platform && _routes[i].quality === quality) { match = _routes[i]; break; }
+    }
+    if (!match) return Promise.reject(new Error('no route'));
+    return new Promise(function (resolve, reject) {
+      var idx = 0;
+      var next = function (lastErr) {
+        if (idx >= match.urls.length) { reject(lastErr || new Error('all backends failed')); return; }
+        var target = match.urls[idx++];
+        _lx[${lit('request')}](target, { method: ${lit('GET')}, timeout: 1500 }, function (err, resp, body) {
+          if (!err && resp && resp.statusCode >= 200 && resp.statusCode < 300) {
+            var parsed = null;
+            try { parsed = JSON.parse(body || ''); } catch (e) { parsed = null; }
+            if (parsed && parsed.url) { resolve(parsed.url); return; }
+          }
+          next(err || new Error('backend ' + (resp && resp.statusCode)));
+        });
+      };
+      next(null);
+    });
+  });
+  var _sources = {};
+  ${sourceDecls}
+  _lx[${lit('send')}](${lit('inited')}, { status: true, sources: _sources });
+})();
+`;
+  assert.doesNotMatch(source, /globalThis\.lx|\.request\(/);
+  assert.doesNotMatch(source, /https?:\/\//);
+  return source;
+}
+
 async function callSource(name, platform = 'tx', quality = '320k') {
   const loaded = await getLoadedSources();
   const entry = loaded.find((item) => item.name === name);
@@ -551,7 +601,7 @@ test('边界：后端数量封顶 80 且超出归入 overflow；异常 URL 不�
   fetchImpl = async () => ({ status: 404, headers: new Map(), text: async () => 'no' });
   await importScript(name, makeBackendSource(name, many));
   // overflow 桶会承接超限后的所有请求，调高其阈值以观察全部 90 次真实尝试
-  setSourceBackendPolicy(name, 'overflow:other', { failureThreshold: 100, cooldownMs: 0 });
+  setSourceBackendPolicy(name, 'overflow:other', { failureThreshold: 100, cooldownMs: 0, autoSkip: false });
   await assert.rejects(callSource(name));
   assert.equal(fetchLog.length, 90, '隐藏在脚本里的后端都应被尝试');
   const listed = listSourceBackends(name);
@@ -939,4 +989,205 @@ test('看门狗不干扰正常快速 handler：短窗口下并发串行调用均
   } finally {
     setHandlerWatchdogMsForTest();
   }
+});
+
+
+test('自动跳过：动态多后端按路由跳过已失败后端，TTL/手动重置可重试，不影响其他路由/平台与已成功后端', async () => {
+  resetAll();
+  const name = '路由自动跳过源';
+  const bad = 'https://api.badroute.test/music/url';
+  const good = 'https://api.goodroute.test/music/url';
+  const cdn = 'https://cdn.example.test/route.flac';
+  let badHealthy = false;
+  let goodHealthy = true;
+  fetchImpl = async (url) => {
+    const target = String(url);
+    if (target === bad) {
+      if (badHealthy) return { status: 200, headers: new Map(), text: async () => JSON.stringify({ url: cdn + '-bad' }) };
+      return { status: 500, headers: new Map(), text: async () => 'bad' };
+    }
+    if (target === good) {
+      if (goodHealthy) return { status: 200, headers: new Map(), text: async () => JSON.stringify({ url: cdn }) };
+      return { status: 500, headers: new Map(), text: async () => 'good bad' };
+    }
+    throw new Error('unexpected ' + target);
+  };
+  await importScript(name, makeRoutedMultiSource(name, {
+    'wy|flac': [bad, good],
+    'wy|320k': [bad],
+    'tx|flac': [bad],
+  }, ['wy', 'tx']));
+  const badKey = 'api.badroute.test/music/url';
+  const goodKey = 'api.goodroute.test/music/url';
+  setSourceBackendPolicy(name, badKey, { autoSkipTtlMs: 55 });
+
+  const r1 = await callSource(name, 'wy', 'flac');
+  assert.equal(r1.url, cdn);
+  let badB = backendOf(name, badKey);
+  let goodB = backendOf(name, goodKey);
+  assert.equal(badB.routes.wy.flac.fail, 1);
+  assert.equal(badB.routes.wy.flac.ok, 0);
+  assert.equal(goodB.routes.wy.flac.ok, 1);
+
+  // 再次 wy·flac：坏后端自动跳过（不真实 fetch），成功后端接管
+  fetchLog = [];
+  const r2 = await callSource(name, 'wy', 'flac');
+  assert.equal(r2.url, cdn);
+  assert.deepEqual(fetchLog, [good], '已失败且从未成功的后端应被自动跳过');
+  badB = backendOf(name, badKey);
+  assert.equal(badB.autoSkipped, 1);
+  assert.equal(badB.blocked, 1);
+  assert.equal(badB.autoSkipping, true);
+  assert.ok(badB.autoSkipUntil > Date.now());
+  assert.equal(badB.routes.wy.flac.calls, 2);
+  assert.equal(badB.routes.wy.flac.fail, 1);
+
+  // 同后端其他档位 wy·320k 不受影响：首次仍真实请求失败，下一次才自动跳过
+  fetchLog = [];
+  await assert.rejects(callSource(name, 'wy', '320k'));
+  assert.deepEqual(fetchLog, [bad]);
+  assert.equal(backendOf(name, badKey).routes.wy['320k'].fail, 1);
+  fetchLog = [];
+  await assert.rejects(callSource(name, 'wy', '320k'));
+  assert.equal(fetchLog.length, 0, 'wy·320k 路由也应在失败后自动跳过');
+  assert.equal(backendOf(name, badKey).autoSkipped, 2);
+
+  // 其他平台 tx·flac 不受 wy 路由失败影响，首次仍真实请求
+  fetchLog = [];
+  await assert.rejects(callSource(name, 'tx', 'flac'));
+  assert.deepEqual(fetchLog, [bad]);
+
+  // TTL 到期后可重新试探一次：坏后端再次真实请求并失败，然后成功后端接管
+  await new Promise((resolve) => setTimeout(resolve, 65));
+  fetchLog = [];
+  const r3 = await callSource(name, 'wy', 'flac');
+  assert.equal(r3.url, cdn);
+  assert.deepEqual(fetchLog, [bad, good], '自动跳过 TTL 到期后应允许重新试探');
+  badB = backendOf(name, badKey);
+  assert.equal(badB.routes.wy.flac.fail, 2);
+  assert.equal(badB.routes.wy.flac.ok, 0);
+
+  // 失败后下一次又自动跳过
+  fetchLog = [];
+  const r4 = await callSource(name, 'wy', 'flac');
+  assert.equal(r4.url, cdn);
+  assert.deepEqual(fetchLog, [good]);
+
+  // 手动重置冷却/自动跳过：下一次立刻允许试探
+  resetSourceBackendCooldown(name, badKey);
+  fetchLog = [];
+  const r5 = await callSource(name, 'wy', 'flac');
+  assert.equal(r5.url, cdn);
+  assert.deepEqual(fetchLog, [bad, good], '手动 reset 后应允许立即试探');
+
+  // 有成功记录的后端（ok>0）之后即使失败也永不被自动跳过
+  goodHealthy = false;
+  fetchLog = [];
+  await assert.rejects(callSource(name, 'wy', 'flac'));
+  assert.deepEqual(fetchLog, [good], '坏后端仍跳过，成功过的后端失败后保留重试资格');
+  goodB = backendOf(name, goodKey);
+  assert.equal(goodB.routes.wy.flac.ok, 5);
+  assert.equal(goodB.routes.wy.flac.fail, 1);
+  goodHealthy = true;
+  fetchLog = [];
+  const r6 = await callSource(name, 'wy', 'flac');
+  assert.equal(r6.url, cdn);
+  assert.deepEqual(fetchLog, [good]);
+
+  // 策略开关 autoSkip=false 时不做自动跳过
+  setSourceBackendPolicy(name, badKey, { autoSkip: false });
+  fetchLog = [];
+  const r7 = await callSource(name, 'wy', 'flac');
+  assert.equal(r7.url, cdn);
+  assert.deepEqual(fetchLog, [bad, good], 'autoSkip=false 时应恢复真实请求');
+});
+
+test('自动跳过：单后端源不自动跳过（避免误伤唯一后端）', async () => {
+  resetAll();
+  const name = '单后端不跳过';
+  const url = 'https://api.single.test/music/url';
+  fetchImpl = async () => ({ status: 500, headers: new Map(), text: async () => 'fail' });
+  await importScript(name, makeBackendSource(name, [url]));
+  setSourceBackendPolicy(name, url, { autoSkipTtlMs: 55 });
+  await assert.rejects(callSource(name));
+  await assert.rejects(callSource(name));
+  assert.equal(fetchLog.length, 2, '单后端源两次都应真实请求');
+  const b = backendOf(name, 'api.single.test/music/url');
+  assert.equal(b.autoSkipped, 0);
+  assert.equal(b.coolingDown, false);
+  assert.equal(b.routes.tx['320k'].fail, 2);
+});
+
+test('超时 abandoned：迟到 fetch/settle 只记 late 不记 ok，失败路由可供后续自动跳过', async () => {
+  resetAll();
+  const name = '超时放弃归因源';
+  const slow = 'https://api.slowabandon.test/music/url';
+  const good = 'https://api.goodabandon.test/music/url';
+  const cdn = 'https://cdn.example.test/abandon.flac';
+  fetchImpl = async (url) => {
+    const target = String(url);
+    if (target === slow) {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return { status: 500, headers: new Map(), text: async () => 'slow fail' };
+    }
+    if (target === good) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return { status: 200, headers: new Map(), text: async () => JSON.stringify({ url: cdn }) };
+    }
+    throw new Error('unexpected ' + target);
+  };
+  await importScript(name, makeBackendSource(name, [slow, good]));
+  const loaded = await getLoadedSources();
+  const entry = loaded.find((item) => item.name === name);
+  const controller = new AbortController();
+  const pending = entry.request('wy', 'flac', { songmid: '1' }, { signal: controller.signal });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  controller.abort(new Error('音源取址超时'));
+  const lateResult = await pending;
+  assert.equal(lateResult.url, cdn, '迟到完成仍会结束旧调用，但不应算成功归因');
+  const slowKey = 'api.slowabandon.test/music/url';
+  const goodKey = 'api.goodabandon.test/music/url';
+  const slowB = backendOf(name, slowKey);
+  const goodB = backendOf(name, goodKey);
+  assert.equal(slowB.routes.wy.flac.fail, 1, 'abandon 时正在尝试的后端应记路由失败');
+  assert.equal(slowB.routes.wy.flac.ok, 0);
+  assert.equal(slowB.ok, 0);
+  assert.equal(slowB.fail, 1, '迟到的 HTTP 完成不应再次计 fail');
+  assert.ok(slowB.lateCompletions >= 1, '迟到完成只记 late');
+  assert.equal(goodB.ok, 0, '迟到链路不应产生 ok 归因');
+
+  // 下一次请求：slow 路由 ok=0/fail>=1 自动跳过，good 命中并成功
+  fetchLog = [];
+  const okResult = await entry.request('wy', 'flac', { songmid: '1' });
+  assert.equal(okResult.url, cdn);
+  assert.deepEqual(fetchLog, [good], 'abandon 记下的失败应触发后续自动跳过');
+  const slowB2 = backendOf(name, slowKey);
+  const goodB2 = backendOf(name, goodKey);
+  assert.equal(slowB2.autoSkipped, 1);
+  assert.equal(goodB2.routes.wy.flac.ok, 1);
+  assert.equal(goodB2.ok, 1);
+});
+
+test('动态多后端标记：getLoadedSources / listScripts 将运行态观察到 ≥2 后端视为多后端源', async () => {
+  resetAll();
+  const name = '动态标记源';
+  const urls = ['https://api.dyn1.test/music/url', 'https://api.dyn2.test/music/url'];
+  makeFetchMap({
+    [urls[0]]: { status: 500, body: 'no' },
+    [urls[1]]: { status: 200, body: JSON.stringify({ url: 'https://cdn.example.test/dyn.flac' }) },
+  });
+  await importScript(name, makeBackendSource(name, urls));
+  await callSource(name);
+  const loaded = await getLoadedSources();
+  const entry = loaded.find((item) => item.name === name);
+  assert.equal(entry.dynamicBackendCount, 2);
+  assert.equal(entry.dynamicMultiBackend, true);
+  assert.equal(entry.multiBackend, true);
+  assert.equal(entry.backendCount, 2);
+  assert.equal(entry.backendStatus().observedCount, 2);
+  assert.equal(typeof entry.request, 'function');
+  const listed = (await import('../shared/luoxue.js')).listScripts().find((item) => item.name === name);
+  assert.equal(listed.dynamicMultiBackend, true);
+  assert.equal(listed.dynamicBackendCount, 2);
+  assert.equal(listed.multiBackend, true);
 });

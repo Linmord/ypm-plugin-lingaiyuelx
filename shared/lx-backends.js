@@ -25,6 +25,8 @@ export const DEFAULT_POLICY = Object.freeze({
   timeoutMs: 0,
   maxConcurrent: 0,
   minIntervalMs: 0,
+  autoSkip: true,
+  autoSkipTtlMs: 10 * 60 * 1000,
 });
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -117,6 +119,8 @@ export function normalizePolicy(patch, base = DEFAULT_POLICY) {
     timeoutMs: clampInt(merged.timeoutMs, 0, 10 * 60 * 1000, 0),
     maxConcurrent: clampInt(merged.maxConcurrent, 0, 64, 0),
     minIntervalMs: clampInt(merged.minIntervalMs, 0, 60 * 1000, 0),
+    autoSkip: merged.autoSkip === false ? false : true,
+    autoSkipTtlMs: clampInt(merged.autoSkipTtlMs, 0, 24 * 60 * 60 * 1000, DEFAULT_POLICY.autoSkipTtlMs),
   };
 }
 
@@ -133,6 +137,9 @@ function emptyRuntime() {
     cooldownUntil: 0,
     cooldownCount: 0,
     halfOpenInFlight: false,
+    autoSkipped: 0,
+    lateCompletions: 0,
+    abandonedFailures: 0,
     totalMs: 0,
     completed: 0,
     avgMs: 0,
@@ -200,23 +207,52 @@ function ensureRoute(runtime, platform, quality) {
   }
   let qKey = q;
   if (!hasOwn(table, qKey) && Object.keys(table).length >= MAX_ROUTE_QUALITIES) qKey = 'other';
-  if (!hasOwn(table, qKey)) table[qKey] = { calls: 0, ok: 0, fail: 0, lastSeen: 0, lastSuccessAt: 0 };
+  if (!hasOwn(table, qKey)) {
+    table[qKey] = {
+      calls: 0, ok: 0, fail: 0, lastSeen: 0, lastSuccessAt: 0,
+      autoSkipUntil: 0, autoSkipProbeActive: false, autoSkipBypass: false,
+    };
+  }
   return table[qKey];
 }
 
-function cloneRoutes(routes) {
+function observedRuntimeBackendCount(rt) {
+  if (!rt || !rt.backends) return 0;
+  let count = 0;
+  for (const b of rt.backends.values()) {
+    if ((Number(b.calls) || 0) > 0 || Number(b.firstSeen) > 0 || Number(b.lastSeen) > 0) count++;
+  }
+  return count;
+}
+
+function clearAutoSkip(runtime) {
+  if (!runtime || !runtime.routes) return;
+  for (const table of Object.values(runtime.routes)) {
+    for (const cell of Object.values(table || {})) {
+      if (!cell || typeof cell !== 'object') continue;
+      cell.autoSkipUntil = 0;
+      cell.autoSkipProbeActive = false;
+      cell.autoSkipBypass = (Number(cell.fail) || 0) >= 1 && (Number(cell.ok) || 0) === 0;
+    }
+  }
+}
+
+function cloneRoutes(routes, current = Date.now()) {
   const out = nullDict();
   for (const [platform, table] of Object.entries(routes || {})) {
     if (isForbiddenKey(platform) || !table || typeof table !== 'object') continue;
     const qs = nullDict();
     for (const [quality, cell] of Object.entries(table)) {
       if (isForbiddenKey(quality) || !cell || typeof cell !== 'object') continue;
+      const until = Number(cell.autoSkipUntil) || 0;
       qs[quality] = {
         calls: cell.calls || 0,
         ok: cell.ok || 0,
         fail: cell.fail || 0,
         lastSeen: cell.lastSeen || 0,
         lastSuccessAt: cell.lastSuccessAt || 0,
+        autoSkipUntil: until,
+        autoSkipping: Boolean(until > current),
       };
     }
     out[platform] = qs;
@@ -360,6 +396,13 @@ export function createBackendManager({ files = () => null, store = null, now = (
     const pol = normalizePolicy(rawPolicy || {});
     const { host, path } = splitBackendKey(key);
     const current = now();
+    let autoSkipUntil = 0;
+    for (const table of Object.values(rt.routes || {})) {
+      for (const cell of Object.values(table || {})) {
+        const until = Number(cell && cell.autoSkipUntil) || 0;
+        if (until > current && until > autoSkipUntil) autoSkipUntil = until;
+      }
+    }
     return {
       key,
       backendKey: key,
@@ -387,9 +430,14 @@ export function createBackendManager({ files = () => null, store = null, now = (
       lastStatus: rt.lastStatus || 0,
       lastError: rt.lastError || '',
       consecutiveFailures: rt.consecutiveFailures || 0,
+      autoSkipped: rt.autoSkipped || 0,
+      autoSkipUntil,
+      autoSkipping: Boolean(autoSkipUntil > current),
+      lateCompletions: rt.lateCompletions || 0,
+      abandonedFailures: rt.abandonedFailures || 0,
       firstSeen: rt.firstSeen || 0,
       lastSeen: rt.lastSeen || 0,
-      routes: cloneRoutes(rt.routes),
+      routes: cloneRoutes(rt.routes, current),
     };
   }
 
@@ -426,6 +474,10 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return [...names].map((name) => listSource(name));
   }
 
+  function observedBackendCount(source) {
+    return observedRuntimeBackendCount(peekRuntime(String(source || '')));
+  }
+
   function setPolicy(source, backendKey, patch = {}) {
     const name = String(source || '').trim();
     const keyInput = String(backendKey || '').trim();
@@ -448,10 +500,14 @@ export function createBackendManager({ files = () => null, store = null, now = (
     if (Object.prototype.hasOwnProperty.call(persistent, 'enabled') && typeof persistent.enabled !== 'boolean') {
       throw new Error('enabled 必须是布尔值（true / false）');
     }
+    if (Object.prototype.hasOwnProperty.call(persistent, 'autoSkip') && typeof persistent.autoSkip !== 'boolean') {
+      throw new Error('autoSkip 必须是布尔值（true / false）');
+    }
     const hasPersistent = Object.keys(persistent).some((k) => (
       k === 'enabled' || k === 'priority' || k === 'preferred' || k === 'tier' ||
       k === 'failureThreshold' || k === 'cooldownMs' || k === 'timeoutMs' ||
-      k === 'maxConcurrent' || k === 'minIntervalMs'
+      k === 'maxConcurrent' || k === 'minIntervalMs' ||
+      k === 'autoSkip' || k === 'autoSkipTtlMs'
     ));
     const state = readPolicies();
     const next = {
@@ -496,6 +552,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
           b.consecutiveFailures = 0;
           b.cooldownUntil = 0;
           b.halfOpenInFlight = false;
+          clearAutoSkip(b);
         }
       }
     }
@@ -525,6 +582,9 @@ export function createBackendManager({ files = () => null, store = null, now = (
     b.firstSeen = 0;
     b.lastSeen = 0;
     b.consecutiveFailures = 0;
+    b.autoSkipped = 0;
+    b.lateCompletions = 0;
+    b.abandonedFailures = 0;
     b.routes = nullDict();
   }
 
@@ -552,12 +612,14 @@ export function createBackendManager({ files = () => null, store = null, now = (
         b.consecutiveFailures = 0;
         b.cooldownUntil = 0;
         b.halfOpenInFlight = false;
+        clearAutoSkip(b);
       }
     } else {
       for (const b of rt.backends.values()) {
         b.consecutiveFailures = 0;
         b.cooldownUntil = 0;
         b.halfOpenInFlight = false;
+        clearAutoSkip(b);
       }
     }
     return listSource(name);
@@ -664,12 +726,20 @@ export function createBackendManager({ files = () => null, store = null, now = (
       if (idx >= 0) rt.activeTraces.splice(idx, 1);
     }
     const resultUrl = typeof outcome.url === 'string' ? outcome.url.trim() : '';
-    const success = Boolean(outcome.ok && resultUrl);
+    const success = Boolean(outcome.ok && resultUrl) && outcome.abandoned !== true;
+    const abandoned = outcome.abandoned === true;
+    if (abandoned) trace.abandoned = true;
     const finished = trace.requests.filter((r) => r && r.backendKey && !r.blocked && r.finished);
+    const attempted = trace.requests.filter((r) => r && r.backendKey && !r.blocked);
     const byKey = new Map();
     for (const r of finished) {
       if (!byKey.has(r.backendKey)) byKey.set(r.backendKey, []);
       byKey.get(r.backendKey).push(r);
+    }
+    const byAttemptKey = new Map();
+    for (const r of attempted) {
+      if (!byAttemptKey.has(r.backendKey)) byAttemptKey.set(r.backendKey, []);
+      byAttemptKey.get(r.backendKey).push(r);
     }
     const touch = (key) => {
       const sourceRt = runtimeSource(trace.source);
@@ -731,6 +801,9 @@ export function createBackendManager({ files = () => null, store = null, now = (
           cell.ok++;
           cell.lastSuccessAt = now();
           cell.lastSeen = now();
+          cell.autoSkipUntil = 0;
+          cell.autoSkipProbeActive = false;
+          cell.autoSkipBypass = false;
         }
       }
       for (const [key, recs] of byKey) {
@@ -741,16 +814,35 @@ export function createBackendManager({ files = () => null, store = null, now = (
           b.unattributed++;
         }
       }
+      for (const [key, recs] of byAttemptKey) {
+        if (recs.some((r) => r.autoSkipProbe)) {
+          const b = touch(key);
+          const cell = trace.platform ? ensureRoute(b, trace.platform, trace.quality) : null;
+          if (cell) cell.autoSkipProbeActive = false;
+        }
+      }
     } else {
-      for (const [key, recs] of byKey) {
+      const failGroups = abandoned ? byAttemptKey : byKey;
+      const reason = (outcome && outcome.error) ? safeErrorMessage(outcome.error) : 'musicUrl unresolved';
+      for (const [key, recs] of failGroups) {
         const b = touch(key);
         if (recs.some((r) => r.isProbe)) b.halfOpenInFlight = false;
+        const cell = trace.platform ? ensureRoute(b, trace.platform, trace.quality) : null;
+        if (cell && recs.some((r) => r.autoSkipProbe)) cell.autoSkipProbeActive = false;
         const hadRealFail = recs.some((r) => r.realFail);
-        const hadOk = recs.some((r) => r.ok);
-        if (!hadRealFail && hadOk) {
-          noteFailure(b, (outcome && outcome.error) ? safeErrorMessage(outcome.error) : 'musicUrl unresolved', b.lastPolicy);
-          const cell = ensureRoute(b, trace.platform, trace.quality);
-          if (cell) cell.fail++;
+        if (abandoned) {
+          for (const r of recs) r.abandoned = true;
+          if (!hadRealFail) {
+            noteFailure(b, reason, b.lastPolicy);
+            if (cell) cell.fail++;
+            b.abandonedFailures = (b.abandonedFailures || 0) + 1;
+          }
+        } else {
+          const hadOk = recs.some((r) => r.ok);
+          if (!hadRealFail && hadOk) {
+            noteFailure(b, reason, b.lastPolicy);
+            if (cell) cell.fail++;
+          }
         }
       }
     }
@@ -812,15 +904,18 @@ export function createBackendManager({ files = () => null, store = null, now = (
       blocked: false,
       finished: false,
       isProbe: false,
+      autoSkipProbe: false,
+      autoSkipped: false,
       attributed: false,
       error: '',
       body: '',
     };
+    let routeCell = null;
     if (trace) {
       trace.sawRequest = true;
       if (trace.platform) {
-        const cell = ensureRoute(b, trace.platform, trace.quality);
-        if (cell) { cell.calls++; cell.lastSeen = current; }
+        routeCell = ensureRoute(b, trace.platform, trace.quality);
+        if (routeCell) { routeCell.calls++; routeCell.lastSeen = current; }
       }
       if (traceRecord !== false) {
         trace.requests.push(record);
@@ -836,15 +931,47 @@ export function createBackendManager({ files = () => null, store = null, now = (
       record.status = 503;
       const resp = makeResp(503);
       const err = fastFailError(message, code, key);
-      return { action: 'block', backendKey: key, policy, error: err, resp, record, runtime: b, sourceRuntime: rt, trace };
+      return { action: 'block', backendKey: key, policy, error: err, resp, record, runtime: b, sourceRuntime: rt, trace, routeCell };
     };
     if (!policy.enabled) return block('backend disabled', 'BACKEND_DISABLED');
     if (b.cooldownUntil && b.cooldownUntil > current) {
       return block('backend cooling down', 'BACKEND_COOLDOWN');
     }
+    const cooldownExpired = Boolean(b.cooldownUntil && b.cooldownUntil <= current);
+    if (cooldownExpired && b.halfOpenInFlight) {
+      return block('backend cooling down', 'BACKEND_COOLDOWN');
+    }
+    // 动态多后端源：某后端在某路由「从未成功且已真实失败」时按路由自动跳过（TTL 内快速失败，到期/手动重置允许一次试探）
+    if (policy.autoSkip !== false && policy.autoSkipTtlMs > 0 && trace && trace.platform && routeCell
+      && observedRuntimeBackendCount(rt) >= 2
+      && (Number(routeCell.ok) || 0) === 0 && (Number(routeCell.fail) || 0) >= 1) {
+      if (routeCell.autoSkipProbeActive) {
+        b.autoSkipped++;
+        record.autoSkipped = true;
+        return block('backend auto skipped', 'BACKEND_AUTO_SKIPPED');
+      }
+      if (routeCell.autoSkipBypass) {
+        routeCell.autoSkipBypass = false;
+        routeCell.autoSkipUntil = 0;
+        routeCell.autoSkipProbeActive = true;
+        record.autoSkipProbe = true;
+      } else if (routeCell.autoSkipUntil > current) {
+        b.autoSkipped++;
+        record.autoSkipped = true;
+        return block('backend auto skipped', 'BACKEND_AUTO_SKIPPED');
+      } else if (routeCell.autoSkipUntil && routeCell.autoSkipUntil <= current) {
+        routeCell.autoSkipUntil = 0;
+        routeCell.autoSkipProbeActive = true;
+        record.autoSkipProbe = true;
+      } else {
+        routeCell.autoSkipUntil = current + policy.autoSkipTtlMs;
+        b.autoSkipped++;
+        record.autoSkipped = true;
+        return block('backend auto skipped', 'BACKEND_AUTO_SKIPPED');
+      }
+    }
     let isProbe = false;
-    if (b.cooldownUntil && b.cooldownUntil <= current) {
-      if (b.halfOpenInFlight) return block('backend cooling down', 'BACKEND_COOLDOWN');
+    if (cooldownExpired) {
       isProbe = true;
       b.halfOpenInFlight = true;
       record.isProbe = true;
@@ -857,6 +984,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       runtime: b,
       sourceRuntime: rt,
       trace,
+      routeCell,
       isProbe,
       started: false,
     };
@@ -952,6 +1080,18 @@ export function createBackendManager({ files = () => null, store = null, now = (
       const text = String(outcome.body == null ? '' : outcome.body);
       record.body = text.length > MAX_RESPONSE_BODY ? text.slice(0, MAX_RESPONSE_BODY) : text;
     }
+    if (plan.trace && plan.trace.abandoned) {
+      // 超时/放弃后迟到的 HTTP 完成：只记 late，不污染 ok/fail/路由/冷却统计
+      record.late = true;
+      record.realFail = false;
+      record.body = '';
+      b.lateCompletions = (b.lateCompletions || 0) + 1;
+      if (plan.routeCell && record.autoSkipProbe) plan.routeCell.autoSkipProbeActive = false;
+      b.inFlight = Math.max(0, b.inFlight - 1);
+      pumpBackend(b);
+      return;
+    }
+    if (plan.routeCell && record.autoSkipProbe) plan.routeCell.autoSkipProbeActive = false;
     b.completed++;
     b.totalMs += duration;
     b.avgMs = Math.round((b.totalMs / b.completed) * 10) / 10;
@@ -985,6 +1125,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     // 查询/管理
     listSource,
     listAll,
+    observedBackendCount,
     setPolicy,
     resetStats,
     resetAllCooldowns,

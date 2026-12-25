@@ -1281,7 +1281,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     try { return unwrapMaskedUrl(value).trim(); } catch (_) { return value.trim(); }
   };
   const thenable = (value) => Boolean(value && typeof value.then === 'function');
-  const runJob = (payload) => {
+  const runJob = (payload, options = {}) => {
     if (timerRuntime) timerRuntime.activeRequests++;
     const trace = backendManager.beginTrace({
       source: key,
@@ -1295,18 +1295,45 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       promise: null,
       resolve: null,
       reject: null,
+      signal: null,
+      signalListener: null,
     };
+    const abandonTrace = (reason) => {
+      if (trace.finalized) return false;
+      let err = reason;
+      if (!(err instanceof Error)) err = new Error(typeof reason === 'string' && reason ? reason : 'request abandoned');
+      if (!err.code) err.code = 'REQUEST_ABANDONED';
+      backendManager.finishTrace(trace, { ok: false, error: err, abandoned: true });
+      return true;
+    };
+    job.abandonTrace = abandonTrace;
+    const signal = options && options.signal;
+    if (signal && typeof signal.addEventListener === 'function') {
+      job.signal = signal;
+      job.signalListener = () => abandonTrace(signal.reason || new Error('request abandoned'));
+      if (signal.aborted) {
+        job.signalListener();
+      } else {
+        signal.addEventListener('abort', job.signalListener, { once: true });
+      }
+    }
     let result;
     try {
       result = backendManager.withTrace(trace, () => rawHandler(payload));
     } catch (e) {
       job.finished = true;
+      if (signal && job.signalListener && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', job.signalListener);
+      }
       backendManager.finishTrace(trace, { ok: false, error: e });
       if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
       throw e;
     }
     if (!thenable(result)) {
       job.finished = true;
+      if (signal && job.signalListener && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', job.signalListener);
+      }
       const url = traceResultUrl(result);
       backendManager.finishTrace(trace, { ok: Boolean(url), url });
       if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
@@ -1324,7 +1351,16 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
         clearTimeout(job.timer);
         job.timer = null;
       }
+      if (job.signal && job.signalListener && typeof job.signal.removeEventListener === 'function') {
+        job.signal.removeEventListener('abort', job.signalListener);
+      }
       if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
+      if (trace.finalized) {
+        // trace 已因超时/放弃提前收尾：迟到 settle 只正常结束当前调用（不重复归因成功/失败）
+        if (ok) job.resolve(valueOrErr);
+        else job.reject(valueOrErr);
+        return true;
+      }
       if (ok) {
         const url = traceResultUrl(valueOrErr);
         backendManager.finishTrace(trace, { ok: Boolean(url), url });
@@ -1362,7 +1398,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       const waiting = handlerWaiters.shift();
       let started;
       try {
-        started = runJob(waiting.payload);
+        started = runJob(waiting.payload, waiting.options || {});
       } catch (e) {
         waiting.reject(e);
         continue;
@@ -1388,9 +1424,9 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       return;
     }
   };
-  const handler = (payload) => {
+  const handler = (payload, options = {}) => {
     if (!handlerActive && handlerWaiters.length === 0) {
-      const started = runJob(payload);
+      const started = runJob(payload, options);
       if (started.sync) return started.value;
       handlerActive = true;
       activeJob = started.job;
@@ -1407,7 +1443,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       return started.promise;
     }
     return new Promise((resolve, reject) => {
-      handlerWaiters.push({ payload, resolve, reject });
+      handlerWaiters.push({ payload, options, resolve, reject });
       drainHandlers();
     });
   };
@@ -1419,6 +1455,9 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       if (job.timer) {
         clearTimeout(job.timer);
         job.timer = null;
+      }
+      if (job.signal && job.signalListener && typeof job.signal.removeEventListener === 'function') {
+        job.signal.removeEventListener('abort', job.signalListener);
       }
       if (!job.finished) {
         job.finished = true;
@@ -2077,7 +2116,7 @@ function buildRouteTableLocal(records) {
           checkedAt: Number(cell.checkedAt) || 0,
           testSong: String(cell.testSong || ((cell.attempts && cell.attempts[0] && cell.attempts[0].sample) || '')),
           testMode: cell.testMode || '',
-          multiBackend: Boolean(loadedEntry && loadedEntry.multiBackend || item.multiBackend),
+          multiBackend: Boolean(loadedEntry && loadedEntry.multiBackend || item.multiBackend || backendManager.observedBackendCount(name) >= 2),
           order: idx,
         });
       });
@@ -2385,6 +2424,17 @@ function buildAutoFallbackGroups(scripts, health, source) {
   ];
 }
 
+function dynamicBackendSummary(name) {
+  const observedCount = backendManager.observedBackendCount(name);
+  const listed = backendManager.listSource(name);
+  return {
+    observedCount,
+    totalCount: listed.backends.length,
+    backends: listed.backends,
+    dynamicMultiBackend: observedCount >= 2,
+  };
+}
+
 export function listScripts() {
   const loadedList = orderScripts();
   const loadedNames = new Set(loadedList.map((x) => x.name));
@@ -2407,6 +2457,8 @@ export function listScripts() {
   combined.sort((a, b) => rankOf(a) - rankOf(b));
   return combined.map((x, i) => {
     const display = x.managed ? collectManagedSources(x) : null;
+    const observedBackends = backendManager.observedBackendCount(x.name);
+    const dynamicMulti = observedBackends >= 2;
     return {
       name: x.name,
       infoName: x.infoName || x.name,
@@ -2423,8 +2475,11 @@ export function listScripts() {
       importedAt: x.importedAt,
       origin: x.origin || '',
       subscription: x.subscription || '',
-      multiBackend: Boolean(x.multiBackend),
-      backendCount: Number(x.backendCount) || 0,
+      multiBackend: Boolean(x.multiBackend) || dynamicMulti,
+      multiBackendStatic: Boolean(x.multiBackend),
+      dynamicMultiBackend: dynamicMulti,
+      dynamicBackendCount: observedBackends,
+      backendCount: Math.max(Number(x.backendCount) || 0, observedBackends),
       backendGroups: Number(x.backendGroups) || 0,
       rank: i + 1,
     };
@@ -2436,6 +2491,8 @@ export async function getLoadedSources() {
   const scripts = await readyScripts();
   return scripts.map((entry) => {
     const display = entry.managed ? collectManagedSources(entry) : null;
+    const backendInfo = dynamicBackendSummary(entry.name);
+    const dynamicMulti = backendInfo.dynamicMultiBackend;
     return {
       name: entry.name,
       infoName: entry.infoName || entry.name,
@@ -2451,9 +2508,22 @@ export async function getLoadedSources() {
       hash: entry.hash,
       origin: entry.origin || '',
       subscription: entry.subscription || '',
-      multiBackend: Boolean(entry.multiBackend),
-      backendCount: Number(entry.backendCount) || 0,
+      multiBackend: Boolean(entry.multiBackend) || dynamicMulti,
+      multiBackendStatic: Boolean(entry.multiBackend),
+      dynamicMultiBackend: dynamicMulti,
+      dynamicBackendCount: backendInfo.observedCount,
+      backendCount: Math.max(Number(entry.backendCount) || 0, backendInfo.observedCount),
       backendGroups: Number(entry.backendGroups) || 0,
+      backends: backendInfo.backends,
+      backendStatus() {
+        const live = dynamicBackendSummary(entry.name);
+        return {
+          observedCount: live.observedCount,
+          totalCount: live.totalCount,
+          dynamicMultiBackend: live.dynamicMultiBackend,
+          backendCount: Math.max(Number(entry.backendCount) || 0, live.observedCount),
+        };
+      },
       logCount() {
         return Array.isArray(entry.consoleLogs) ? entry.consoleLogs.length : 0;
       },
@@ -2461,7 +2531,7 @@ export async function getLoadedSources() {
         if (!Array.isArray(entry.consoleLogs)) return [];
         return entry.consoleLogs.slice(Math.max(0, Number(since) || 0));
       },
-      request(source, requestedQuality, musicInfo) {
+      request(source, requestedQuality, musicInfo, options = {}) {
         if (entry.managed) {
           return Promise.reject(new Error('内嵌子源已由独立音源托管，不会重复调用'));
         }
@@ -2474,7 +2544,7 @@ export async function getLoadedSources() {
             action: 'musicUrl',
             source,
             info: { type, musicInfo },
-          }))
+          }, options))
           .then((rawUrl) => {
             const url = unwrapMaskedUrl(rawUrl);
             return { url, type: effectiveSourceType(type, url) };
@@ -2511,7 +2581,7 @@ export function clearScripts() {
 
 const BACKEND_POLICY_KEYS = [
   'enabled', 'priority', 'preferred', 'tier', 'failureThreshold', 'cooldownMs',
-  'timeoutMs', 'maxConcurrent', 'minIntervalMs',
+  'timeoutMs', 'maxConcurrent', 'minIntervalMs', 'autoSkip', 'autoSkipTtlMs',
 ];
 
 function backendArgs(nameOrObj, backendKey, patch) {
@@ -2631,17 +2701,21 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     console.warn('[luoxue] 顺序尝试「' + script.name + '」(' + source + ' · ' + qNote +
       (phaseNote ? ' · ' + phaseNote : '') + ')');
     let url;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
     try {
       url = await withTimeout(
         Promise.resolve().then(() => script.handler({
           action: 'musicUrl',
           source,
           info: { type: pickedType, musicInfo },
-        })),
+        }, controller ? { signal: controller.signal } : undefined)),
         Math.min(TIMEOUT, remaining),
       );
     } catch (e) {
       const message = cleanErrorText(e);
+      if (controller && /超时|timeout|timed out/i.test(message)) {
+        try { controller.abort(e); } catch (_) { /* 已放弃 */ }
+      }
       lastErrorText = message;
       console.warn('[luoxue] 「' + script.name + '」(' + source + ' ' + reqLabel + ') 取址失败（耗时 ' + elapsedMs() + '）: ' + message);
       return { status: 'failed' };
@@ -2995,13 +3069,14 @@ async function runAutoCheckJob({ entry, platform, quality }) {
     ...extra,
   });
   let cell;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
   try {
     const rawUrl = await withTimeout(
       Promise.resolve().then(() => entry.handler({
         action: 'musicUrl',
         source: platform,
         info: { type: pickedType, musicInfo: sample.info },
-      })),
+      }, controller ? { signal: controller.signal } : undefined)),
       TIMEOUT,
     );
     const url = unwrapMaskedUrl(rawUrl);
@@ -3053,6 +3128,9 @@ async function runAutoCheckJob({ entry, platform, quality }) {
     }
   } catch (e) {
     const message = cleanErrorText(e);
+    if (controller && /超时|timeout|timed out/i.test(message)) {
+      try { controller.abort(e); } catch (_) { /* 已放弃 */ }
+    }
     cell = failCell(/超时|timeout/i.test(message) ? 'timeout' : 'unverified', message);
   }
   cell.elapsedMs = Date.now() - startedAt;

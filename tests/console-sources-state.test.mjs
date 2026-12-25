@@ -95,3 +95,59 @@ test('console/sources getState：旧插件无 listSourceBackends 或调用抛错
   assert.equal(throwState.scripts[0].name, '旧插件音源');
   assert.deepEqual(throwState.scripts[0].backends, []);
 });
+
+test('getState：动态发现 ≥2 后端视为多后端，路由表排序排到单后端之后并输出动态标签字段', async () => {
+  const files = makeFiles();
+  const checkedAt = Date.now();
+  const scripts = [makeScript('动态多后端源', 0), makeScript('单后端源', 1)];
+  files.write('luoxue/health.json', JSON.stringify({
+    version: 3,
+    updatedAt: checkedAt,
+    sources: {
+      '动态多后端源': {
+        hash: 'hash-0', status: 'healthy', enabled: true, checkedAt,
+        routes: { wy: { qualities: { flac: { ok: true, state: 'ok', actualType: 'flac', actualLabel: 'FLAC 16bit', elapsedMs: 100, checkedAt, testSong: '样曲' } } } },
+      },
+      '单后端源': {
+        hash: 'hash-1', status: 'healthy', enabled: true, checkedAt,
+        routes: { wy: { qualities: { flac: { ok: true, state: 'ok', actualType: 'flac', actualLabel: 'FLAC 16bit', elapsedMs: 2000, checkedAt, testSong: '样曲' } } } },
+      },
+    },
+  }));
+  const api = {
+    listSources: () => scripts,
+    listSourceBackends: () => [
+      {
+        name: '动态多后端源',
+        backends: [
+          { key: 'api.one.test/x', calls: 2, ok: 1, firstSeen: checkedAt, lastSeen: checkedAt },
+          { key: 'api.two.test/y', calls: 2, ok: 1, firstSeen: checkedAt, lastSeen: checkedAt },
+        ],
+      },
+      { name: '单后端源', backends: [{ key: 'api.single.test/z', calls: 2, ok: 2, firstSeen: checkedAt, lastSeen: checkedAt }] },
+    ],
+  };
+  const manager = createSourceManager({
+    getApi: async () => api,
+    files,
+    log: () => {},
+    getSettings: () => ({}),
+  });
+  const state = await manager.getState();
+  const dyn = state.scripts.find((item) => item.name === '动态多后端源');
+  const single = state.scripts.find((item) => item.name === '单后端源');
+  assert.equal(dyn.dynamicMultiBackend, true);
+  assert.equal(dyn.multiBackend, true);
+  assert.equal(dyn.dynamicBackendCount, 2);
+  assert.equal(dyn.backends.length, 2);
+  assert.equal(single.dynamicMultiBackend, false);
+  assert.equal(single.multiBackend, false);
+  assert.equal(single.dynamicBackendCount, 1);
+
+  const rows = state.health.routeTable.wy.flac;
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].name, '单后端源', '单后端源应排在动态多后端源之前（即使耗时更长、分数更低）');
+  assert.equal(rows[0].multiBackend, false);
+  assert.equal(rows[1].name, '动态多后端源');
+  assert.equal(rows[1].multiBackend, true);
+});

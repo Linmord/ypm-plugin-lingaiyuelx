@@ -37,6 +37,15 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 - handler 失败（抛错/reject/空 URL）时，trace 中 HTTP 2xx 但未产出结果的后端记 `fail / consecutiveFailures` 并参与冷却判定；非 2xx 已在 HTTP 完成时计过失败。
 - trace 归因完成即清空请求响应体，历史只保留请求元信息；trace 历史上限 30 条/源，单 trace 请求上限 40 条，进行中响应体只保留前 64 KB；路由维度按平台/档位封顶。
 
+## 自动跳过（按路由）与超时放弃
+
+- 仅对动态多后端源生效：该源运行态已观察到 ≥2 个独立后端，且请求有 trace 的 `platform` + `quality`。单后端源、无 trace/无平台信息时不自动跳过，避免误伤唯一后端。
+- 判定：该后端在 `routes[platform][quality]` 中 `ok === 0 && fail >= 1`（已有真实失败且在该路由从未成功），且策略 `autoSkip !== false`、`autoSkipTtlMs > 0`。命中时 `lx.request` 不真正联网，立即以 `Error('backend auto skipped')`（`code=BACKEND_AUTO_SKIPPED`，`resp.statusCode=503`）异步回调，并按 `autoSkipTtlMs` 设置该路由的 `autoSkipUntil`。`ok > 0` 的后端永不被自动跳过；其他平台/档位路由互不影响。
+- TTL 到期自动允许一次重新试探；手动“重置冷却”（`resetSourceBackendCooldown` / `resetCooldown`）会清除冷却与自动跳过并允许立即试探；成功归因（`ok++`）清零自动跳过。动态后端列表展示 `自动跳过至 …` 状态、路由 `（自动跳过）` 标记与自动跳过次数，并提供重置冷却/清统计与 autoSkip 开关。
+- 超时放弃（abandoned）：评测/检查/播放取址超时时通过 `AbortSignal` 通知宿主 handler，`finishTrace` 以 `abandoned:true` 立即结束并清理 trace，对该 trace 尝试过的后端记入对应路由失败（`calls` 已计，未成功则 `fail++`/`noteFailure`），不把迟到实现记成功。随后迟到的 HTTP 完成只计 `lateCompletions`（不更新 ok/fail/路由/冷却），迟到 settle 的 `finishTrace` 为 no-op；已有 trace/串行队列/看门狗逻辑保持不变。
+- 评测/检测重试（`console/sources.mjs` 的 `testCapability`，手动检查与音源评测共用）：若源为动态多后端（首次失败后实时查询运行态 ≥2 个已观察后端）且首次因“音源取址超时”失败，先通过 `pendingSourceRuns` 等上一请求收尾（避免重叠），再重试一次（最多 1 次，仅超时场景）。第一次超时已保留的路由失败供宿主自动跳过，重试成功正常写回 `health.json`/路由表/评测 cell；cell/attempts/result 记录 `retried: true`、`retryReason: 'timeout_auto_skip_retry'`。
+- 动态多后端源：`getLoadedSources()`/`listScripts()`/控制台 `getState()` 若运行态观察到 ≥2 个后端，将 `multiBackend` 置为 `true`（附带 `dynamicMultiBackend`、`dynamicBackendCount`），路由表/检查/评测按既有规则排在单后端之后、使用多后端间隔；UI 标签显示「动态多后端 N」，不影响静态 `多后端`/托管逻辑。
+
 ## 策略与持久化
 
 策略按 `source + backendKey` 保存到 `luoxue/backends.json`（经现有 `host.files.readText/write`，无 files 时回落 storage），结构带版本号：
@@ -56,6 +65,8 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
         "timeoutMs": 0,
         "maxConcurrent": 0,
         "minIntervalMs": 0,
+        "autoSkip": true,
+        "autoSkipTtlMs": 600000,
         "updatedAt": 1760000000000
       }
     }
@@ -74,6 +85,8 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 | `timeoutMs` | `0` | 单请求超时覆盖，实际取与脚本超时、全局 `TIMEOUT(5000)` 的最小值；只能缩短，不能放宽脚本/宿主既有超时上限 |
 | `maxConcurrent` | `0` | 该后端并发上限；0 不限制 |
 | `minIntervalMs` | `0` | 该后端相邻请求启动的最小间隔；0 不限制 |
+| `autoSkip` | `true` | 动态多后端源（运行态观察到 ≥2 个后端）按路由自动跳过已证实失败的后端；设 `false` 关闭 |
+| `autoSkipTtlMs` | `600000` | 自动跳过 TTL（10 分钟）；TTL 到期允许一次重新试探，0 表示不启用自动跳过 |
 
 冷却与半开：
 
@@ -91,7 +104,7 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 - `listSourceBackends(name?)`
   - 不传参数返回 `[{ name, backends: [...] }]`；传音源名返回单个 `{ name, backends: [...] }`。
   - 每个 backend 同时带策略字段（顶层 + `policy`）和运行统计、`coolingDown`、`halfOpenInFlight`、`routes` 等。
-- `setSourceBackendPolicy(name, backendKey, patch)`，也支持对象参数 `{ name, backendKey, patch }`；patch 支持上述策略字段，以及 `resetCooldown: true`、`remove: true`、`resetStats: true`；每源普通策略条目上限 80（overflow 桶不占额度），`enabled` 非布尔值会被拒绝。
+- `setSourceBackendPolicy(name, backendKey, patch)`，也支持对象参数 `{ name, backendKey, patch }`；patch 支持上述策略字段，以及 `resetCooldown: true`、`remove: true`、`resetStats: true`；每源普通策略条目上限 80（overflow 桶不占额度），`enabled`/`autoSkip` 非布尔值会被拒绝。
 - `resetSourceBackendStats(name, backendKey?)`：清空统计（保留策略）；对象参数支持 `{ name, backendKey, mode: 'stats' | 'cooldown' }`。
 - `resetSourceBackendCooldown(name, backendKey?)`：只重置冷却/连续失败/半开标志。
 
@@ -135,8 +148,13 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 11. 后端上限 80 独立 key + overflow 桶策略对齐、`enabled` 非布尔拒绝；
 12. 禁用快速失败回调异步触发（同步栈内不调用）；
 13. 原型键安全：拒绝 `__proto__` / `constructor` / `prototype`、不会污染 `Object.prototype`、外部恶意策略被安全跳过；
-14. 同源串行 handler 看门狗：handler 永不 settle 时超时拒绝当前调用（`HANDLER_TIMEOUT`）、标记 trace 失败并 drain 后续同源请求，晚到 settle 不重复释放；正常快速 handler 不受短看门狗窗口干扰。
+14. 同源串行 handler 看门狗：handler 永不 settle 时超时拒绝当前调用（`HANDLER_TIMEOUT`）、标记 trace 失败并 drain 后续同源请求，晚到 settle 不重复释放；正常快速 handler 不受短看门狗窗口干扰；
+15. 自动跳过按路由生效（动态多后端 / 单后端不跳过 / 其他路由与平台隔离 / TTL 到期试探 / 手动 reset / ok>0 永不跳过 / autoSkip=false 关闭）；
+16. 超时 abandoned：迟到 fetch/settle 只记 late、不记 ok/成功路由、不重复失败，且失败路由可供后续自动跳过；
+17. 动态多后端标记：getLoadedSources/listScripts 观察到 ≥2 后端即 multiBackend=true，并带动态计数；
+18. 控制台评测/检查重试：首次超时后等待 pending 收尾、自动跳过坏后端重试一次成功并写入 cell/routeTable，记录 retried 标记（`tests/eval-dynamic-backends.test.mjs`）；
+19. getState 动态多后端路由排序：单后端排在动态多后端之前，输出动态标签字段。
 
 `tests/console-backends-route.test.mjs` 对控制台 `GET/POST /api/sources/backends` 与 `/reset` 做本地路由冒烟（随机端口 + 临时数据目录，不访问外网）。`tests/console-sources-state.test.mjs` 回归覆盖 `sourceManager.getState()` 在含音源数据时正确附加动态后端、不抛 `ReferenceError`，以及无 `listSourceBackends` 旧插件/调用异常时安全降级为空数组。
 
-全量 `node --test tests/*.mjs` 通过（84/84）。
+全量 `node --test tests/*.mjs` 通过（90/90）。
