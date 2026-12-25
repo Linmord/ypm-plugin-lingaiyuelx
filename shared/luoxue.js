@@ -27,6 +27,16 @@ import {
 const MAX_SCRIPTS = 50;
 /** 单次取址超时（毫秒）；超时立即换下一个音源，不再久等慢源 */
 const TIMEOUT = 5000;
+/** 同源串行 handler 看门狗默认窗口：宿主超时 + 2s 余量，兜底脚本 handler 永不 settle */
+const DEFAULT_HANDLER_WATCHDOG_MS = TIMEOUT + 2000;
+let handlerWatchdogMs = DEFAULT_HANDLER_WATCHDOG_MS;
+/** 内部/测试可配置看门狗窗口；不传/非法值恢复默认 TIMEOUT+2000ms */
+export function setHandlerWatchdogMsForTest(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value <= 0) handlerWatchdogMs = DEFAULT_HANDLER_WATCHDOG_MS;
+  else handlerWatchdogMs = Math.max(10, Math.round(value));
+  return handlerWatchdogMs;
+}
 /** 等脚本异步上报 inited 的上限（毫秒）。同步上报的脚本不受影响 */
 const INITED_WAIT = 2000;
 /** 动态探测等异步 inited 的上限（毫秒）：与正式导入的 INITED_WAIT 一致，避免慢初始化源被误拒 */
@@ -358,7 +368,12 @@ function createScriptTimerRuntime(sandbox) {
 
 function dropLoaded(key) {
   const entry = loaded.get(key);
-  if (entry) clearTimerRuntime(entry.timerRuntime);
+  if (entry) {
+    clearTimerRuntime(entry.timerRuntime);
+    if (typeof entry.dispose === 'function') {
+      try { entry.dispose(); } catch (_) { /* 清理处理器队列失败不影响卸载 */ }
+    }
+  }
   return loaded.delete(key);
 }
 
@@ -1265,84 +1280,161 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     if (typeof value !== 'string') return '';
     try { return unwrapMaskedUrl(value).trim(); } catch (_) { return value.trim(); }
   };
-  const runHandler = (payload) => {
+  const thenable = (value) => Boolean(value && typeof value.then === 'function');
+  const runJob = (payload) => {
     if (timerRuntime) timerRuntime.activeRequests++;
     const trace = backendManager.beginTrace({
       source: key,
       platform: payload && payload.source ? payload.source : '',
       quality: payload && payload.info && payload.info.type ? payload.info.type : '',
     });
+    const job = {
+      trace,
+      finished: false,
+      timer: null,
+      promise: null,
+      resolve: null,
+      reject: null,
+    };
     let result;
     try {
       result = backendManager.withTrace(trace, () => rawHandler(payload));
     } catch (e) {
+      job.finished = true;
       backendManager.finishTrace(trace, { ok: false, error: e });
       if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
       throw e;
     }
-    if (result && typeof result.then === 'function') {
-      const tracked = result.then(
-        (value) => {
-          const url = traceResultUrl(value);
-          backendManager.finishTrace(trace, { ok: Boolean(url), url });
-          return value;
-        },
-        (err) => {
-          backendManager.finishTrace(trace, { ok: false, error: err });
-          throw err;
-        },
-      );
-      if (!timerRuntime) return tracked;
-      return tracked.finally(() => {
-        timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
-      });
+    if (!thenable(result)) {
+      job.finished = true;
+      const url = traceResultUrl(result);
+      backendManager.finishTrace(trace, { ok: Boolean(url), url });
+      if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
+      return { sync: true, value: result };
     }
-    const url = traceResultUrl(result);
-    backendManager.finishTrace(trace, { ok: Boolean(url), url });
-    if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
-    return result;
+    const promise = new Promise((resolve, reject) => {
+      job.resolve = resolve;
+      job.reject = reject;
+    });
+    job.promise = promise;
+    const settle = (ok, valueOrErr) => {
+      if (job.finished) return false;
+      job.finished = true;
+      if (job.timer) {
+        clearTimeout(job.timer);
+        job.timer = null;
+      }
+      if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
+      if (ok) {
+        const url = traceResultUrl(valueOrErr);
+        backendManager.finishTrace(trace, { ok: Boolean(url), url });
+        job.resolve(valueOrErr);
+      } else {
+        backendManager.finishTrace(trace, { ok: false, error: valueOrErr });
+        job.reject(valueOrErr);
+      }
+      return true;
+    };
+    job.timer = setTimeout(() => {
+      if (job.finished) return;
+      const timeoutErr = new Error('script handler timeout');
+      timeoutErr.code = 'HANDLER_TIMEOUT';
+      settle(false, timeoutErr);
+    }, handlerWatchdogMs);
+    Promise.resolve(result).then(
+      (value) => { settle(true, value); },
+      (err) => { settle(false, err); },
+    );
+    return { sync: false, promise, job };
   };
-  // 同源 musicUrl 调用串行执行：异步脚本（await 后才发 lx.request）并发时不会把 A 的请求归到 B 的 trace
+  // 同源 musicUrl 调用串行执行：异步脚本（await 后才发 lx.request）并发时不会把 A 的请求归到 B 的 trace。
+  // 看门狗兜底 handler 永不 settle：超时结束该 trace、拒绝当前调用并释放槽位 drain 下一个等待者。
   let handlerActive = false;
+  let activeJob = null;
   const handlerWaiters = [];
-  const thenable = (value) => Boolean(value && typeof value.then === 'function');
+  const releaseSlot = (job) => {
+    if (activeJob !== job) return;
+    activeJob = null;
+    handlerActive = false;
+  };
   const drainHandlers = () => {
     while (!handlerActive && handlerWaiters.length) {
-      const job = handlerWaiters.shift();
-      let result;
+      const waiting = handlerWaiters.shift();
+      let started;
       try {
-        result = runHandler(job.payload);
+        started = runJob(waiting.payload);
       } catch (e) {
-        job.reject(e);
+        waiting.reject(e);
         continue;
       }
-      if (thenable(result)) {
-        handlerActive = true;
-        Promise.resolve(result).then(
-          (value) => { handlerActive = false; job.resolve(value); drainHandlers(); },
-          (err) => { handlerActive = false; job.reject(err); drainHandlers(); },
-        );
-        return;
+      if (started.sync) {
+        waiting.resolve(started.value);
+        continue;
       }
-      job.resolve(result);
+      handlerActive = true;
+      activeJob = started.job;
+      started.promise.then(
+        (value) => {
+          releaseSlot(started.job);
+          waiting.resolve(value);
+          drainHandlers();
+        },
+        (err) => {
+          releaseSlot(started.job);
+          waiting.reject(err);
+          drainHandlers();
+        },
+      );
+      return;
     }
   };
   const handler = (payload) => {
     if (!handlerActive && handlerWaiters.length === 0) {
-      const result = runHandler(payload);
-      if (thenable(result)) {
-        handlerActive = true;
-        Promise.resolve(result).then(
-          () => { handlerActive = false; drainHandlers(); },
-          () => { handlerActive = false; drainHandlers(); },
-        );
-      }
-      return result;
+      const started = runJob(payload);
+      if (started.sync) return started.value;
+      handlerActive = true;
+      activeJob = started.job;
+      started.promise.then(
+        () => {
+          releaseSlot(started.job);
+          drainHandlers();
+        },
+        () => {
+          releaseSlot(started.job);
+          drainHandlers();
+        },
+      );
+      return started.promise;
     }
     return new Promise((resolve, reject) => {
       handlerWaiters.push({ payload, resolve, reject });
       drainHandlers();
     });
+  };
+  const disposeHandlerQueue = () => {
+    const job = activeJob;
+    activeJob = null;
+    handlerActive = false;
+    if (job) {
+      if (job.timer) {
+        clearTimeout(job.timer);
+        job.timer = null;
+      }
+      if (!job.finished) {
+        job.finished = true;
+        if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
+        const err = new Error('source unloaded');
+        err.code = 'SOURCE_UNLOADED';
+        backendManager.finishTrace(job.trace, { ok: false, error: err });
+        if (typeof job.reject === 'function') job.reject(err);
+      }
+    }
+    while (handlerWaiters.length) {
+      const waiting = handlerWaiters.shift();
+      const err = new Error('source unloaded');
+      err.code = 'SOURCE_UNLOADED';
+      waiting.reject(err);
+    }
   };
   const wrapperPlan = extra.wrapperPlan || null;
   const backendProfile = wrapperPlan
@@ -1380,6 +1472,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     importedAt: importedAt || Date.now(),
     consoleLogs: Array.isArray(extra.consoleLogs) ? extra.consoleLogs : [],
     timerRuntime,
+    dispose: disposeHandlerQueue,
   });
   return { name: key, sources, actions: ['musicUrl'] };
 }

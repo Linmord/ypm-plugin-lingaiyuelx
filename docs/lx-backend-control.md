@@ -112,7 +112,7 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 ## 限制
 
 - 不能真正拆分混淆脚本或改变其内部调用顺序；若脚本并行竞速多个后端，无法通过策略重排竞速顺序，只能禁用/冷却某个后端或让其快速失败。
-- 为保证同源 trace 归因准确，同一音源的 `musicUrl` handler 调用会串行执行；若某个脚本 handler 永不 settle，会阻塞该音源后续调用（后端半开锁本身会在探测请求完成/超时后释放，可通过手动清冷却恢复后端状态）。
+- 为保证同源 trace 归因准确，同一音源的 `musicUrl` handler 调用会串行执行；若某个脚本 handler 永不 settle，串行队列看门狗会在 `TIMEOUT + 2000ms`（内部/测试可通过 `setHandlerWatchdogMsForTest` 调整）后以 `HANDLER_TIMEOUT` 结束当前调用、将该 trace 记为失败并释放槽位继续执行后续等待者；正常 settle 会清除看门狗定时器，晚到的原 Promise settle 会被忽略；卸载/重载音源时会 dispose 旧队列并清理定时器。
 - 优先级仅作排序/语义；要在串行链里近似优先某个后端，可禁用其它后端或依赖失败快速回退。
 - trace 关联基于同步栈 + 回调上下文 + 按源活动 trace 兜底，同源 handler 已串行化；但异步定时器在 handler 结束后发起的请求仍不保证绝对精确，成功结果按响应体/URL 归因尽量准确。
 - 运行态统计不持久化；策略持久化；跨进程运行态不共享。
@@ -134,8 +134,9 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 10. 半开探测在 handler 永不 settle 时也会释放 `halfOpenInFlight`；
 11. 后端上限 80 独立 key + overflow 桶策略对齐、`enabled` 非布尔拒绝；
 12. 禁用快速失败回调异步触发（同步栈内不调用）；
-13. 原型键安全：拒绝 `__proto__` / `constructor` / `prototype`、不会污染 `Object.prototype`、外部恶意策略被安全跳过。
+13. 原型键安全：拒绝 `__proto__` / `constructor` / `prototype`、不会污染 `Object.prototype`、外部恶意策略被安全跳过；
+14. 同源串行 handler 看门狗：handler 永不 settle 时超时拒绝当前调用（`HANDLER_TIMEOUT`）、标记 trace 失败并 drain 后续同源请求，晚到 settle 不重复释放；正常快速 handler 不受短看门狗窗口干扰。
 
 `tests/console-backends-route.test.mjs` 对控制台 `GET/POST /api/sources/backends` 与 `/reset` 做本地路由冒烟（随机端口 + 临时数据目录，不访问外网）。
 
-全量 `node --test tests/*.mjs` 通过（80/80）。
+全量 `node --test tests/*.mjs` 通过（82/82）。

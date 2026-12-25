@@ -40,6 +40,7 @@ test.after(() => { console.warn = originalWarn; });
 const {
   importScript, clearScripts, removeScript, getLoadedSources,
   listSourceBackends, setSourceBackendPolicy, resetSourceBackendStats, resetSourceBackendCooldown,
+  setHandlerWatchdogMsForTest,
 } = await import('../shared/luoxue.js');
 const { normalizeBackendKey, BACKENDS_FILE } = await import('../shared/lx-backends.js');
 
@@ -212,6 +213,43 @@ function makeCallbackTimingSource(name, url, platform = 'tx') {
         resolve(sync ? ${lit('https://cdn.example.test/sync')} : ${lit('https://cdn.example.test/async')});
       });
       sync = false;
+    });
+  });
+  var _sources = {};
+  _sources[${lit(platform)}] = { name: ${lit(platform)}, qualitys: [${lit('128k')}, ${lit('320k')}, ${lit('flac')}] };
+  _lx[${lit('send')}](${lit('inited')}, { status: true, sources: _sources });
+})();
+`;
+  assert.doesNotMatch(source, /globalThis\.lx|\.request\(/);
+  assert.doesNotMatch(source, /https?:\/\//);
+  return source;
+}
+
+/** 看门狗测试源：flac 永不 settle；128k 延迟 settle（晚于看门狗窗口）；其余请求正常走 url */
+function makeWatchdogSource(name, url, platform = 'tx') {
+  const lateUrl = 'https://cdn.example.test/late-resolve.flac';
+  const source = `/* @name ${name} */
+(function () {
+  var _d = function (raw) { return String.fromCharCode.apply(null, raw.split(',').map(Number)); };
+  var _lx = globalThis[${lit('lx')}];
+  _lx[${lit('on')}](${lit('request')}, function (payload) {
+    if (payload.action !== ${lit('musicUrl')}) return Promise.reject(new Error('unsupported'));
+    var type = payload && payload.info ? payload.info.type : '';
+    if (type === ${lit('flac')}) return new Promise(function () {});
+    if (type === ${lit('128k')}) {
+      return new Promise(function (resolve) {
+        setTimeout(function () { resolve(${lit(lateUrl)}); }, 90);
+      });
+    }
+    return new Promise(function (resolve, reject) {
+      _lx[${lit('request')}](${lit(url)}, { method: ${lit('GET')}, timeout: 1500 }, function (err, resp, body) {
+        if (!err && resp && resp.statusCode >= 200 && resp.statusCode < 300) {
+          var parsed = null;
+          try { parsed = JSON.parse(body || ''); } catch (e) { parsed = null; }
+          if (parsed && parsed.url) { resolve(parsed.url); return; }
+        }
+        reject(err || new Error('backend ' + (resp && resp.statusCode)));
+      });
     });
   });
   var _sources = {};
@@ -758,6 +796,7 @@ test('半开探测在 handler 永不 settle 时也会释放 halfOpenInFlight', a
   fetchLog = [];
   fetchImpl = async () => ({ status: 200, headers: new Map(), text: async () => JSON.stringify({ url: cdn }) });
   const hanging = callSource(name);
+  hanging.catch(() => {}); // 重新导入会 dispose 旧 handler 队列并拒绝悬挂调用
   assert.ok(hanging && typeof hanging.then === 'function');
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.equal(fetchLog.length, 1);
@@ -766,9 +805,11 @@ test('半开探测在 handler 永不 settle 时也会释放 halfOpenInFlight', a
   assert.equal(b.coolingDown, false);
   assert.equal(b.ok, 0, 'trace 未结束前不应把业务结果记为成功');
 
-  // 重新导入同名正常脚本（运行态按源保留，但半开锁已释放）：下一次请求必须能再次试探并成功
+  // 重新导入同名正常脚本（运行态按源保留，但半开锁已释放）：卸载旧悬挂 trace 记失败后冷却 40ms，
+  // 等冷却到期；若半开锁仍卡在 true 会被 BACKEND_COOLDOWN 拦截，因此下一次请求必须能再次试探并成功
   fetchLog = [];
   await importScript(name, makeBackendSource(name, [url]));
+  await new Promise((resolve) => setTimeout(resolve, 55));
   const recovered = await callSource(name);
   assert.equal(recovered.url, cdn);
   assert.equal(fetchLog.length, 1, '半开锁释放后应允许新的试探请求真正发出');
@@ -821,4 +862,81 @@ test('安全：原型键不污染 Object.prototype，拒绝 __proto__/constructo
   const own = backendOf('toString', 'api.s.toString.test/x');
   assert.equal(own.enabled, false);
   assert.equal(({}).enabled, undefined);
+});
+
+
+test('看门狗：handler 永不 settle 会超时释放同源槽位并 drain 后续请求，晚到 settle 不重复释放', async () => {
+  resetAll();
+  const name = '看门狗挂起源';
+  const url = 'https://api.watchdog.test/music/url';
+  const cdn = 'https://cdn.example.test/watchdog.flac';
+  makeFetchMap({ [url]: { status: 200, body: JSON.stringify({ url: cdn }) } });
+  setHandlerWatchdogMsForTest(40);
+  try {
+    await importScript(name, makeWatchdogSource(name, url));
+    const p1 = callSource(name, 'tx', 'flac'); // handler 永不 settle
+    const p2 = callSource(name, 'tx', '320k'); // 排队等待
+    const started = Date.now();
+    await assert.rejects(p1, (err) => err && err.code === 'HANDLER_TIMEOUT' && /timeout/i.test(err.message));
+    const waited = Date.now() - started;
+    assert.ok(waited >= 25, '看门狗应在窗口约 40ms 后触发，实际 ' + waited + 'ms');
+    assert.ok(waited < 1000, '不应永久挂起，实际 ' + waited + 'ms');
+    const r2 = await p2;
+    assert.equal(r2.url, cdn, '看门狗释放槽位后，后续同源请求应真正执行并成功');
+    assert.equal(fetchLog.length, 1);
+
+    // 晚到 settle：handler 原 Promise 在 90ms 后才 resolve，但看门狗 40ms 已判超时
+    fetchLog = [];
+    const pLate = callSource(name, 'tx', '128k');
+    const p3 = callSource(name, 'tx', '320k');
+    await assert.rejects(pLate, (err) => err && err.code === 'HANDLER_TIMEOUT');
+    const r3 = await p3;
+    assert.equal(r3.url, cdn);
+    assert.equal(fetchLog.length, 1);
+    await new Promise((resolve) => setTimeout(resolve, 110)); // 等晚到的原 Promise resolve
+    // 晚到 settle 不得重复释放/破坏队列：后续请求继续正常执行
+    const r4 = await callSource(name, 'tx', '320k');
+    assert.equal(r4.url, cdn);
+    assert.equal(fetchLog.length, 2);
+    const b = backendOf(name, 'api.watchdog.test/music/url');
+    assert.equal(b.calls, 3);
+    assert.equal(b.ok, 3);
+    assert.equal(b.fail, 0);
+  } finally {
+    setHandlerWatchdogMsForTest();
+  }
+  assert.equal(setHandlerWatchdogMsForTest(), 7000, '默认看门狗窗口应为 TIMEOUT + 2000ms');
+});
+
+test('看门狗不干扰正常快速 handler：短窗口下并发串行调用均正常返回', async () => {
+  resetAll();
+  const name = '看门狗正常源';
+  const url = 'https://api.fastwatch.test/music/url';
+  const cdn = 'https://cdn.example.test/fastwatch.flac';
+  makeFetchMap({ [url]: { status: 200, body: JSON.stringify({ url: cdn }) } });
+  setHandlerWatchdogMsForTest(40);
+  try {
+    await importScript(name, makeBackendSource(name, [url]));
+    const [r1, r2, r3] = await Promise.all([
+      callSource(name, 'tx', '128k'),
+      callSource(name, 'tx', '320k'),
+      callSource(name, 'tx', 'flac'),
+    ]);
+    assert.equal(r1.url, cdn);
+    assert.equal(r2.url, cdn);
+    assert.equal(r3.url, cdn);
+    assert.equal(fetchLog.length, 3);
+    // 正常 settle 已清除看门狗：等待超过窗口后再次调用仍正常且没有额外超时/释放
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const r4 = await callSource(name, 'tx', '320k');
+    assert.equal(r4.url, cdn);
+    assert.equal(fetchLog.length, 4);
+    const b = backendOf(name, 'api.fastwatch.test/music/url');
+    assert.equal(b.calls, 4);
+    assert.equal(b.ok, 4);
+    assert.equal(b.fail, 0);
+    assert.equal(b.timeouts, 0);
+  } finally {
+    setHandlerWatchdogMsForTest();
+  }
 });
