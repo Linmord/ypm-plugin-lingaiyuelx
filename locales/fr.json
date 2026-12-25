@@ -238,7 +238,7 @@
   "歌单顺序已变化，请重新打开后再排序": "L'ordre de la playlist a changé. Rouvrez-la avant de la réordonner",
   "QQ 音乐账号已切换，请重新打开歌单后再排序": "Le compte QQ Music a changé. Rouvrez la playlist avant de la réordonner",
   "网易云账号已切换，请重新打开歌单后再排序": "Le compte NetEase Cloud Music a changé. Rouvrez la playlist avant de la réordonner",
-  "这个歌单超过 300 首，暂不支持拖拽排序": "Cette playlist dépasse 300 morceaux et ne peut pas être réordonnée",
+  "这个歌单超过 10000 首，暂不支持拖拽排序": "Cette playlist dépasse 10000 morceaux et ne peut pas être réordonnée",
   "QQ 音乐没有返回有效的歌单目录编号，无法排序": "QQ Music n'a pas renvoyé d'identifiant de dossier valide",
   "QQ 音乐没有返回完整的歌单曲目，无法排序": "QQ Music n'a pas renvoyé la liste complète des morceaux",
   "QQ 音乐没有返回完整的歌曲编号，无法排序": "QQ Music n'a pas renvoyé tous les identifiants de morceaux",

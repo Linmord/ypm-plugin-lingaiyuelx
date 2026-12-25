@@ -114,10 +114,10 @@ const midsOf = (rows) => rows.map((row) => row.mid);
 const writes = () => calls.filter((c) => c.channel === 'write');
 
 function installRoutes({ rows, created = createdPlaylists(), total = rows.length, onWrite } = {}) {
-  const state = { rows: rows.slice(), created, total, songBeginCalls: 0 };
+  const state = { rows: rows.slice(), created, total, songBeginCalls: 0, dissCalls: [] };
   handler = async (call) => {
     if (call.channel === 'web') {
-      const visible = state.rows.slice(0, 300);
+      const visible = state.rows.slice(0, 10000);
       return {
         code: 0,
         cdlist: [{
@@ -133,7 +133,8 @@ function installRoutes({ rows, created = createdPlaylists(), total = rows.length
     }
     if (call.channel === 'cgi' && call.module === 'music.srfDissInfo.DissInfo' && call.method === 'CgiGetDiss') {
       const begin = Number(call.param?.song_begin || 0);
-      const size = Number(call.param?.song_num || 300);
+      const size = Number(call.param?.song_num || 1000);
+      state.dissCalls.push({ begin, size });
       if (begin === 0) state.songBeginCalls++;
       const requestedTid = Number(call.param?.disstid);
       const matched = state.created.find((item) => Number(item.tid) === requestedTid);
@@ -317,7 +318,7 @@ await runCase('并发两次 movePlaylistTrack 串行执行，第二次读取发�
         disstid: PLAYLIST_ID,
         dirinfo: { id: TID, dirid: DIR_ID },
         total_song_num: state.length,
-        songlist: state.slice(begin, begin + 300),
+        songlist: state.slice(begin, begin + 1000),
       }] });
     }
     if (call.channel === 'write' && call.method === 'SeqSonglist') {
@@ -345,17 +346,26 @@ await runCase('并发两次 movePlaylistTrack 串行执行，第二次读取发�
   assert.deepEqual(allWrites[1].param.v_songPair.map((x) => x.songId), [100002, 100001, 100000]);
 });
 
-await runCase('超过 300 首被截断的歌单与分页读取不全均拒绝写入', async () => {
+await runCase('超过 10000 首被截断的歌单与分页读取不全均拒绝写入', async () => {
   reset(OWNER);
-  // 1) 打开时被截断（total > 300）
+  // 1) 打开时被截断（total > 10000）；小 mock 数组 + 显式 total 即可触发截断语义。
   const bigRows = makeRows(Array.from({ length: 300 }, (_, i) => 'm' + i));
-  installRoutes({ rows: bigRows, total: 305 });
+  installRoutes({ rows: bigRows, total: 10001 });
   const opened = await playlist({ id: PLAYLIST_ID });
   assert.equal(opened.truncated, true);
   calls.length = 0;
   await assert.rejects(
     () => movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 1 }),
-    (e) => e.code === 'unsupported' && /超过 300 首/.test(e.message),
+    (e) => e.code === 'unsupported' && /超过 10000 首/.test(e.message),
+  );
+  assert.equal(writes().length, 0);
+
+  // 1b) 无截断缓存但远端 total 超过 10000，也必须在写入前拒绝。
+  reset(OWNER);
+  installRoutes({ rows: bigRows, total: 10001 });
+  await assert.rejects(
+    () => movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 1 }),
+    (e) => e.code === 'unsupported' && /超过 10000 首/.test(e.message),
   );
   assert.equal(writes().length, 0);
 
@@ -383,6 +393,106 @@ await runCase('超过 300 首被截断的歌单与分页读取不全均拒绝写
     (e) => e.code === 'unavailable' && /没有返回完整的歌单曲目/.test(e.message),
   );
   assert.equal(writes().length, 0, '不得发送不完整的 v_songPair');
+});
+
+await runCase('5000 首歌单跨 5 页拉全量并写回完整 v_songPair（不受旧 10 页上限误杀）', async () => {
+  reset(OWNER);
+  const all = makeRows(Array.from({ length: 5000 }, (_, i) => 'm' + i));
+  const state = installRoutes({ rows: all });
+  const opened = await playlist({ id: PLAYLIST_ID });
+  assert.equal(opened.truncated, false);
+  assert.equal(opened.tracks.length, 5000);
+  calls.length = 0;
+  await movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 1 });
+  assert.deepEqual(state.dissCalls, [
+    { begin: 0, size: 1000 }, { begin: 1000, size: 1000 }, { begin: 2000, size: 1000 },
+    { begin: 3000, size: 1000 }, { begin: 4000, size: 1000 },
+  ]);
+  assert.equal(writes().length, 1);
+  const write = writes()[0];
+  assert.equal(write.param.dirId, DIR_ID);
+  assert.equal(write.param.tid, 0);
+  assert.equal(write.param.v_songPair.length, 5000);
+  assert.equal(write.param.v_songPair[0].songId, all[1].id);
+  assert.equal(write.param.v_songPair[1].songId, all[0].id);
+  assert.equal(write.param.v_songPair[4999].songId, all[4999].id);
+  assert.equal(new Set(write.param.v_songPair.map((x) => x.songId)).size, 5000);
+});
+
+await runCase('分页中途空页或累计超出 total 均 fail-closed，0 次 SeqSonglist', async () => {
+  for (const mode of ['empty', 'overflow']) {
+    reset(OWNER);
+    const rows = makeRows(Array.from({ length: 3000 }, (_, i) => 'm' + i));
+    const total = mode === 'overflow' ? 2500 : rows.length;
+    handler = async (call) => {
+      if (call.channel === 'cgi' && call.method === 'GetPlaylistByUin') {
+        return cgiResult({ v_playlist: createdPlaylists() });
+      }
+      if (call.channel === 'cgi' && call.method === 'CgiGetDiss') {
+        const begin = Number(call.param?.song_begin || 0);
+        const size = Number(call.param?.song_num || 1000);
+        let slice = rows.slice(begin, begin + size);
+        if (mode === 'empty' && begin === 1000) slice = [];
+        if (mode === 'overflow' && begin === 1000) slice = rows.slice(begin, begin + size + 600);
+        return cgiResult({ cdlist: [{
+          disstid: String(TID), dirinfo: { id: TID, dirid: DIR_ID },
+          total_song_num: total, songlist: slice,
+        }] });
+      }
+      if (call.channel === 'write') return writeResult();
+      return cgiResult({});
+    };
+    await assert.rejects(
+      () => movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 1 }),
+      (e) => e.code === 'unavailable' && /没有返回完整的歌单曲目/.test(e.message),
+      mode,
+    );
+    assert.equal(writes().length, 0, `${mode} 不得发送任何 SeqSonglist`);
+  }
+});
+
+await runCase('CgiGetDiss 报 500003 回退 uniform_get_Dissinfo 拉全量成功；回退也失败则 0 写', async () => {
+  const rows = makeRows(['mA', 'mB', 'mC']);
+  reset(OWNER);
+  handler = async (call) => {
+    if (call.channel === 'cgi' && call.method === 'GetPlaylistByUin') {
+      return cgiResult({ v_playlist: createdPlaylists() });
+    }
+    if (call.channel === 'cgi' && call.method === 'CgiGetDiss') {
+      return { code: 500003, req_0: { code: 500003, data: {} } };
+    }
+    if (call.channel === 'cgi' && call.method === 'uniform_get_Dissinfo') {
+      const begin = Number(call.param?.song_begin || 0);
+      const size = Number(call.param?.song_num || 1000);
+      return cgiResult({ cdlist: [{
+        disstid: String(TID), dirinfo: { id: TID, dirid: DIR_ID },
+        total_song_num: rows.length, songlist: rows.slice(begin, begin + size),
+      }] });
+    }
+    if (call.channel === 'write') return writeResult();
+    return cgiResult({});
+  };
+  await playlist({ id: PLAYLIST_ID });
+  calls.length = 0;
+  await movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 1 });
+  assert.ok(calls.some((c) => c.method === 'uniform_get_Dissinfo'), '应回退备用接口');
+  assert.equal(writes().length, 1);
+  assert.deepEqual(writes()[0].param.v_songPair.map((x) => x.songId), [100001, 100000, 100002]);
+
+  reset(OWNER);
+  handler = async (call) => {
+    if (call.channel === 'cgi' && call.method === 'GetPlaylistByUin') {
+      return cgiResult({ v_playlist: createdPlaylists() });
+    }
+    if (call.channel === 'cgi') return { code: 500003, req_0: { code: 500003, data: {} } };
+    if (call.channel === 'write') return writeResult();
+    return cgiResult({});
+  };
+  await assert.rejects(
+    () => movePlaylistTrack({ id: PLAYLIST_ID, from: 0, to: 1 }),
+    (e) => e.code === 'failed' && /500003/.test(e.message),
+  );
+  assert.equal(writes().length, 0, '回退仍失败时 fail-closed');
 });
 
 after(() => {
