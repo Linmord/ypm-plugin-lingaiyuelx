@@ -1804,8 +1804,20 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
       try {
         const text = await fetchText(url);
         if (text.length < 80) { errors.push('内容过短'); continue; }
-        if (/^\s*<!doctype html|<html[\s>]/i.test(text)) { errors.push('返回了网页'); continue; }
-        if (!/globalThis\.lx|EVENT_NAMES/.test(text)) { errors.push('不是洛雪音源脚本'); continue; }
+        if (text.length > 4 * 1024 * 1024) { errors.push('内容过大'); continue; }
+        const head = String(text).replace(/^\uFEFF/, '').trimStart().slice(0, 4096);
+        if (/^(?:<!doctype\s+html\b|<html[\s>]|<head[\s>]|<body[\s>]|<\?xml\b[\s\S]*?<html[\s>])/i.test(head)) {
+          errors.push('返回了网页');
+          continue;
+        }
+        // 控制台是 Node 进程，不能直接用插件的 QuickJS lx 沙箱；
+        // 这里只做 HTML / 体积 / 语法快速校验，最终动态执行校验由插件侧 api.importSource 完成。
+        try {
+          new Function(text);
+        } catch (e) {
+          errors.push('不是洛雪音源脚本（语法错误：' + sanitizeMessage(e) + '）');
+          continue;
+        }
         return { text, url };
       } catch (e) {
         errors.push(sanitizeMessage(e));

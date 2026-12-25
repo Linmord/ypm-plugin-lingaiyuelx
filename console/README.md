@@ -75,7 +75,7 @@ Node shim 每次读写 `storage.json` 前会检查磁盘上的新版本，避免
 ## 音源订阅与健康检查
 
 - 内置四个订阅仓库：`liuyunss/LX-source`（`master` 分支 `README.md` 音源列表 + `SOURCE_STATUS` 每日检测表）、`pdone/lx-music-source`（`main` 分支 `README.md` 音源列表 + `health-status` 分支 `health-state.json` 每日检测结果）、`dialen2/lx-music-source`（`main` 分支直连主脚本 `lx-source.js`）与 `Miao-moe/Lumen-Music-Source`（`main` 分支直连主脚本 `lumen.js`）。前两个仓库每次同步只自动导入明确检测为「可用」的音源，`失效`、`异常` 或没有检测结果的条目会跳过；后两个官方仓库直接导入各自最新主脚本。
-- 控制台还支持添加自定义仓库：输入 GitHub 仓库地址或 raw/jsDelivr `.js` 直链，可选分支、脚本路径与显示名称。仓库留空脚本路径时先用 GitHub tree 自动发现 `.js`，读取内容验证 `globalThis.lx` / `EVENT_NAMES` 后再作为音源导入；GitHub API 受限时回落 README 解析。自定义项保存在 `subscription.json.customRepos`，与内置仓库共用跨仓库去重与镜像下载；移除自定义项时会清理它导入的音源。
+- 控制台还支持添加自定义仓库：输入 GitHub 仓库地址或 raw/jsDelivr `.js` 直链，可选分支、脚本路径与显示名称。仓库留空脚本路径时先用 GitHub tree 自动发现 `.js`，读取内容做 HTML / 体积 / 语法快速校验后再作为音源导入，最终由插件侧动态执行确认初始化并注册音源（支持混淆脚本）；GitHub API 受限时回落 README 解析。自定义项保存在 `subscription.json.customRepos`，与内置仓库共用跨仓库去重与镜像下载；移除自定义项时会清理它导入的音源。
 - 跨仓库按脚本 `@name` 去重，优先保留版本号更高的脚本（例如 `liuyunss` 快照中的旧 Dialen 会被官方仓库新版自动覆盖）；已有订阅项沿用原名称更新，手动导入的同源脚本不重复导入，用户移除的源继续受 `suppressed` 保护。旧版 v1 订阅配置自动迁移。每个下载地址自动附带 `fastly.jsdelivr.net` / `gcore.jsdelivr.net` / `testingcf.jsdelivr.net` 镜像、GitHub raw 与多个 `gh-proxy` 代理备用线路，README 与检测结果也按 CDN、raw 与代理依次重试。
 - 控制台启动后自动同步订阅（之后每 6 小时）；自动同步只更新音源列表，**不自动执行健康检查**，也不会改写现有健康记录或路由表。健康检查仅在手动点击「同步并检查」「立即检查」「重新启用」或手动评测时运行，没有后台定时巡检。洛雪脚本自身在 `inited` 后挂载的后台 `setTimeout` 以及所有 `setInterval` 也会被沙箱拦截，只保留初始化阶段短定时器与请求处理期间的超时/重试定时器。
 - 检查/评测的请求节拍与状态保护：同一音源相邻格间隔 300ms，多后端源 1.2 秒；平台之间 0.5 秒（多后端 1.5 秒），多后端源之间 1.5 秒。手动检查中单后端源以 2 并发跑，多后端聚合源放在单后端之后逐个串行执行，避免每个聚合源内部的多后端并发叠加。同一音源同一时刻只允许一条请求在跑；如果外层 5 秒超时但脚本仍在后台运行，会先等最多 3 秒让它自行收尾，仍未结束则该格记为取址超时并跳过下一次叠发，避免撞上源内限流/冷却。多后端源基础档 `128k` 失败时仍继续尝试 `320k / 无损`（仅超时或冷却才短路），避免只保留中高档的聚合源被误禁用。

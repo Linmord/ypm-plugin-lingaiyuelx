@@ -28,6 +28,12 @@ const MAX_SCRIPTS = 50;
 const TIMEOUT = 5000;
 /** 等脚本异步上报 inited 的上限（毫秒）。同步上报的脚本不受影响 */
 const INITED_WAIT = 2000;
+/** 动态探测等异步 inited 的上限（毫秒）：与 INITED_WAIT 同量级且更短 */
+const PROBE_WAIT = Math.min(INITED_WAIT, 1500);
+/** 音源脚本长度与体积门槛（与控制台订阅拉取一致） */
+const MIN_SCRIPT_LENGTH = 80;
+const MAX_SCRIPT_SIZE = 2 * 1024 * 1024;
+const MAX_FETCH_SCRIPT_SIZE = 4 * 1024 * 1024;
 /** 播放前对返回地址做 Range 试播校验的超时（毫秒） */
 const PREFLIGHT_TIMEOUT = 2500;
 /** 单次回落取址 + 试播的总预算（毫秒）；QQ 可用源较少，封顶 10 秒避免连续等待慢源 */
@@ -803,7 +809,7 @@ function loadInto(name, source, importedAt, extra = {}) {
   if (!key) fail('setup', '请给音源起一个名字');
   if (loaded.size >= MAX_SCRIPTS && !loaded.has(key)) fail('setup', t('最多导入 {n} 个音源', { n: MAX_SCRIPTS }));
   if (!fullText.trim()) fail('setup', '脚本内容为空');
-  if (fullText.length > 2 * 1024 * 1024) fail('setup', '脚本过大（上限 2 MB）');
+  if (fullText.length > MAX_SCRIPT_SIZE) fail('setup', '脚本过大（上限 2 MB）');
 
   const scriptInfo = parseScriptInfo(fullText, key);
   const infoName = scriptInfo.name || key;
@@ -878,19 +884,120 @@ function loadInto(name, source, importedAt, extra = {}) {
 function waitInited(sandbox, ms) {
   return new Promise((resolve) => {
     let done = false;
+    let timerId = null;
     const finish = (value) => {
       if (done) return;
       done = true;
       sandbox.onInited = null;
+      if (timerId !== null) {
+        try { clearTimeout(timerId); } catch (_) { /* 已清除 */ }
+      }
       resolve(value);
     };
     sandbox.onInited = finish;
     try {
-      setTimeout(() => finish(sandbox.inited), ms);
+      timerId = setTimeout(() => finish(sandbox.inited), ms);
     } catch (_) {
       finish(sandbox.inited);
     }
   });
+}
+
+/** 判断下载内容是否为 HTML 页面（错误页 / 登录页 / 网关提示），而非 JS 脚本 */
+function looksLikeHtml(text) {
+  const head = String(text || '').replace(/^\uFEFF/, '').trimStart().slice(0, 4096);
+  return /^(?:<!doctype\s+html\b|<html[\s>]|<head[\s>]|<body[\s>]|<\?xml\b[\s\S]*?<html[\s>])/i.test(head);
+}
+
+/**
+ * 下载后的快速安全检查：空 / 过短 / 过大 / HTML / 语法错误。
+ * 不做明文字符串匹配，混淆脚本照样放行；真正的洛雪校验交给后续动态执行。
+ * @returns {string|null} 失败原因，通过返回 null
+ */
+function checkScriptText(text) {
+  const source = String(text || '');
+  if (!source.trim()) return '脚本内容为空';
+  if (source.trim().length < MIN_SCRIPT_LENGTH) return '内容过短';
+  if (source.length > MAX_SCRIPT_SIZE) return '内容过大';
+  if (looksLikeHtml(source)) return '返回了网页，不是洛雪音源脚本';
+  try {
+    // 只编译不执行：提前拦下语法错误的脚本，避免把坏内容交给导入流程
+    new Function(source);
+  } catch (e) {
+    return '脚本语法错误：' + (e && e.message ? e.message : String(e));
+  }
+  return null;
+}
+
+/** register 与动态探测共用的初始化/处理器校验，标准完全一致 */
+function validateRegistration(lx, inited, timerRuntime = null) {
+  if (!inited) {
+    clearTimerRuntime(timerRuntime);
+    fail('failed', t('音源脚本没有完成初始化（send inited 未调用或 status 不为 true）'));
+  }
+  // 洛雪桌面端不要求带 status：pdone/lx-music-source 里非常刀、全豆要、幻音、溯音、
+  // helloworld 都只发 { openDevTools, sources }，按 status !== true 判会把这些正常源全部误杀。
+  if (inited.status === false) {
+    clearTimerRuntime(timerRuntime);
+    fail('failed', t('音源脚本自报初始化失败：{msg}', { msg: String(inited.message || '').trim() || '（脚本没有给原因）' }));
+  }
+  if (typeof lx.__handlers.request !== 'function') {
+    clearTimerRuntime(timerRuntime);
+    fail('failed', t('音源脚本没有注册 request 回调（未注册任何音源）'));
+  }
+  return Object.keys(inited.sources || {});
+}
+
+/**
+ * 动态探测一份脚本能否在隔离沙箱里正常初始化并注册音源。
+ * 复用 createHost / createScriptTimerRuntime / waitInited，与 loadInto + register 同标准，
+ * 但不持久化、不污染 loaded / currentOrder / 缓存 / 基线；结束后恢复 globalThis.lx 并清理所有脚本定时器。
+ * @returns {Promise<{ok: true, sources: string[], inited: object}|{ok: false, reason: string}>}
+ */
+export async function probeScript(name, source, { timeoutMs = PROBE_WAIT } = {}) {
+  const fastError = checkScriptText(source);
+  if (fastError) return { ok: false, reason: fastError };
+  const text = String(source);
+  const key = String(name || '').trim() || 'probe';
+  const sandbox = { inited: null, updateAlert: null };
+  const lx = createHost(key, sandbox, text);
+  const timerRuntime = createScriptTimerRuntime(sandbox);
+  const previous = globalThis.lx;
+  let executionError = null;
+  try {
+    globalThis.lx = lx;
+    new Function('lx', 'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', text)(
+      lx,
+      createScriptConsole(true),
+      timerRuntime.setTimeout,
+      timerRuntime.setInterval,
+      timerRuntime.clearTimeout,
+      timerRuntime.clearInterval,
+    );
+  } catch (e) {
+    executionError = e;
+    clearTimerRuntime(timerRuntime);
+  } finally {
+    if (previous === undefined) delete globalThis.lx; else globalThis.lx = previous;
+  }
+  if (executionError) {
+    const msg = executionError && executionError.message ? executionError.message : String(executionError);
+    return {
+      ok: false,
+      reason: executionError instanceof SyntaxError
+        ? t('脚本语法错误：{msg}', { msg })
+        : t('音源脚本执行失败：{msg}', { msg }),
+    };
+  }
+  try {
+    const inited = sandbox.inited || await waitInited(sandbox, timeoutMs);
+    const sources = validateRegistration(lx, inited, timerRuntime);
+    return { ok: true, sources, inited };
+  } catch (e) {
+    return { ok: false, reason: e && e.message ? e.message : String(e) };
+  } finally {
+    clearTimerRuntime(timerRuntime);
+  }
 }
 
 /** 校验 inited 并把音源登记进 loaded；同步与异步两条路径共用 */
@@ -1102,28 +1209,14 @@ function detectBackendProfile(source) {
 
 function register(key, text, lx, inited, importedAt, extra = {}) {
   const timerRuntime = extra.timerRuntime || null;
-  if (!inited) {
-    clearTimerRuntime(timerRuntime);
-    fail('failed', t('音源脚本没有完成初始化（send inited 未调用或 status 不为 true）'));
-  }
-  // 洛雪桌面端不要求带 status：pdone/lx-music-source 里非常刀、全豆要、幻音、溯音、
-  // helloworld 都只发 { openDevTools, sources }，按 status !== true 判会把这些正常源全部误杀。
-  if (inited.status === false) {
-    clearTimerRuntime(timerRuntime);
-    fail('failed', t('音源脚本自报初始化失败：{msg}', { msg: String(inited.message || '').trim() || '（脚本没有给原因）' }));
-  }
+  const sources = validateRegistration(lx, inited, timerRuntime);
   const sourceInfo = inited.sources || {};
-  const sources = Object.keys(sourceInfo);
   const qualities = {};
   for (const source of sources) {
     const values = sourceInfo[source]?.qualitys;
     qualities[source] = Array.isArray(values) ? values.map(String) : [];
   }
   const rawHandler = lx.__handlers.request;
-  if (typeof rawHandler !== 'function') {
-    clearTimerRuntime(timerRuntime);
-    fail('failed', t('音源脚本没有注册 request 回调'));
-  }
   const handler = (payload) => {
     if (timerRuntime) timerRuntime.activeRequests++;
     let result;
@@ -1292,10 +1385,9 @@ export async function importFromUrl(name, url, meta = {}) {
 
   const text = await response.text();
   if (!text || !text.trim()) fail('failed', '下载到的脚本是空的');
-  // 下载回来的必须像洛雪音源，避免误把 HTML 错误页当脚本执行
-  if (!/globalThis\.lx|EVENT_NAMES/.test(text)) {
-    fail('failed', '这个地址返回的内容不像洛雪音源脚本（缺少 globalThis.lx）');
-  }
+  // 先快速拦下 HTML 错误页 / 语法错误 / 体积异常，再交给 importScript 真实执行校验（支持混淆脚本）
+  const fastError = checkScriptText(text);
+  if (fastError) fail('failed', '这个地址返回的内容不像洛雪音源脚本：' + fastError);
 
   const info = await importScript(key, text, { ...meta, origin: target });
   console.warn('[luoxue] 从网络导入「' + key + '」: ' + target);
@@ -2539,15 +2631,18 @@ function nextRefreshItem(state) {
   return null;
 }
 
-async function refreshScriptOrigin(item) {
+/** 导出供自动维护内部与回归测试直接调用 */
+export async function refreshScriptOrigin(item) {
   const response = await fetch(unwrapMaskedUrl(item.origin), {
     headers: { 'User-Agent': PROBE_UA },
     signal: AbortSignal.timeout(cappedTimeoutMs(15000)),
   });
   if (!response.ok) throw new Error('HTTP ' + response.status);
   const text = await response.text();
-  if (!text || !text.trim() || text.length > 4 * 1024 * 1024) throw new Error('脚本内容异常');
-  if (!/globalThis\.lx|EVENT_NAMES/.test(text)) throw new Error('返回内容不像洛雪脚本');
+  if (!text || !text.trim() || text.length > MAX_FETCH_SCRIPT_SIZE) throw new Error('脚本内容异常');
+  // 先动态校验新版确实能初始化并注册音源，再写回 STORE_FILE，避免把旧的好脚本覆盖成坏脚本
+  const probe = await probeScript(item.name, text);
+  if (!probe.ok) throw new Error('新版洛雪脚本校验失败：' + probe.reason);
   if (fingerprint(text) === fingerprint(item.source)) return false;
   const saved = readSavedState();
   const target = saved.scripts.find((entry) => scriptNameOf(entry) === scriptNameOf(item));
@@ -2877,15 +2972,16 @@ async function fetchRepoTargetPlayer(spec, kind, branch, name) {
   throw new Error((kind === 'readme' ? '订阅仓库说明获取失败：' : '订阅仓库每日检测结果获取失败：') + errors.join('；'));
 }
 
-async function fetchScriptPlayer(candidate) {
+export async function fetchScriptPlayer(candidate) {
   const errors = [];
   for (const url of candidate.urls || []) {
     try {
       const text = await fetchTextPlayer(url, 15000);
-      if (text.length < 80) { errors.push('内容过短'); continue; }
-      if (text.length > 4 * 1024 * 1024) { errors.push('内容过大'); continue; }
-      if (/^\s*<!doctype html|<html[\s>]/i.test(text)) { errors.push('返回了网页'); continue; }
-      if (!/globalThis\.lx|EVENT_NAMES/.test(text)) { errors.push('不是洛雪音源脚本'); continue; }
+      if (text.length < MIN_SCRIPT_LENGTH) { errors.push('内容过短'); continue; }
+      if (text.length > MAX_FETCH_SCRIPT_SIZE) { errors.push('内容过大'); continue; }
+      if (looksLikeHtml(text)) { errors.push('返回了网页'); continue; }
+      const probe = await probeScript(candidate.name || 'probe', text);
+      if (!probe.ok) { errors.push('不是洛雪音源脚本：' + probe.reason); continue; }
       return { text, url };
     } catch (e) {
       errors.push(cleanErrorText(e));
