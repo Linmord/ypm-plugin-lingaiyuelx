@@ -198,6 +198,32 @@ function makeAsyncRaceSource(name, goodUrl, badUrl, platform = 'tx') {
   return source;
 }
 
+/** 观察快速失败回调是否在当前调用栈同步触发 */
+function makeCallbackTimingSource(name, url, platform = 'tx') {
+  const source = `/* @name ${name} */
+(function () {
+  var _d = function (raw) { return String.fromCharCode.apply(null, raw.split(',').map(Number)); };
+  var _lx = globalThis[${lit('lx')}];
+  _lx[${lit('on')}](${lit('request')}, function (payload) {
+    if (payload.action !== ${lit('musicUrl')}) return Promise.reject(new Error('unsupported'));
+    return new Promise(function (resolve) {
+      var sync = true;
+      _lx[${lit('request')}](${lit(url)}, { method: ${lit('GET')}, timeout: 1500 }, function () {
+        resolve(sync ? ${lit('https://cdn.example.test/sync')} : ${lit('https://cdn.example.test/async')});
+      });
+      sync = false;
+    });
+  });
+  var _sources = {};
+  _sources[${lit(platform)}] = { name: ${lit(platform)}, qualitys: [${lit('128k')}, ${lit('320k')}, ${lit('flac')}] };
+  _lx[${lit('send')}](${lit('inited')}, { status: true, sources: _sources });
+})();
+`;
+  assert.doesNotMatch(source, /globalThis\.lx|\.request\(/);
+  assert.doesNotMatch(source, /https?:\/\//);
+  return source;
+}
+
 async function callSource(name, platform = 'tx', quality = '320k') {
   const loaded = await getLoadedSources();
   const entry = loaded.find((item) => item.name === name);
@@ -739,4 +765,60 @@ test('半开探测在 handler 永不 settle 时也会释放 halfOpenInFlight', a
   assert.equal(b.halfOpenInFlight, false, 'handler 不 settle 时探测锁也应释放');
   assert.equal(b.coolingDown, false);
   assert.equal(b.ok, 0, 'trace 未结束前不应把业务结果记为成功');
+
+  // 重新导入同名正常脚本（运行态按源保留，但半开锁已释放）：下一次请求必须能再次试探并成功
+  fetchLog = [];
+  await importScript(name, makeBackendSource(name, [url]));
+  const recovered = await callSource(name);
+  assert.equal(recovered.url, cdn);
+  assert.equal(fetchLog.length, 1, '半开锁释放后应允许新的试探请求真正发出');
+  b = backendOf(name, 'api.hang.test/music/url');
+  assert.equal(b.ok, 1);
+  assert.equal(b.halfOpenInFlight, false);
+  assert.equal(b.coolingDown, false);
+  assert.equal(b.cooldownUntil, 0);
+  assert.equal(b.consecutiveFailures, 0);
+});
+
+test('禁用快速失败回调异步触发（与 LX 回调时序一致），不消耗真实网络', async () => {
+  resetAll();
+  const name = '异步回调源';
+  const url = 'https://api.async-cb.test/music/url';
+  await importScript(name, makeCallbackTimingSource(name, url));
+  setSourceBackendPolicy(name, url, { enabled: false });
+  fetchLog = [];
+  const result = await callSource(name);
+  assert.equal(result.url, 'https://cdn.example.test/async', '禁用回调不应在 lx.request 同步栈内触发');
+  assert.equal(fetchLog.length, 0);
+  const b = backendOf(name, 'api.async-cb.test/music/url');
+  assert.equal(b.blocked, 1);
+});
+
+test('安全：原型键不污染 Object.prototype，拒绝 __proto__/constructor/prototype 并可安全读取外部恶意策略', async () => {
+  resetAll();
+  assert.equal(({}).enabled, undefined);
+  assert.equal(Object.prototype.enabled, undefined);
+  assert.equal(Object.prototype.priority, undefined);
+  assert.throws(() => setSourceBackendPolicy('__proto__', 'api.p.test/x', { enabled: false }), /非法/);
+  assert.throws(() => setSourceBackendPolicy('normal-src', '__proto__', { enabled: false }), /非法/);
+  assert.throws(() => setSourceBackendPolicy('normal-src', 'constructor', { enabled: false }), /非法/);
+  assert.throws(() => setSourceBackendPolicy('normal-src', 'prototype', { enabled: false }), /非法/);
+  assert.equal(({}).enabled, undefined);
+  assert.equal(Object.prototype.enabled, undefined);
+
+  const malicious = JSON.parse('{"version":1,"sources":{"__proto__":{"constructor":{"enabled":false}},"safe-src":{"__proto__":{"enabled":false},"api.safe.test/x":{"enabled":false,"priority":4}}}}');
+  files.set(BACKENDS_FILE, JSON.stringify(malicious));
+  const safe = backendOf('safe-src', 'api.safe.test/x');
+  assert.equal(safe.enabled, false);
+  assert.equal(safe.priority, 4);
+  const safeList = listSourceBackends('safe-src');
+  assert.equal(safeList.backends.length, 1);
+  assert.equal(safeList.backends.some((b) => b.key === '__proto__'), false);
+  assert.equal(({}).enabled, undefined);
+
+  // 非保留但继承名（toString）作为源名/普通 key 应正常工作，不命中原型链
+  setSourceBackendPolicy('toString', 'api.s.toString.test/x', { enabled: false });
+  const own = backendOf('toString', 'api.s.toString.test/x');
+  assert.equal(own.enabled, false);
+  assert.equal(({}).enabled, undefined);
 });

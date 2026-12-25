@@ -30,7 +30,7 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 
 归因语义：
 
-- 每次进入 `lx.request` 计 `calls`（包括被策略阻塞的调用）；禁用/冷却快速失败计 `blocked`，不发真实 `fetch`。
+- 每次进入 `lx.request` 计 `calls`（包括被策略阻塞的调用）；禁用/冷却快速失败计 `blocked`，不发真实 `fetch`，回调以 `setTimeout(0)` 异步触发以对齐 LX 回调时序。
 - 真实 HTTP 2xx 计 `httpOk`；非 2xx、网络错误、超时计 `httpFail / fail / consecutiveFailures`，超时额外计 `timeouts`。
 - `musicUrl` 成功归因：`register()` 包装的 handler 在调用原 `rawHandler` 前后开启 trace；每个 `lx.request` 归入当前 trace，回调在 trace 上下文中执行以把脚本回调里的下一跳请求继续归到同一 trace；同源 `musicUrl` 调用按到达顺序串行执行（排队完成后再开下一条 trace），避免异步脚本并发时把 A 的请求误归到 B 的 trace、进而把健康后端记失败；异步无同步栈的请求仍按同源活动 trace 兜底。
 - handler 成功后按结果 URL 匹配 trace 中的请求：优先响应体包含结果 URL（含 JSON 转义形式），其次请求 URL 相同，其次结果 URL 归一化后与后端 key 相同，最后兜底最近一次 HTTP 2xx 请求。命中的后端 `ok++`、对应 `(source 平台, quality)` 的 `routes[platform][quality].ok++`，并清空连续失败/冷却/半开标志。其他 HTTP 2xx 但未产出结果的尝试只记 `unattributed`，不记失败，避免误伤辅助接口。
@@ -71,7 +71,7 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 | `priority` / `preferred` / `tier` | `0` / `false` / `0` | 仅用于列表排序/语义提示；脚本内部调用顺序不可改写，优先级通过屏蔽其它后端让固定串行链快速失败来近似体现 |
 | `failureThreshold` | `3` | 连续真实失败/归因失败达到阈值进入冷却 |
 | `cooldownMs` | `0` | 冷却时长；默认 0 表示不自动冷却（避免单后端源短暂断网 3 次后恢复仍被拦 5 分钟），需要时显式配置 |
-| `timeoutMs` | `0` | 单请求超时覆盖，实际取与脚本超时、全局 `TIMEOUT(5000)` 的最小值 |
+| `timeoutMs` | `0` | 单请求超时覆盖，实际取与脚本超时、全局 `TIMEOUT(5000)` 的最小值；只能缩短，不能放宽脚本/宿主既有超时上限 |
 | `maxConcurrent` | `0` | 该后端并发上限；0 不限制 |
 | `minIntervalMs` | `0` | 该后端相邻请求启动的最小间隔；0 不限制 |
 
@@ -132,8 +132,10 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 8. 同源并发异步 `musicUrl` 串行 trace 归因，健康后端不被并发失败误记 fail；
 9. 默认策略不自动冷却：单后端连续失败 3 次恢复后立即真实请求；
 10. 半开探测在 handler 永不 settle 时也会释放 `halfOpenInFlight`；
-11. 后端上限 80 独立 key + overflow 桶策略对齐、`enabled` 非布尔拒绝。
+11. 后端上限 80 独立 key + overflow 桶策略对齐、`enabled` 非布尔拒绝；
+12. 禁用快速失败回调异步触发（同步栈内不调用）；
+13. 原型键安全：拒绝 `__proto__` / `constructor` / `prototype`、不会污染 `Object.prototype`、外部恶意策略被安全跳过。
 
 `tests/console-backends-route.test.mjs` 对控制台 `GET/POST /api/sources/backends` 与 `/reset` 做本地路由冒烟（随机端口 + 临时数据目录，不访问外网）。
 
-全量 `node --test tests/*.mjs` 通过（78/78）。
+全量 `node --test tests/*.mjs` 通过（80/80）。

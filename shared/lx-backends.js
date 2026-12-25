@@ -27,6 +27,11 @@ export const DEFAULT_POLICY = Object.freeze({
   minIntervalMs: 0,
 });
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const hasOwn = (obj, key) => Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key);
+const isForbiddenKey = (key) => FORBIDDEN_KEYS.has(String(key));
+const nullDict = () => Object.create(null);
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEX_RE = /^[0-9a-f]{16,}$/i;
 const LONG_OPAQUE_RE = /^[A-Za-z0-9_-]{24,}={0,2}$/;
@@ -138,7 +143,7 @@ function emptyRuntime() {
     lastSeen: 0,
     lastPolicy: basePolicy(),
     consecutiveFailures: 0,
-    routes: {},
+    routes: nullDict(),
     inFlight: 0,
     lastStartAt: 0,
     queue: [],
@@ -155,7 +160,7 @@ function emptySourceRuntime() {
 }
 
 function emptyPolicyState() {
-  return { version: BACKENDS_VERSION, sources: {} };
+  return { version: BACKENDS_VERSION, sources: nullDict() };
 }
 
 function normalizePolicyState(raw) {
@@ -164,10 +169,10 @@ function normalizePolicyState(raw) {
   const sources = raw.sources && typeof raw.sources === 'object' && !Array.isArray(raw.sources) ? raw.sources : null;
   if (!sources) return state;
   for (const [source, table] of Object.entries(sources)) {
-    if (!source || !table || typeof table !== 'object' || Array.isArray(table)) continue;
-    const out = {};
+    if (!source || isForbiddenKey(source) || !table || typeof table !== 'object' || Array.isArray(table)) continue;
+    const out = nullDict();
     for (const [key, policy] of Object.entries(table)) {
-      if (!key || !policy || typeof policy !== 'object' || Array.isArray(policy)) continue;
+      if (!key || isForbiddenKey(key) || !policy || typeof policy !== 'object' || Array.isArray(policy)) continue;
       const normalized = normalizePolicy(policy);
       if (Number.isFinite(Number(policy.updatedAt))) normalized.updatedAt = Number(policy.updatedAt);
       out[key] = normalized;
@@ -179,29 +184,33 @@ function normalizePolicyState(raw) {
 
 function ensureRoute(runtime, platform, quality) {
   if (!platform) return null;
-  const p = String(platform);
-  const q = String(quality || '') || 'default';
-  let table = runtime.routes[p];
+  if (!runtime.routes || typeof runtime.routes !== 'object') runtime.routes = nullDict();
+  const rawP = String(platform);
+  const p = isForbiddenKey(rawP) ? 'other' : rawP;
+  const rawQ = String(quality || '') || 'default';
+  const q = isForbiddenKey(rawQ) ? 'other' : rawQ;
+  let table = hasOwn(runtime.routes, p) ? runtime.routes[p] : null;
   if (!table) {
     if (Object.keys(runtime.routes).length >= MAX_ROUTE_PLATFORMS) {
-      table = runtime.routes.other || (runtime.routes.other = {});
+      table = hasOwn(runtime.routes, 'other') ? runtime.routes.other : (runtime.routes.other = nullDict());
     } else {
-      table = runtime.routes[p] = {};
+      table = nullDict();
+      runtime.routes[p] = table;
     }
   }
   let qKey = q;
-  if (!table[qKey] && Object.keys(table).length >= MAX_ROUTE_QUALITIES) qKey = 'other';
-  if (!table[qKey]) table[qKey] = { calls: 0, ok: 0, fail: 0, lastSeen: 0, lastSuccessAt: 0 };
+  if (!hasOwn(table, qKey) && Object.keys(table).length >= MAX_ROUTE_QUALITIES) qKey = 'other';
+  if (!hasOwn(table, qKey)) table[qKey] = { calls: 0, ok: 0, fail: 0, lastSeen: 0, lastSuccessAt: 0 };
   return table[qKey];
 }
 
 function cloneRoutes(routes) {
-  const out = {};
+  const out = nullDict();
   for (const [platform, table] of Object.entries(routes || {})) {
-    if (!table || typeof table !== 'object') continue;
-    const qs = {};
+    if (isForbiddenKey(platform) || !table || typeof table !== 'object') continue;
+    const qs = nullDict();
     for (const [quality, cell] of Object.entries(table)) {
-      if (!cell || typeof cell !== 'object') continue;
+      if (isForbiddenKey(quality) || !cell || typeof cell !== 'object') continue;
       qs[quality] = {
         calls: cell.calls || 0,
         ok: cell.ok || 0,
@@ -341,8 +350,8 @@ export function createBackendManager({ files = () => null, store = null, now = (
 
   function policyFor(source, key, policies) {
     const state = policies || readPolicies();
-    const table = state.sources[source];
-    const raw = table && table[key];
+    const table = hasOwn(state.sources, source) ? state.sources[source] : null;
+    const raw = table && hasOwn(table, key) ? table[key] : null;
     return raw ? normalizePolicy(raw) : basePolicy();
   }
 
@@ -387,14 +396,16 @@ export function createBackendManager({ files = () => null, store = null, now = (
   function listSource(source) {
     const name = String(source || '');
     const policies = readPolicies();
-    const table = policies.sources[name] || {};
+    const table = hasOwn(policies.sources, name) ? policies.sources[name] : nullDict();
     const rt = peekRuntime(name);
     const keys = new Set();
     if (rt) for (const key of rt.backends.keys()) keys.add(key);
-    for (const key of Object.keys(table)) keys.add(key);
+    for (const key of Object.keys(table)) {
+      if (!isForbiddenKey(key)) keys.add(key);
+    }
     const backends = [...keys].map((key) => {
       const runtime = rt && rt.backends.get(key) || emptyRuntime();
-      const rawPolicy = table[key] || null;
+      const rawPolicy = hasOwn(table, key) ? table[key] : null;
       return entryFor(name, key, runtime, rawPolicy);
     });
     backends.sort((a, b) => {
@@ -420,7 +431,10 @@ export function createBackendManager({ files = () => null, store = null, now = (
     const keyInput = String(backendKey || '').trim();
     if (!name) throw new Error('缺少音源名称');
     if (!keyInput) throw new Error('缺少后端 key');
+    if (isForbiddenKey(name)) throw new Error('非法音源名称（保留键）');
+    if (isForbiddenKey(keyInput)) throw new Error('非法后端 key（保留键）');
     const key = /^https?:\/\//i.test(keyInput) ? normalizeBackendKey('GET', keyInput) : keyInput;
+    if (isForbiddenKey(key)) throw new Error('非法后端 key（保留键）');
     const rawPatch = patch && typeof patch === 'object' ? patch : {};
     const resetCooldown = rawPatch.resetCooldown === true || rawPatch.resetCooldown === 'true' || rawPatch.reset === 'cooldown';
     const resetStatsFlag = rawPatch.resetStats === true;
@@ -442,26 +456,31 @@ export function createBackendManager({ files = () => null, store = null, now = (
     const state = readPolicies();
     const next = {
       version: BACKENDS_VERSION,
-      sources: {},
+      sources: nullDict(),
     };
     for (const [s, table] of Object.entries(state.sources)) {
-      next.sources[s] = {};
-      for (const [k, v] of Object.entries(table)) next.sources[s][k] = { ...v };
+      if (isForbiddenKey(s)) continue;
+      next.sources[s] = nullDict();
+      for (const [k, v] of Object.entries(table)) {
+        if (isForbiddenKey(k)) continue;
+        next.sources[s][k] = { ...v };
+      }
     }
-    const table = next.sources[name] ? next.sources[name] : (next.sources[name] = {});
+    const table = hasOwn(next.sources, name) ? next.sources[name] : (next.sources[name] = nullDict());
     let changed = false;
     if (remove) {
-      if (table[key]) {
+      if (hasOwn(table, key)) {
         delete table[key];
         changed = true;
       }
       if (!Object.keys(table).length) delete next.sources[name];
     } else if (hasPersistent) {
       const ordinaryPolicies = Object.keys(table).filter((item) => item !== OVERFLOW_BACKEND_KEY).length;
-      if (!table[key] && key !== OVERFLOW_BACKEND_KEY && ordinaryPolicies >= MAX_BACKENDS_PER_SOURCE) {
+      const existed = hasOwn(table, key);
+      if (!existed && key !== OVERFLOW_BACKEND_KEY && ordinaryPolicies >= MAX_BACKENDS_PER_SOURCE) {
         throw new Error('单源后端策略已达上限 ' + MAX_BACKENDS_PER_SOURCE);
       }
-      const base = table[key] ? normalizePolicy(table[key]) : basePolicy();
+      const base = existed ? normalizePolicy(table[key]) : basePolicy();
       const merged = normalizePolicy(persistent, base);
       merged.updatedAt = now();
       table[key] = merged;
@@ -506,7 +525,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     b.firstSeen = 0;
     b.lastSeen = 0;
     b.consecutiveFailures = 0;
-    b.routes = {};
+    b.routes = nullDict();
   }
 
   function resetStats(source, backendKey) {
@@ -556,12 +575,14 @@ export function createBackendManager({ files = () => null, store = null, now = (
       runtimes.delete(name);
     }
     const state = readPolicies();
-    if (state.sources[name]) {
+    if (hasOwn(state.sources, name)) {
       const next = {
         version: BACKENDS_VERSION,
-        sources: { ...state.sources },
+        sources: nullDict(),
       };
-      delete next.sources[name];
+      for (const [s, table] of Object.entries(state.sources)) {
+        if (s !== name) next.sources[s] = table;
+      }
       writePolicies(next);
     }
   }

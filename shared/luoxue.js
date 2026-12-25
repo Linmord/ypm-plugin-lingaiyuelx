@@ -765,7 +765,12 @@ function createHost(name, sandbox, sourceText, options = {}) {
         plan = backendManager.beginRequest({ source: name, method, url: requestUrl, trace: activeTrace });
         if (plan.trace) activeTrace = plan.trace;
         if (plan.action === 'block') {
-          done(plan.error, plan.resp, plan.resp.body);
+          // 与 LX 官方异步回调语义对齐：禁用/冷却快速失败不在 lx.request 同步栈内触发回调
+          const blockedError = plan.error;
+          const blockedResp = plan.resp;
+          const fireBlocked = () => done(blockedError, blockedResp, blockedResp.body);
+          if (typeof setTimeout === 'function') setTimeout(fireBlocked, 0);
+          else Promise.resolve().then(fireBlocked);
           return;
         }
       }
