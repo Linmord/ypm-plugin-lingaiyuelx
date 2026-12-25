@@ -631,6 +631,28 @@ await runCase('根路由集成：QQ 已登录、非自建歌单调 movePlaylistT
   assert.equal(calls.filter((c) => c.channel === 'write').length, 0);
 });
 
+await runCase('根路由集成：QQ 超一万首歌单 playlist() 保留 code=unsupported 提示，零 CGI 分页', async () => {
+  reset('100');
+  accounts.upsert('qq', {
+    id: '100', name: 'q100', imageUrl: '',
+    credential: { uin: '100', musickey: 'key-100', loginType: 6 },
+  });
+  credSet('p:qq:sessionEpoch', ++epochSeq);
+  accounts.setActive('qq', '100');
+  calls.length = 0;
+  handler = async (call) => {
+    if (call.channel === 'cgi' && !call.method) {
+      return { code: 0, cdlist: [{ disstid: '9129143173', total_song_num: 10001, songlist: [] }] };
+    }
+    return { code: 0, req_0: { code: 0, data: {} } };
+  };
+  await assert.rejects(
+    () => root.playlist({ id: 'qq:9129143173' }),
+    (e) => e.code === 'unsupported' && /该歌单超过一万首/.test(e.message),
+  );
+  assert.equal(calls.filter((c) => c.method === 'CgiGetDiss').length, 0, '超限不应拉 CGI 分页');
+});
+
 after(() => {
   setImmediate(() => process.exit(failed ? 1 : 0));
 });
