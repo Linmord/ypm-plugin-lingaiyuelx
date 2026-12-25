@@ -7,6 +7,7 @@ import * as accounts from '../shared/accounts.js';
 import { credSet } from '../shared/credential-store.js';
 import { switchAccount } from '../providers/qq/login.js';
 import { epoch } from '../providers/qq/client.js';
+import * as model from '../providers/qq/models.js';
 import { playlist, movePlaylistTrack } from '../providers/qq/api.js';
 
 const storage = new Map();
@@ -376,7 +377,7 @@ await runCase('超过 10000 首被截断的歌单与分页读取不全均拒绝�
     if (call.channel === 'cgi' && call.method === 'GetPlaylistByUin') {
       return cgiResult({ v_playlist: [...createdPlaylists(), { tid: 777003, dirid: 50003, title: '分页不全歌单' }] });
     }
-    if (call.channel === 'cgi' && call.method === 'CgiGetDiss') {
+    if (call.channel === 'cgi' && (call.method === 'CgiGetDiss' || call.method === 'uniform_get_Dissinfo')) {
       const begin = Number(call.param?.song_begin || 0);
       return cgiResult({ cdlist: [{
         disstid: String(call.param?.disstid),
@@ -617,6 +618,132 @@ await runCase('展示分页在途切号 → signIn，不把旧账号曲目写进
   };
   const opened = await playlist({ id: PLAYLIST_ID });
   assert.deepEqual(opened.tracks.map((x) => x.id), ['bA', 'bB']);
+});
+
+await runCase('filtered_song 真缺省导致非末页窗口缺口：回退一次后 fail-closed，0 写且不污染基线', async () => {
+  reset(OWNER);
+  const GAP_ID = '777020';
+  const TOTAL = 2000;
+  const created = [...createdPlaylists(), { tid: 777020, dirid: 50020, title: '隐藏过滤字段歌单' }];
+  const rowAt = (i) => ({ id: 700000 + i, mid: 'p' + i, type: 1, title: 'song-' + i, interval: 200 });
+  let broken = true;
+  let cgiCalls = [];
+  handler = async (call) => {
+    if (call.channel === 'web') throw new Error('web down');
+    if (call.channel === 'cgi' && call.method === 'GetPlaylistByUin') return cgiResult({ v_playlist: created });
+    if (call.channel === 'cgi' && (call.method === 'CgiGetDiss' || call.method === 'uniform_get_Dissinfo')) {
+      const begin = Number(call.param?.song_begin || 0);
+      const size = Number(call.param?.song_num || 1000);
+      cgiCalls.push({ method: call.method, begin, size });
+      // 服务端隐藏 4 首却完全不给 filtered_song 字段（delete 真缺省）。
+      const hidden = broken && begin === 0 ? 4 : 0;
+      const len = Math.max(0, Math.min(size - hidden, TOTAL - begin));
+      const payload = {
+        disstid: GAP_ID, dirinfo: { id: 777020, dirid: 50020 },
+        total_song_num: TOTAL, hasmore: begin + len + hidden < TOTAL ? 1 : 0,
+        songlist: Array.from({ length: len }, (_, k) => rowAt(begin + k)),
+      };
+      if (hidden) delete payload.filtered_song; // 明确不设该字段
+      else payload.filtered_song = [];
+      return cgiResult({ cdlist: [payload] });
+    }
+    if (call.channel === 'write') return writeResult();
+    return cgiResult({});
+  };
+  // 展示路径同样必须 fail-closed，绝不把掺了重复曲目的列表写进缓存/基线。
+  await assert.rejects(
+    () => playlist({ id: GAP_ID }),
+    (e) => e.code === 'unavailable' && /未返回这个歌单|没有返回完整的歌单曲目/.test(e.message),
+  );
+  assert.equal(cgiCalls.filter((c) => c.method === 'uniform_get_Dissinfo').length, 1, '展示路径应回退备用接口一次');
+  assert.equal(writes().length, 0);
+
+  // 恢复服务端字段后正常打开，再制造同样的缺口：排序拒绝且 0 写。
+  broken = false;
+  cgiCalls = [];
+  const opened = await playlist({ id: GAP_ID });
+  assert.equal(opened.tracks.length, TOTAL);
+  assert.equal(new Set(opened.tracks.map((x) => x.id)).size, TOTAL, '正常展示无重复');
+  broken = true;
+  cgiCalls = [];
+  await assert.rejects(
+    () => movePlaylistTrack({ id: GAP_ID, from: 0, to: 1 }),
+    (e) => e.code === 'unavailable' && /没有返回完整的歌单曲目/.test(e.message),
+  );
+  assert.equal(cgiCalls.filter((c) => c.method === 'uniform_get_Dissinfo').length, 1, '写路径应回退备用接口一次');
+  assert.equal(writes().length, 0, '窗口缺口不得发 SeqSonglist');
+
+  // 基线未被脏数据污染，恢复后紧接着可以正常排序。
+  broken = false;
+  await movePlaylistTrack({ id: GAP_ID, from: 0, to: 2 });
+  assert.equal(writes().length, 1);
+  const pair = writes()[0].param.v_songPair;
+  assert.equal(pair.length, TOTAL);
+  assert.equal(new Set(pair.map((x) => x.songId)).size, TOTAL, '写回 2000 首唯一无重复');
+  assert.equal(pair[0].songId, rowAt(1).id);
+  assert.equal(pair[1].songId, rowAt(2).id);
+  assert.equal(pair[2].songId, rowAt(0).id);
+});
+
+await runCase('非首页 total 漂移超过 5% 容差 → fail-closed，0 写', async () => {
+  reset(OWNER);
+  const DRIFT_ID = '777021';
+  const created = [...createdPlaylists(), { tid: 777021, dirid: 50021, title: '总数漂移歌单' }];
+  handler = async (call) => {
+    if (call.channel === 'cgi' && call.method === 'GetPlaylistByUin') return cgiResult({ v_playlist: created });
+    if (call.channel === 'cgi' && (call.method === 'CgiGetDiss' || call.method === 'uniform_get_Dissinfo')) {
+      const begin = Number(call.param?.song_begin || 0);
+      const len = Math.min(1000, 2000 - begin);
+      return cgiResult({ cdlist: [{
+        disstid: DRIFT_ID, dirinfo: { id: 777021, dirid: 50021 },
+        total_song_num: begin === 0 ? 2000 : 1000,
+        hasmore: begin === 0 ? 1 : 0,
+        filtered_song: [],
+        songlist: Array.from({ length: len }, (_, k) => ({ id: 800000 + begin + k, mid: 'd' + (begin + k), type: 1 })),
+      }] });
+    }
+    if (call.channel === 'write') return writeResult();
+    return cgiResult({});
+  };
+  await assert.rejects(
+    () => movePlaylistTrack({ id: DRIFT_ID, from: 0, to: 1 }),
+    (e) => e.code === 'unavailable' && /没有返回完整的歌单曲目/.test(e.message),
+  );
+  assert.equal(writes().length, 0);
+});
+
+await runCase('展示路径精简 track：不带 album.images/artists[].images，也不写 songCache', async () => {
+  reset(OWNER);
+  const SLIM_ID = '777022';
+  const created = [...createdPlaylists(), { tid: 777022, dirid: 50022, title: '精简展示歌单' }];
+  const rawSong = {
+    id: 900001, mid: 'slimAAA', type: 1, title: '精简曲目', interval: 185,
+    albumid: 12345, albummid: '000albumMidAAA', albumname: '精简专辑',
+    singer: [{ id: 88, mid: '000singerMidAAA', name: '歌手甲' }],
+  };
+  handler = async (call) => {
+    if (call.channel === 'web') throw new Error('web down');
+    if (call.channel === 'cgi' && call.method === 'GetPlaylistByUin') return cgiResult({ v_playlist: created });
+    if (call.channel === 'cgi' && (call.method === 'CgiGetDiss' || call.method === 'uniform_get_Dissinfo')) {
+      return cgiResult({ cdlist: [{
+        disstid: SLIM_ID, dirinfo: { id: 777022, dirid: 50022 },
+        total_song_num: 1, hasmore: 0, filtered_song: [], songlist: [rawSong],
+      }] });
+    }
+    return cgiResult({});
+  };
+  model.songCache.delete('slimAAA');
+  const opened = await playlist({ id: SLIM_ID });
+  const t0 = opened.tracks[0];
+  assert.equal(t0.id, 'slimAAA');
+  assert.equal(t0.name, '精简曲目');
+  assert.equal(t0.duration, 185000);
+  assert.deepEqual(Object.keys(t0.album).sort(), ['id', 'imageUrl', 'name']);
+  assert.equal(t0.album.name, '精简专辑');
+  assert.match(t0.album.imageUrl, /T002R500x500M000000albumMidAAA/);
+  assert.deepEqual(Object.keys(t0.artists[0]).sort(), ['id', 'imageUrl', 'name']);
+  assert.match(t0.artists[0].imageUrl, /T001R500x500M000000singerMidAAA/);
+  assert.equal(model.songCache.has('slimAAA'), false, '展示路径不应把原始 song 写入 songCache');
 });
 
 after(() => {
