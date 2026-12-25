@@ -20,8 +20,21 @@ export { account, signIn, signOut, clearAll, accounts_, switchAccount, removeAcc
  */
 const PLAYLIST_MAX = 10000;
 const ORDER_PAGE_SIZE = 1000;
-const ORDER_MAX_PAGES = Math.ceil(PLAYLIST_MAX / ORDER_PAGE_SIZE) + 2;
-const ORDER_TOO_LONG = `这个歌单超过 ${PLAYLIST_MAX} 首，暂不支持拖拽排序`;
+const DISPLAY_PAGE_SIZE = 1000;
+const ORDER_MAX_PAGES = Math.ceil(PLAYLIST_MAX / ORDER_PAGE_SIZE) + 5;
+const DISPLAY_MAX_PAGES = Math.ceil(PLAYLIST_MAX / 500) + 10;
+const ORDER_TOO_LONG_KEY = '这个歌单共 {count} 首，仅展示前 10000 首，超出部分不支持拖拽排序以免打乱顺序';
+const orderTooLong = (count) => t(ORDER_TOO_LONG_KEY, { count: Number(count) || PLAYLIST_MAX });
+/** 服务端 filtered_song / invalid_song 剔除的曲目数：数组取长度，数字直接取，其余为 0。 */
+const filteredCount = (value) => {
+  if (Array.isArray(value)) return value.length;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : 0;
+};
+const hasNextPage = (detail) => {
+  const more = detail.hasmore ?? detail.has_more;
+  return more !== 0 && more !== false;
+};
 
 const PAGE = 30;
 const LIKED_PAGE = 50;
@@ -375,26 +388,107 @@ async function aiDissInfoPlaylist(id, start = 0, size = 1000) {
   return page;
 }
 
-async function cgiPlaylist(id) {
-  const errors = [];
-  if (Date.now() >= dissInfoBlockedUntil) {
+/**
+ * 通用分页拉取：游标按 batch.length + filteredCount 前进，兼容服务端 filtered_song 剔除曲目。
+ * display 路径允许 total > limit 时只拉前 limit 首；verifyOwner 写路径额外做归属 fail-closed。
+ */
+async function fetchPlaylistPages({
+  id, dirId, credential, sameSession,
+  limit = PLAYLIST_MAX, maxPages, pageSize = DISPLAY_PAGE_SIZE,
+  verifyOwner = false, cooldownOnRateLimit = false,
+  switchedMessage = 'QQ 音乐账号已切换，请重新操作',
+  incompleteMessage = 'QQ 音乐没有返回完整的歌单曲目，无法排序',
+  mismatchMessage = 'QQ 音乐返回的歌单与目标不一致',
+}) {
+  const rows = [];
+  let total = 0;
+  let cursor = 0;
+  let page = 0;
+  let mode = (cooldownOnRateLimit && Date.now() < dissInfoBlockedUntil)
+    ? 'uniform_get_Dissinfo' : 'CgiGetDiss';
+  let fallbackUsed = mode !== 'CgiGetDiss';
+  let info = null;
+  for (;;) {
+    if (page >= maxPages) fail('unavailable', incompleteMessage);
+    const [module, method, extra] = mode === 'CgiGetDiss'
+      ? ['music.srfDissInfo.DissInfo', 'CgiGetDiss', { dirid: 0 }]
+      : ['music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', {}];
+    let detail;
     try {
-      return await dissInfoPlaylist(id);
+      const data = await cgi(module, method, {
+        disstid: id, tag: 1, userinfo: 1, orderlist: 1, onlysonglist: 0,
+        ...extra, song_begin: cursor, song_num: pageSize,
+      }, { session: credential });
+      if (!sameSession()) fail('signIn', switchedMessage);
+      detail = data?.cdlist?.[0] || data || {};
     } catch (e) {
-      errors.push(e);
-      if (dissRejected(e)) {
-        dissInfoBlockedUntil = Date.now() + DISSINFO_COOLDOWN;
-        console.warn('[qq] DissInfo 触发临时限流，接下来 2 分钟直接走备用歌单接口');
-      } else if (e.code === 'signIn') {
-        throw e;
+      // 连续高频分页可能触发 500003/500020 限流：整次回退备用接口重新拉全量，
+      // 切换时清空已拉行与游标归零，避免游标错位；回退失败仍 fail-closed（0 写请求）。
+      if (!fallbackUsed && mode === 'CgiGetDiss' && dissRejected(e)) {
+        fallbackUsed = true;
+        mode = 'uniform_get_Dissinfo';
+        rows.length = 0;
+        total = 0;
+        cursor = 0;
+        page = 0;
+        info = null;
+        if (cooldownOnRateLimit) {
+          dissInfoBlockedUntil = Date.now() + DISSINFO_COOLDOWN;
+          console.warn('[qq] DissInfo 触发临时限流，接下来 2 分钟直接走备用歌单接口');
+        }
+        continue;
       }
+      throw e;
     }
+    if (verifyOwner) {
+      // P1-2：核对返回体归属，避免 dirid/disstid 解析落到别的歌单时把曲目顺序写到目标目录。
+      const dirinfo = detail.dirinfo || {};
+      const hasDirId = dirinfo.dirid !== undefined;
+      const hasTid = dirinfo.id !== undefined || detail.disstid !== undefined;
+      if (!page && !hasDirId && !hasTid) fail('unavailable', mismatchMessage);
+      if (hasDirId && Number(dirinfo.dirid) !== dirId) fail('unavailable', mismatchMessage);
+      const returnedTid = dirinfo.id ?? detail.disstid;
+      if (returnedTid !== undefined && String(returnedTid) !== String(id)) fail('unavailable', mismatchMessage);
+      if (detail.disstid !== undefined && String(detail.disstid) !== String(id)) fail('unavailable', mismatchMessage);
+    }
+    const pageTotal = Number(detail.total_song_num ?? detail.songnum ?? detail.total_num ?? 0) || 0;
+    if (!page) {
+      total = pageTotal;
+      info = { ...detail, ...(detail.dirinfo || {}) };
+      if (!Number.isSafeInteger(total) || total <= 0) {
+        if (!verifyOwner) return { rows: [], total: 0, info };
+        fail('unavailable', incompleteMessage);
+      }
+      if (verifyOwner && total > limit) fail('unsupported', orderTooLong(total));
+    }
+    const batch = model.list(detail.songlist);
+    // 服务端会把过滤歌曲从 songlist 剔除并放进 filtered_song / invalid_song，
+    // 因此游标必须按「可见条数 + 过滤条数」推进，否则会重复拉回已过滤位置。
+    const filtered = filteredCount(detail.filtered_song) + filteredCount(detail.invalid_song);
+    if (!batch.length && !filtered) fail('unavailable', incompleteMessage);
+    const advance = batch.length + filtered;
+    const target = Math.min(total || limit, limit);
+    if (target > rows.length) rows.push(...batch.slice(0, target - rows.length));
+    const prevCursor = cursor;
+    cursor += advance;
+    if (cursor <= prevCursor) fail('unavailable', incompleteMessage);
+    page++;
+    if (rows.length >= target) break;
+    if (!hasNextPage(detail)) break;
+    if (total && cursor >= total + filtered) break;
   }
-  try {
-    return await aiDissInfoPlaylist(id);
-  } catch (e) {
-    throw errors[0] || e;
-  }
+  return { rows, total, info };
+}
+
+/** 登录态 CGI 展示分页：webPlaylist 失效时仍可拉满 min(total, PLAYLIST_MAX) 首。 */
+async function cgiPlaylist(id, sameSession = () => true) {
+  const { rows, total, info } = await fetchPlaylistPages({
+    id, credential: currentCredential(), sameSession,
+    limit: PLAYLIST_MAX, maxPages: DISPLAY_MAX_PAGES, pageSize: DISPLAY_PAGE_SIZE,
+    verifyOwner: false, cooldownOnRateLimit: true,
+    incompleteMessage: 'QQ 音乐未返回这个歌单',
+  });
+  return { info, rows, total };
 }
 
 async function fetchDailyPage(id, start, size) {
@@ -564,6 +658,9 @@ export async function playlist({ id }) {
     recordPlaylistOrder(raw, cached, { onlyIfAbsent: true });
     return cached;
   }
+  const sessionAtStart = sessionKey();
+  const sameSession = () => sessionKey() === sessionAtStart;
+  const switchedMessage = 'QQ 音乐账号已切换，请重新操作';
 
   const playlistId = numeric(raw);
   let page = null;
@@ -573,16 +670,20 @@ export async function playlist({ id }) {
   } catch (e) {
     webError = e;
   }
-  // 公开歌单优先走网页版接口；网页版失败、返回空壳或条数不足时再走登录态 CGI。
+  if (!sameSession()) fail('signIn', switchedMessage);
+  // 公开歌单优先走网页版接口；网页版失败、返回空列表或条数不足时，
+  // 走登录态 CGI 分页拉满 min(total, PLAYLIST_MAX) 首（大歌单网页接口常返回空列表）。
   const expected = Math.min(page?.total || 0, PLAYLIST_MAX);
-  if (!page || page.rows.length < expected) {
+  if (!page || page.rows.length === 0 || page.rows.length < expected) {
     try {
-      const fallback = await cgiPlaylist(playlistId);
+      const fallback = await cgiPlaylist(playlistId, sameSession);
       if (!page || fallback.rows.length > page.rows.length) page = fallback;
     } catch (e) {
+      if (e.code === 'signIn') throw e;
       if (!page) throw webError?.code === 'signIn' ? webError : e;
     }
   }
+  if (!sameSession()) fail('signIn', switchedMessage);
   if (!page) throw webError || fail('unavailable', 'QQ 音乐未返回这个歌单');
   // 到上限就停，不再继续翻页：新宿主实测 5000 首约 0.3 s 正常，硬顶 10000 防 128 MB QuickJS OOM。
   const total = Number(page.total) || page.rows.length;
@@ -611,7 +712,12 @@ export async function playlist({ id }) {
     fixed,
     saved: Number(info.accessed_byfav) === 1,
   });
-  const result = { ...base, tracks: mapTracks(capped), trackCount: total || capped.length, truncated: total > capped.length };
+  // 服务端 filtered_song 会让可见条数比 total_song_num 少几条，属于正常过滤而非「展示截断」；
+  // 只有超过 PLAYLIST_MAX，或可见条数明显不足（>5% 且 >20 首）时才标记 truncated 并禁拖拽。
+  const displayTarget = Math.min(total, PLAYLIST_MAX);
+  const truncated = total > PLAYLIST_MAX || capped.length < displayTarget - Math.max(20, displayTarget * 0.05);
+  const result = { ...base, tracks: mapTracks(capped), trackCount: total || capped.length, truncated };
+  if (!sameSession()) fail('signIn', switchedMessage);
   cacheSet(cacheKey, result);
   recordPlaylistOrder(raw, result);
   return result;
@@ -638,66 +744,22 @@ async function resolveOwnedPlaylist(value, credential, { allowLiked = false, uns
   return { rawId, dirId, tid, liked };
 }
 
-/** 分页拉全量原始曲目行：任一页失败/缺失都 fail-closed，绝不拿半截列表写回。 */
+/** 分页拉全量原始曲目行：容忍服务端 filtered_song 少量剔除，但 fail-closed 防半截/游标错位写回。 */
 async function fetchFullPlaylistRows({ dirId, tid, credential, sameSession }) {
   const SWITCHED = 'QQ 音乐账号已切换，请重新打开歌单后再排序';
   const INCOMPLETE = 'QQ 音乐没有返回完整的歌单曲目，无法排序';
-  const MISMATCH = 'QQ 音乐返回的歌单与目标不一致';
-  const rows = [];
-  let total = 0;
-  let page = 0;
-  let fallbackUsed = false;
-  let mode = 'CgiGetDiss';
-  for (;;) {
-    if (page >= ORDER_MAX_PAGES) fail('unavailable', INCOMPLETE);
-    const [module, method, extra] = mode === 'CgiGetDiss'
-      ? ['music.srfDissInfo.DissInfo', 'CgiGetDiss', { dirid: 0 }]
-      : ['music.srfDissInfo.aiDissInfo', 'uniform_get_Dissinfo', {}];
-    let detail;
-    try {
-      const data = await cgi(module, method, {
-        disstid: tid, tag: 1, userinfo: 1, orderlist: 1, onlysonglist: 0,
-        ...extra, song_begin: rows.length, song_num: ORDER_PAGE_SIZE,
-      }, { session: credential });
-      if (!sameSession()) fail('signIn', SWITCHED);
-      detail = data?.cdlist?.[0] || data || {};
-    } catch (e) {
-      // 连续高频分页可能触发 500003/500020 限流：整次回退备用接口重新拉全量，
-      // 回退失败仍 fail-closed（0 写请求），绝不拿半截列表写回。
-      if (!fallbackUsed && mode === 'CgiGetDiss' && dissRejected(e)) {
-        fallbackUsed = true;
-        mode = 'uniform_get_Dissinfo';
-        rows.length = 0;
-        total = 0;
-        page = 0;
-        continue;
-      }
-      throw e;
-    }
-    // P1-2：核对返回体归属，避免 dirid/disstid 解析落到别的歌单时把曲目顺序写到目标目录。
-    const dirinfo = detail.dirinfo || {};
-    const hasDirId = dirinfo.dirid !== undefined;
-    const hasTid = dirinfo.id !== undefined || detail.disstid !== undefined;
-    if (!page && !hasDirId && !hasTid) fail('unavailable', MISMATCH);
-    if (hasDirId && Number(dirinfo.dirid) !== dirId) fail('unavailable', MISMATCH);
-    const returnedTid = dirinfo.id ?? detail.disstid;
-    if (returnedTid !== undefined && String(returnedTid) !== String(tid)) fail('unavailable', MISMATCH);
-    if (detail.disstid !== undefined && String(detail.disstid) !== String(tid)) fail('unavailable', MISMATCH);
-    const pageTotal = Number(detail.total_song_num ?? detail.songnum ?? detail.total_num ?? 0) || 0;
-    if (!page) {
-      total = pageTotal;
-      if (!Number.isSafeInteger(total) || total <= 0) fail('unavailable', INCOMPLETE);
-      if (total > PLAYLIST_MAX) fail('unsupported', ORDER_TOO_LONG);
-    } else if (pageTotal && pageTotal !== total) {
-      fail('unavailable', INCOMPLETE);
-    }
-    const batch = model.list(detail.songlist);
-    if (!batch.length || rows.length + batch.length > total) fail('unavailable', INCOMPLETE);
-    rows.push(...batch);
-    page++;
-    if (rows.length >= total) break;
-  }
-  if (rows.length !== total) fail('unavailable', INCOMPLETE);
+  const { rows, total } = await fetchPlaylistPages({
+    id: tid, dirId, credential, sameSession,
+    limit: PLAYLIST_MAX, maxPages: ORDER_MAX_PAGES, pageSize: ORDER_PAGE_SIZE,
+    verifyOwner: true, switchedMessage: SWITCHED, incompleteMessage: INCOMPLETE,
+  });
+  // 服务端 filtered_song 剔除的曲目不计入可见行；只接受小幅缺失（≤10%），
+  // 防止中途被大量删歌或游标错位导致部分排序打乱远端顺序。
+  if (rows.length > total || rows.length < total * 0.9) fail('unavailable', INCOMPLETE);
+  const ids = rows.map(rowTrackId);
+  if (ids.some((id) => !id)) fail('unavailable', INCOMPLETE);
+  // 游标错位会把同一批曲目重复拉回；歌单本身允许少量重复收藏，故仅在大量曲目时检查 95% 唯一率。
+  if (ids.length >= 20 && new Set(ids).size < ids.length * 0.95) fail('unavailable', INCOMPLETE);
   return rows;
 }
 
@@ -721,7 +783,7 @@ export async function movePlaylistTrack({ id: value, from, to } = {}) {
     // 打开时已被截断（超过 PLAYLIST_MAX）的歌单直接拒绝：
     // 只提交部分曲目会让服务端打乱未提交曲目的顺序，宁可不支持也不冒丢序风险。
     const opened = cacheGet(cacheKey);
-    if (opened?.truncated) fail('unsupported', ORDER_TOO_LONG);
+    if (opened?.truncated) fail('unsupported', orderTooLong(opened.trackCount));
     const credential = currentCredential();
     if (!credential.musickey) fail('signIn', '请先登录 QQ 音乐');
     // 只允许当前账号自建非 fixed 歌单：先按 tid 精确匹配，再按 dirid 兜底，杜绝撞号写错歌单。
