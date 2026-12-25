@@ -178,4 +178,9 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 
 `tests/console-enable-recheck.test.mjs` 回归 `enableSource` 等待定向复检、仍不可用时保持自动禁用并返回明确 `message`/记录。
 
-全量 `node --test tests/*.mjs` 通过（117/117）。
+28. 评测详情后端分类：winner 标成功；非 winner 但请求 URL 归一化匹配结果 URL / HTTP 206 / 音频 Content-Type 或直链扩展名标直链成功/媒体成功；HTTP 200 未产出 URL 的候选/辅助标无结果/未采用；仅在放弃等不确定场景标未归因；
+29. 瞬时失败恢复的辅助/令牌接口（首次 500、后续 200）不被一键禁用、不被 autoSkip、不计入动态多后端；`disable-zero-ok` 要求最后一次请求仍失败且为音乐候选后端；UI 状态徽标同步显示未产出/未证实而非长期连续失败；
+30. 评测结果体积/性能：attempts 持久化裁剪为 8 次尝试 × 16 后端 × 120 字预览（轮询 4 × 12 × 80 字）并设 900KB 落盘上限，写盘节流（1s 合并）；`health.json` 写评测 cell 时剥离 `attempts[].backends` 调试载荷但保留 requestUrl/finalUrl/responsePreview；`evaluation.json` 仍保留裁剪后的后端尝试摘要；
+31. 控制台折叠状态：动态后端、诊断、检查说明等 `<details>` 展开/折叠状态按 key 持久化到 localStorage 并在轮询重绘后恢复，删除音源时清理；评测源卡片通过 `evalState.backendUI` 保留展开/搜索/筛选状态，正在操作 `#eval-sources`/`#eval-detail-modal` 时跳过轮询重绘。
+
+全量 `node --test tests/*.mjs` 通过（123/123）。

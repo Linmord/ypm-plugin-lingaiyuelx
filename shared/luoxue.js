@@ -814,7 +814,8 @@ function createHost(name, sandbox, sourceText, options = {}) {
               const text = await res.text();
               const headers = {};
               try { res.headers.forEach((v, k) => { headers[k] = v; }); } catch (_) { /* 有些实现不支持遍历 */ }
-              if (plan) backendManager.finishHttp(plan, { status: res.status, body: text });
+              const contentType = headers['content-type'] || headers['Content-Type'] || '';
+              if (plan) backendManager.finishHttp(plan, { status: res.status, body: text, contentType });
               done(null, { statusCode: res.status, headers, body: text }, text);
             })
             .catch((err) => {

@@ -14,6 +14,7 @@ function makeApi() {
     ['disabled-ok', { key: 'disabled-ok', calls: 2, ok: 1, enabled: false }],
     ['disabled-unused', { key: 'disabled-unused', calls: 0, ok: 0, enabled: false }],
     ['token-aux', { key: 'token-aux', calls: 3, ok: 0, fail: 0, enabled: true }],
+    ['token-recovered', { key: 'token-recovered', calls: 3, ok: 0, fail: 1, lastStatus: 200, lastRequestOk: true, musicCandidate: false, enabled: true }],
   ]);
   const api = {
     listSourceBackends(name) {
@@ -54,6 +55,8 @@ test('bulk disable-zero-ok：只禁用已实际调用且 ok===0 的后端，绝�
   assert.deepEqual(disabled.keys, ['zero-enabled'], '返回本次实际禁用的后端 key，供确认框与结果提示展示');
   assert.equal(api.policyOf('token-aux'), null, '纯 HTTP 200 辅助/令牌接口 fail=0 不能被一键禁用');
   assert.equal(api.backendOf('token-aux').enabled, true);
+  assert.equal(api.policyOf('token-recovered'), null, '瞬时失败后已恢复 200 的辅助接口不能被一键禁用');
+  assert.equal(api.backendOf('token-recovered').enabled, true);
   assert.equal(api.policyOf('zero-enabled').enabled, false);
   assert.equal(api.policyOf('unused'), null, '从未调用的后端绝不能被写策略/禁用');
   assert.equal(api.backendOf('unused').enabled, true);

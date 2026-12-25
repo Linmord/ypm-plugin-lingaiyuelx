@@ -2,6 +2,15 @@
 
 export const BACKEND_BULK_ACTIONS = ['disable-zero-ok', 'enable-all', 'enable', 'disable'];
 
+// 最后一次请求是否仍处于失败态：瞬时失败后已恢复 2xx 的后端不再算 0 成功后端（避免误禁辅助/令牌接口）
+export function backendLastRequestFailed(b) {
+  if (!b) return false;
+  if (typeof b.lastRequestOk === 'boolean') return b.lastRequestOk === false;
+  const status = Number(b.lastStatus) || 0;
+  if (status >= 200 && status < 300) return false;
+  return Number(b.fail) > 0;
+}
+
 export function bulkBackendAction(api, { name, action, backendKeys } = {}) {
   const sourceName = String(name || '').trim();
   const cleanAction = String(action || '').trim().toLowerCase();
@@ -15,9 +24,11 @@ export function bulkBackendAction(api, { name, action, backendKeys } = {}) {
   let matched = 0;
   let targets = [];
   if (cleanAction === 'disable-zero-ok') {
-    // 只针对已实际调用、已有真实失败且成功数为 0 的后端；纯 200 辅助接口（fail=0）与从未调用后端绝不触碰
+    // 只针对音乐候选后端中已实际调用、已有真实失败、成功数为 0 且“最后一次请求仍失败”的后端；
+    // 纯 200 辅助接口（fail=0）、瞬时失败后恢复 200 的令牌接口以及从未调用后端绝不触碰
     const zeroOkFailed = backends.filter((b) =>
-      b && Number(b.calls) > 0 && Number(b.fail) > 0 && Number(b.ok) === 0
+      b && b.musicCandidate !== false && Number(b.calls) > 0 && Number(b.fail) > 0
+      && Number(b.ok) === 0 && backendLastRequestFailed(b)
     );
     matched = zeroOkFailed.length;
     targets = zeroOkFailed.filter((b) => b.enabled !== false);

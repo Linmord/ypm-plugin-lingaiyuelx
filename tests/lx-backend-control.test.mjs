@@ -64,7 +64,7 @@ function makeFetchMap(map) {
     return {
       ok: status >= 200 && status < 300,
       status,
-      headers: new Map(),
+      headers: new Map(Object.entries(entry.headers || {})),
       text: async () => body,
     };
   };
@@ -1607,4 +1607,131 @@ test('m00940：request 返回 backendTrace 摘要（状态/HTTP/耗时/响应预
   assert.equal(backendOf(name, 'api.trace-bad.test/music/url').calls, 1, 'not-selected 不得增加调用统计');
   assert.equal(backendOf(name, 'api.trace-good.test/music/url').calls, 2);
   assert.equal(entry.releaseBackendAllowlist(token), true);
+});
+
+
+test('df35772 P1/P2-1：辅助/令牌接口首次 500 后恢复 200，不被一键禁用、不被 autoSkip、不计入多后端', async () => {
+  resetAll();
+  const name = '瞬时失败辅助接口源';
+  const token = 'https://api.aux.test/token?x=1';
+  const main = 'https://api.main.test/song/url?mid=1';
+  const cdn = 'https://cdn.example.test/transient-aux.flac';
+  let tokenCalls = 0;
+  makeFetchMap((url) => {
+    if (url === token) {
+      tokenCalls++;
+      return { status: tokenCalls === 1 ? 500 : 200, body: tokenCalls === 1 ? 'transient' : JSON.stringify({ token: 't', expires: 100 }) };
+    }
+    if (url === main) return { status: 200, body: JSON.stringify({ url: cdn }) };
+    throw new Error('unexpected ' + url);
+  });
+  await importScript(name, makeBackendSource(name, [token, main]));
+  const entry = (await getLoadedSources()).find((item) => item.name === name);
+  const tokenKey = 'api.aux.test/token';
+  fetchLog = [];
+  for (let i = 0; i < 3; i++) {
+    const hit = await entry.request('tx', '320k', { songmid: 'aux-' + i });
+    assert.equal(hit.url, cdn);
+  }
+  assert.deepEqual(fetchLog, [token, main, token, main, token, main], '辅助接口恢复后每次仍应真实请求，不能被 autoSkip 或禁用');
+  const tokenB = backendOf(name, tokenKey);
+  assert.equal(tokenB.calls, 3);
+  assert.equal(tokenB.fail, 1, '历史失败保留计数');
+  assert.equal(tokenB.ok, 0);
+  assert.equal(tokenB.httpOk, 2);
+  assert.equal(tokenB.lastRequestOk, true, '最后一次请求已恢复成功');
+  assert.equal(tokenB.lastStatus, 200);
+  assert.equal(tokenB.consecutiveFailures, 0);
+  assert.equal(tokenB.musicCandidate, false);
+  assert.equal(tokenB.autoSkipped, 0);
+  const bulk = bulkBackendAction({ listSourceBackends, setSourceBackendPolicy }, { name, action: 'disable-zero-ok' });
+  assert.equal(bulk.matched, 0, '瞬时失败后恢复的辅助接口不属于 0 成功后端');
+  assert.deepEqual(bulk.keys, []);
+  assert.equal(backendOf(name, tokenKey).enabled, true);
+  const entryAfter = (await getLoadedSources()).find((item) => item.name === name);
+  assert.equal(entryAfter.backendStatus('tx').observedCount, 1, '辅助接口不计入动态多后端观察数');
+  assert.equal(entryAfter.dynamicMultiBackend, false);
+  assert.equal(entryAfter.multiBackend, false);
+
+  // 辅助接口即使当前仍失败，因为不是音乐候选后端，也不应被一键禁用
+  resetAll();
+  const name2 = '持续失败辅助接口源';
+  const token2 = 'https://api.aux-fail.test/token';
+  const main2 = 'https://api.main2.test/song/url';
+  makeFetchMap({
+    [token2]: { status: 500, body: 'bad' },
+    [main2]: { status: 200, body: JSON.stringify({ url: cdn }) },
+  });
+  await importScript(name2, makeBackendSource(name2, [token2, main2]));
+  await callSource(name2);
+  const t2 = backendOf(name2, 'api.aux-fail.test/token');
+  assert.equal(t2.lastRequestOk, false);
+  assert.equal(t2.musicCandidate, false);
+  const bulk2 = bulkBackendAction({ listSourceBackends, setSourceBackendPolicy }, { name: name2, action: 'disable-zero-ok' });
+  assert.deepEqual(bulk2.keys, [], '辅助接口不是音乐候选后端，不应被一键禁用');
+});
+
+function makeVkeysRangeProbeSource(name, auxUrl, apiUrl, mediaUrl, platform = 'tx') {
+  const source = `/* @name ${name} */
+(function () {
+  var _d = function (raw) { return String.fromCharCode.apply(null, raw.split(',').map(Number)); };
+  var _lx = globalThis[${lit('lx')}];
+  _lx[${lit('on')}](${lit('request')}, function (payload) {
+    if (payload.action !== ${lit('musicUrl')}) return Promise.reject(new Error('unsupported'));
+    return new Promise(function (resolve, reject) {
+      _lx[${lit('request')}](${lit(auxUrl)}, { method: ${lit('GET')}, timeout: 1500 }, function () {
+        _lx[${lit('request')}](${lit(apiUrl)}, { method: ${lit('GET')}, timeout: 1500 }, function (err, resp, body) {
+          if (err || !resp || resp.statusCode < 200 || resp.statusCode >= 300) { reject(err || new Error('api')); return; }
+          var u = '';
+          try { var parsed = JSON.parse(body || ''); u = (parsed.data && parsed.data.url) || parsed.url || ''; } catch (e) { u = ''; }
+          if (!u) { reject(new Error('no url')); return; }
+          _lx[${lit('request')}](${lit(mediaUrl)}, { method: ${lit('GET')}, headers: { Range: ${lit('bytes=0-1')} }, timeout: 1500 }, function () {
+            resolve(u);
+          });
+        });
+      });
+    });
+  });
+  var _sources = {};
+  _sources[${lit(platform)}] = { name: ${lit(platform)}, qualitys: [${lit('320k')}, ${lit('flac')}] };
+  _lx[${lit('send')}](${lit('inited')}, { status: true, sources: _sources });
+})();
+`;
+  assert.doesNotMatch(source, /globalThis\.lx|\.request\(/);
+  assert.doesNotMatch(source, /https?:\/\//);
+  return source;
+}
+
+test('评测详情分类：vkeys 返回 URL + 直链 Range 206 标直链成功，无 URL 的 200 辅助标无结果/未采用', async () => {
+  resetAll();
+  const name = '直链Range206源';
+  const aux = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
+  const api = 'https://api.vkeys.cn/music/tencent/song/link?mid=1';
+  const media = 'https://ws.stream.qqmusic.qq.com/stream/abc.flac?guid=1';
+  makeFetchMap({
+    [aux]: { status: 200, body: JSON.stringify({ code: 0, data: {} }) },
+    [api]: { status: 200, body: JSON.stringify({ data: { url: media } }) },
+    [media]: { status: 206, headers: { 'content-type': 'audio/flac' }, body: 'fLaC' },
+  });
+  await importScript(name, makeVkeysRangeProbeSource(name, aux, api, media));
+  const entry = (await getLoadedSources()).find((item) => item.name === name);
+  let captured = null;
+  const hit = await entry.request('tx', 'flac', { songmid: 'range206' }, { onTrace: (list) => { captured = list; } });
+  assert.equal(hit.url, media);
+  assert.ok(Array.isArray(hit.backendTrace));
+  assert.equal(hit.backendTrace.length, 3);
+  const auxTrace = hit.backendTrace.find((item) => item.backendKey === 'u.y.qq.com/cgi-bin/musicu.fcg');
+  const apiTrace = hit.backendTrace.find((item) => item.backendKey === 'api.vkeys.cn/music/tencent/song/link');
+  const mediaTrace = hit.backendTrace.find((item) => item.backendKey.startsWith('ws.stream.qqmusic.qq.com/'));
+  assert.ok(auxTrace && apiTrace && mediaTrace, '三个请求都应进入 trace 摘要');
+  assert.equal(apiTrace.status, 'ok');
+  assert.equal(apiTrace.label, '成功');
+  assert.equal(mediaTrace.status, 'media-ok', '直链 HTTP 206 应标媒体成功而非未产出');
+  assert.match(mediaTrace.label, /直链成功|媒体成功/);
+  assert.equal(mediaTrace.statusCode, 206);
+  assert.equal(mediaTrace.contentType, 'audio/flac');
+  assert.equal(auxTrace.status, 'no-result', 'HTTP 200 但未产出 URL 的辅助接口标无结果/未采用');
+  assert.equal(auxTrace.label, '无结果/未采用');
+  assert.notEqual(mediaTrace.status, 'unattributed');
+  assert.deepEqual(captured, hit.backendTrace);
 });

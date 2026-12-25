@@ -687,6 +687,60 @@ let currentPage = 'sources';
 const diagState = { open: false, timer: null, text: '', loading: false };
 
 const lxView = { query: '', status: 'all', importOpen: false, customOpen: false, sourceOpen: false, sourceFilter: '' };
+const lxDetailsState = { loaded: false, map: Object.create(null) };
+function loadLxDetailsState() {
+  if (lxDetailsState.loaded) return lxDetailsState.map;
+  lxDetailsState.loaded = true;
+  try {
+    const raw = localStorage.getItem('lx-ui-details-v1');
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [key, value] of Object.entries(parsed)) if (key) lxDetailsState.map[key] = value !== false;
+    }
+  } catch (_) { /* localStorage 不可用时只保留内存态 */ }
+  return lxDetailsState.map;
+}
+function saveLxDetailsState() {
+  try { localStorage.setItem('lx-ui-details-v1', JSON.stringify(lxDetailsState.map)); } catch (_) { /* ignore */ }
+}
+function lxDetailsOpen(key, fallback = true) {
+  const map = loadLxDetailsState();
+  const name = String(key || '');
+  return Object.prototype.hasOwnProperty.call(map, name) ? map[name] !== false : fallback;
+}
+function setLxDetailsOpen(key, open) {
+  const name = String(key || '');
+  if (!name) return;
+  const map = loadLxDetailsState();
+  map[name] = Boolean(open);
+  saveLxDetailsState();
+}
+function pruneLxDetailsForSources(names) {
+  const map = loadLxDetailsState();
+  const valid = new Set((names || []).map(String));
+  let changed = false;
+  for (const key of Object.keys(map)) {
+    if (key.startsWith('lx-backends:') || key.startsWith('lx-diag:')) {
+      const source = key.slice(key.indexOf(':') + 1);
+      if (!valid.has(source)) { delete map[key]; changed = true; }
+    }
+  }
+  if (changed) saveLxDetailsState();
+}
+function bindLxDetailsState(root) {
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  root.querySelectorAll('details[data-details-key]').forEach((details) => {
+    if (details.dataset.detailsBound === '1') return;
+    details.dataset.detailsBound = '1';
+    const summary = details.querySelector('summary');
+    if (!summary) return;
+    summary.addEventListener('click', () => {
+      setTimeout(() => {
+        if (details.isConnected) setLxDetailsOpen(details.dataset.detailsKey, details.open);
+      }, 0);
+    });
+  });
+}
 const CORE_QUALITIES = ['128k', '320k', 'flac'];
 const PAGES = { sources: '音源管理', evaluate: '音源评测', accounts: '账号与设置' };
 const $ = (selector) => document.querySelector(selector);
@@ -1201,6 +1255,14 @@ const sourceMode = settings && settings.sourceMode === 'manual' ? 'manual' : 'au
   '</div>';
 }
 
+function lxBackendLastFailed(backend) {
+  if (!backend) return false;
+  if (typeof backend.lastRequestOk === 'boolean') return backend.lastRequestOk === false;
+  const status = Number(backend.lastStatus) || 0;
+  if (status >= 200 && status < 300) return false;
+  return Number(backend.fail) > 0;
+}
+
 function lxBackendStatus(backend) {
   const now = Date.now();
   if (backend.enabled === false) return { cls: 'err', text: '已禁用' };
@@ -1219,22 +1281,28 @@ function lxBackendStatus(backend) {
   if (calls === 0 && ok === 0 && fail === 0 && blocked === 0) {
     return { cls: 'off', text: '未调用', title: '尚未发生过真实请求' };
   }
+  const lastOk = typeof backend.lastRequestOk === 'boolean'
+    ? backend.lastRequestOk
+    : !(Number(backend.lastStatus) >= 200 && Number(backend.lastStatus) < 300);
   if (ok === 0 && calls > 0) {
-    if (fail > 0 || failures > 0) {
+    if (!lastOk || failures > 0) {
       return {
         cls: 'err',
         text: failures > 0 ? '连续失败 ' + failures + '/' + (backend.failureThreshold || 3) : '失败（成功 0/' + calls + '）',
-        title: '已真实调用但从未归因成功：失败 ' + fail + ' 次，调用 ' + calls + ' 次',
+        title: '最后一次请求仍失败且从未归因成功：失败 ' + fail + ' 次，调用 ' + calls + ' 次',
       };
     }
+    const recovered = fail > 0;
     return {
       cls: 'warn',
       text: '未产出/未证实（0/' + calls + '）',
-      title: '已调用但尚未归因成功：可能是辅助/令牌接口，或 HTTP 200 但未产出可用音频 / 未被脚本采用',
+      title: recovered
+        ? '最近一次请求已成功（HTTP ' + (backend.lastStatus || 200) + '）但尚未归因成功：历史失败 ' + fail + ' 次，可能是辅助/令牌接口或 HTTP 200 未产出可用音频'
+        : '已调用但尚未归因成功：可能是辅助/令牌接口，或 HTTP 200 但未产出可用音频 / 未被脚本采用',
     };
   }
   if (ok > 0) {
-    if (failures > 0) return { cls: 'warn', text: '连续失败 ' + failures + '/' + (backend.failureThreshold || 3), title: '曾成功 ' + ok + ' 次，最近连续失败 ' + failures + ' 次' };
+    if (!lastOk || failures > 0) return { cls: 'warn', text: '连续失败 ' + Math.max(1, failures) + '/' + (backend.failureThreshold || 3), title: '曾成功 ' + ok + ' 次，但最近一次请求失败' };
     return { cls: 'on', text: '正常', title: '已归因成功 ' + ok + ' 次，调用 ' + calls + ' 次' };
   }
   return { cls: 'warn', text: '未产出/未证实（0/' + calls + '）', title: '尚未归因成功' };
@@ -1256,7 +1324,8 @@ function lxBackendRoutes(routes) {
 function backendRowsHtml(backends) {
   if (!Array.isArray(backends) || !backends.length) return '';
   const sourceName = (backends.find((item) => item && item.source) || {}).source || '';
-  const zeroOk = backends.filter((b) => b && Number(b.calls) > 0 && Number(b.fail) > 0 && Number(b.ok) === 0);
+  const zeroOk = backends.filter((b) => b && Number(b.calls) > 0 && Number(b.fail) > 0 && Number(b.ok) === 0
+    && b.musicCandidate !== false && lxBackendLastFailed(b));
   const zeroOkEnabled = zeroOk.filter((b) => b.enabled !== false);
   const disabledBackends = backends.filter((b) => b && b.enabled === false);
   const bulkHtml = sourceName
@@ -1287,7 +1356,8 @@ function backendRowsHtml(backends) {
       '</div></td>' +
     '</tr>';
   }).join('');
-  return '<details class="lx-backends" open><summary>动态后端（' + backends.length + '）<span class="hint">黑盒发现 · 策略持久化 · 优先级仅作排序/语义，屏蔽其它后端可在固定串行链中近似优先</span></summary>' +
+  const detailsKey = 'lx-backends:' + (sourceName || 'default');
+  return '<details class="lx-backends" data-details-key="' + esc(detailsKey) + '"' + (lxDetailsOpen(detailsKey, true) ? ' open' : '') + '><summary>动态后端（' + backends.length + '）<span class="hint">黑盒发现 · 策略持久化 · 优先级仅作排序/语义，屏蔽其它后端可在固定串行链中近似优先</span></summary>' +
     bulkHtml +
     '<div class="lx-backend-wrap"><table class="lx-backend-table"><thead><tr>' +
       '<th>后端 host/path</th><th>调用 / 成功 / 失败 / 阻塞</th><th>平均耗时</th><th>平台·档位（成功/调用）</th><th>状态</th><th>操作</th>' +
@@ -1377,7 +1447,7 @@ function luoxueBlock(lx, settings = {}) {
       '</div>' +
       repoStatusHtml +
       customPanel +
-      '<details class="sub-note"><summary>检查说明</summary><p>仅手动点击「同步并检查」或「立即检查」时运行，不会后台定时巡检。按「平台 × 音质档位」用《我对缘分小心翼翼》实测真实格式与码率，结果写入可用音源并只收录可用项。运行期失败只写日志并换下一个，不会改写可用音源。</p></details>' +
+      '<details class="sub-note" data-details-key="lx-sub-note"' + (lxDetailsOpen('lx-sub-note', false) ? ' open' : '') + '><summary>检查说明</summary><p>仅手动点击「同步并检查」或「立即检查」时运行，不会后台定时巡检。按「平台 × 音质档位」用《我对缘分小心翼翼》实测真实格式与码率，结果写入可用音源并只收录可用项。运行期失败只写日志并换下一个，不会改写可用音源。</p></details>' +
       (progressText ? '<div class="progress-line">' + esc(progressText) + '<div class="bar ' + (progress.total ? '' : 'live') + '"><span style="width:' + (progressPercent || 100) + '%"></span></div></div>' : '') +
       (lastResult ? '<div class="inline-msg">最近同步：新增 ' + (lastResult.imported || 0) + ' · 更新 ' + (lastResult.updated || 0) +
         ' · 未变 ' + (lastResult.skipped || 0) + (lastResult.duplicates ? ' · 去重 ' + lastResult.duplicates : '') +
@@ -1435,7 +1505,7 @@ function luoxueBlock(lx, settings = {}) {
               ? '<div class="merged-note">' + esc(script.autoSkipReason || '内嵌子源已由独立音源托管，已跳过重复调用') + '</div>'
               : capRowsHtml(platforms, health, script.name)) +
             backendRowsHtml((script.backends || []).map((item) => ({ source: script.name, ...item }))) +
-            (diagnostic ? '<details class="diag ' + (errText ? 'diag-err' : '') + '"><summary>' + esc(truncate(diagnostic, 110)) + '</summary><div class="diag-body">' + esc(diagnostic) + '</div></details>' : '') +
+            (diagnostic ? '<details class="diag ' + (errText ? 'diag-err' : '') + '" data-details-key="' + esc('lx-diag:' + script.name) + '"' + (lxDetailsOpen('lx-diag:' + script.name, false) ? ' open' : '') + '><summary>' + esc(truncate(diagnostic, 110)) + '</summary><div class="diag-body">' + esc(diagnostic) + '</div></details>' : '') +
           '</div></div></article>';
       }).join('')
     : '<div class="empty">还没有导入音源。点击右上角「导入音源」或先同步订阅。</div>';
@@ -1820,19 +1890,19 @@ function evalBackendAttemptSummary(list) {
 
 function evalBackendAttemptCls(status) {
   const value = String(status || '');
-  if (value === 'ok') return 'on';
-  if (value === 'http-error' || value === 'failed' || value === 'timeout') return 'err';
+  if (value === 'ok' || value === 'media-ok') return 'on';
+  if (value === 'failed' || value === 'timeout') return 'err';
   if (value === 'auto-skipped' || value === 'disabled' || value === 'cooling' || value === 'not-selected') return 'off';
-  if (value === 'unattributed' || value === 'pending' || value === 'abandoned' || value === 'no-request') return 'warn';
+  if (value === 'unattributed' || value === 'no-result' || value === 'pending' || value === 'abandoned' || value === 'no-request') return 'warn';
   return 'info';
 }
 
 function evalBackendAttemptLabel(item) {
   const labels = {
-    ok: '成功', 'http-error': 'HTTP 错误', failed: '失败', timeout: '超时',
+    ok: '成功', 'media-ok': '直链成功/媒体成功', failed: '失败', timeout: '超时',
     'auto-skipped': '自动跳过', disabled: '已禁用', cooling: '冷却中',
-    'not-selected': '未选中', unattributed: '未产出/辅助', pending: '未完成',
-    abandoned: '超时放弃', late: '迟到完成', 'no-request': '未发起网络请求',
+    'not-selected': '未选中', 'no-result': '无结果/未采用', unattributed: '未归因',
+    pending: '未完成', abandoned: '超时放弃', late: '迟到完成', 'no-request': '未发起网络请求',
   };
   if (!item) return '未知';
   return item.label || labels[item.status] || item.status || '未知';
@@ -2635,6 +2705,7 @@ function lxSignature(lx) {
         b.key, b.enabled, b.calls, b.ok, b.fail, b.blocked, b.autoSkipped, b.avgMs, b.cooldownUntil,
         b.coolingDown ? 1 : 0, b.autoSkipping ? 1 : 0, b.autoSkipUntil || 0,
         b.halfOpenInFlight ? 1 : 0, b.consecutiveFailures, b.lateCompletions || 0, b.routes || 0,
+        b.lastRequestOk === false ? 0 : 1, b.musicCandidate === false ? 0 : 1, b.lastStatus || 0,
       ]),
     ]),
     sub: lx.subscription ? [
@@ -2656,7 +2727,7 @@ function lxSignature(lx) {
 function isBusy() {
   const active = document.activeElement;
   if (active && ['INPUT', 'SELECT', 'TEXTAREA'].includes(active.tagName) &&
-      active.closest && active.closest('#providers, #luoxue, #settings') &&
+      active.closest && active.closest('#providers, #luoxue, #settings, #eval-sources, #eval-detail-modal') &&
       !active.matches('#lx-filter-q, #lx-filter-state')) return true;
   if (document.getElementById('cookie-form')?.classList.contains('show')) return true;
   if (formDirty()) return true;
@@ -2713,6 +2784,7 @@ async function refresh() {
     refresh._failed = false;
     lastData = data;
     lastLx = lx;
+    pruneLxDetailsForSources((lx.scripts || []).map((script) => script && script.name).filter(Boolean));
     hideGlobalError();
     setConnection(true, '在线');
     const version = document.getElementById('plugin-version');
@@ -2740,6 +2812,8 @@ async function refresh() {
       const focusId = document.activeElement && document.activeElement.id;
       const selStart = document.activeElement && typeof document.activeElement.selectionStart === 'number'
         ? document.activeElement.selectionStart : null;
+      const listElBefore = document.querySelector('#lx-list');
+      const listScroll = listElBefore ? listElBefore.scrollTop : 0;
       $('#providers').innerHTML = (data.providers || []).map(providerCard).join('');
       $('#luoxue').innerHTML = luoxueBlock(lx, data.settings || {});
       $('#settings').innerHTML = settingsBlock(Object.assign({}, data.settings || {}, { activeProvider: data.activeProvider || (data.settings || {}).activeProvider }));
@@ -2747,6 +2821,9 @@ async function refresh() {
       restoreForm(snap);
       applyLxFilter();
       filterSourcePicker();
+      bindLxDetailsState($('#luoxue'));
+      const listElAfter = document.querySelector('#lx-list');
+      if (listElAfter && listScroll) listElAfter.scrollTop = listScroll;
       if (focusId) {
         const el = document.getElementById(focusId);
         if (el && !el.closest('[hidden]')) {

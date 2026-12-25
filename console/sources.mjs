@@ -92,6 +92,137 @@ const MULTI_SOURCE_GAP_MS = 1500;
 const PENDING_GRACE_MS = 3000;
 const RETRY_BUDGET_MS = 4000;
 const MAX_CELL_BACKEND_TRACE = 40;
+const EVAL_STORAGE_LIMITS = {
+  maxAttempts: 8,
+  maxBackends: 16,
+  maxPreview: 120,
+  maxUrl: 360,
+  maxError: 200,
+};
+const EVAL_POLL_LIMITS = {
+  maxAttempts: 4,
+  maxBackends: 12,
+  maxPreview: 80,
+  maxUrl: 260,
+  maxError: 160,
+};
+const MAX_EVALUATION_STORED_BYTES = 900 * 1024;
+
+function takeBoundedItems(list, limit) {
+  const items = Array.isArray(list) ? list : [];
+  const max = Math.max(0, Math.floor(Number(limit) || 0));
+  if (!max || items.length <= max) return items.slice();
+  if (max === 1) return [items[0]];
+  const head = Math.ceil(max / 2);
+  const tail = max - head;
+  return [...items.slice(0, head), ...items.slice(items.length - tail)];
+}
+
+function trimAttemptBackendForSnapshot(backend, limits) {
+  if (!backend || typeof backend !== 'object') return backend;
+  const rawPreview = String(backend.responsePreview || '');
+  const preview = rawPreview.slice(0, limits.maxPreview);
+  return {
+    ...backend,
+    url: String(backend.url || '').slice(0, limits.maxUrl),
+    error: String(backend.error || '').slice(0, limits.maxError),
+    responsePreview: preview,
+    responseTruncated: Boolean(backend.responseTruncated) || rawPreview.length > preview.length,
+  };
+}
+
+/**
+ * 裁剪评测 attempts 体积：持久化/轮询只保留有界的尝试与响应片段，防止 evaluation.json 与轮询响应膨胀。
+ */
+export function trimEvaluationCellForSnapshot(cell, limits = EVAL_STORAGE_LIMITS) {
+  if (!cell || typeof cell !== 'object') return cell;
+  const opts = limits && typeof limits === 'object' ? limits : EVAL_STORAGE_LIMITS;
+  const out = { ...cell };
+  if (Array.isArray(cell.attempts)) {
+    out.attempts = takeBoundedItems(cell.attempts, opts.maxAttempts).map((attempt) => {
+      if (!attempt || typeof attempt !== 'object') return attempt;
+      const copy = { ...attempt };
+      if (Array.isArray(attempt.backends)) {
+        copy.backends = takeBoundedItems(attempt.backends, opts.maxBackends)
+          .map((backend) => trimAttemptBackendForSnapshot(backend, opts));
+      }
+      return copy;
+    });
+  }
+  if (Object.prototype.hasOwnProperty.call(out, 'backendTrace')) delete out.backendTrace;
+  return out;
+}
+
+/** 写入 health.json 的 cell 只保留健康检查/路由与检测详情字段，剥离 attempts[].backends 大字段。 */
+export function healthCellForStorage(cell) {
+  if (!cell || typeof cell !== 'object') return cell;
+  const out = { ...cell };
+  if (Array.isArray(cell.attempts)) {
+    out.attempts = cell.attempts.map((attempt) => {
+      if (!attempt || typeof attempt !== 'object') return attempt;
+      const { backends, ...rest } = attempt;
+      return rest;
+    });
+  }
+  if (Object.prototype.hasOwnProperty.call(out, 'backendTrace')) delete out.backendTrace;
+  return out;
+}
+
+function evaluationJsonBytes(value) {
+  const text = JSON.stringify(value);
+  return typeof Buffer !== 'undefined' ? Buffer.byteLength(text, 'utf8') : text.length;
+}
+
+function trimEvaluationJobForSnapshot(job, limits = EVAL_STORAGE_LIMITS, maxBytes = 0) {
+  if (!job) return null;
+  if (typeof refreshEvaluationSummary === 'function') refreshEvaluationSummary(job);
+  const out = {};
+  for (const [key, value] of Object.entries(job)) {
+    if (key === 'results') continue;
+    out[key] = value && typeof value === 'object' ? JSON.parse(JSON.stringify(value)) : value;
+  }
+  out.results = (job.results || []).map((item) => {
+    const copy = { ...item, cells: {} };
+    for (const [quality, cell] of Object.entries((item && item.cells) || {})) {
+      copy.cells[quality] = trimEvaluationCellForSnapshot(cell, limits);
+    }
+    return copy;
+  });
+  if (maxBytes > 0 && evaluationJsonBytes(out) > maxBytes) {
+    // 先剥离最占空间的响应预览与 URL；仍超预算时再移除 attempts[].backends，保留轻量 attempts 摘要
+    for (const item of out.results) {
+      for (const cell of Object.values(item.cells || {})) {
+        if (!cell || !Array.isArray(cell.attempts)) continue;
+        for (const attempt of cell.attempts) {
+          for (const backend of attempt && Array.isArray(attempt.backends) ? attempt.backends : []) {
+            if (!backend || typeof backend !== 'object') continue;
+            backend.responsePreview = '';
+            backend.responseTruncated = Boolean(backend.responseTruncated);
+            backend.url = '';
+            backend.error = String(backend.error || '').slice(0, 80);
+          }
+        }
+      }
+      if (evaluationJsonBytes(out) <= maxBytes) break;
+    }
+  }
+  if (maxBytes > 0 && evaluationJsonBytes(out) > maxBytes) {
+    for (const item of out.results) {
+      for (const cell of Object.values(item.cells || {})) {
+        if (cell && Array.isArray(cell.attempts)) {
+          cell.attempts = cell.attempts.map((attempt) => {
+            if (!attempt || typeof attempt !== 'object') return attempt;
+            const { backends, ...rest } = attempt;
+            return rest;
+          });
+        }
+      }
+      if (evaluationJsonBytes(out) <= maxBytes) break;
+    }
+  }
+  return out;
+}
+
 let retryBudgetMs = RETRY_BUDGET_MS;
 /** 测试可调整超时重试总预算；不传/非法值恢复默认 RETRY_BUDGET_MS */
 export function setRetryBudgetForTest(ms) {
@@ -1732,7 +1863,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     if (!routes[platform] || typeof routes[platform] !== 'object') routes[platform] = {};
     if (!routes[platform].qualities || typeof routes[platform].qualities !== 'object') routes[platform].qualities = {};
     routes[platform].qualities[quality] = {
-      ...cell,
+      ...healthCellForStorage(cell),
       testSong: String(track && track.title ? track.title : ''),
       testMode: 'manual',
     };
@@ -1760,18 +1891,38 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     return savedEvaluation;
   }
 
-  function evaluationSnapshot(job) {
+  let evaluationPersistTimer = null;
+  let evaluationPersistPending = null;
+
+  function evaluationSnapshot(job, mode = 'poll') {
     if (!job) return null;
-    refreshEvaluationSummary(job);
-    return JSON.parse(JSON.stringify(job));
+    const limits = mode === 'full' ? EVAL_STORAGE_LIMITS : EVAL_POLL_LIMITS;
+    return trimEvaluationJobForSnapshot(job, limits, 0);
   }
 
   function persistEvaluation(job) {
-    const snapshot = evaluationSnapshot(job);
+    if (evaluationPersistTimer) {
+      clearTimeout(evaluationPersistTimer);
+      evaluationPersistTimer = null;
+    }
+    evaluationPersistPending = null;
+    const snapshot = trimEvaluationJobForSnapshot(job, EVAL_STORAGE_LIMITS, MAX_EVALUATION_STORED_BYTES);
     savedEvaluation = snapshot;
     savedEvaluationLoaded = true;
     writeJson(EVALUATION_FILE, snapshot);
     return snapshot;
+  }
+
+  function scheduleEvaluationPersist(job) {
+    evaluationPersistPending = job;
+    if (evaluationPersistTimer) return;
+    evaluationPersistTimer = setTimeout(() => {
+      evaluationPersistTimer = null;
+      const target = evaluationPersistPending;
+      evaluationPersistPending = null;
+      if (target) persistEvaluation(target);
+    }, 1000);
+    if (evaluationPersistTimer && typeof evaluationPersistTimer.unref === 'function') evaluationPersistTimer.unref();
   }
 
   function getSampleTracks() {
@@ -1951,6 +2102,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
             job.current = null;
             job.updatedAt = now();
             refreshEvaluationSummary(job);
+            scheduleEvaluationPersist(job);
           }
           if (stopped) break;
           if (item !== job.results[job.results.length - 1]) {
@@ -1989,18 +2141,16 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     }
     const saved = readSavedEvaluation();
     if (saved && (!key || saved.id === key)) {
-      refreshEvaluationSummary(saved);
-      return JSON.parse(JSON.stringify(saved));
+      return evaluationSnapshot(saved, 'poll');
     }
     return null;
   }
 
   function getLastEvaluation() {
-    if (activeEvaluation) return evaluationSnapshot(activeEvaluation);
+    if (activeEvaluation) return evaluationSnapshot(activeEvaluation, 'poll');
     const saved = readSavedEvaluation();
     if (!saved) return null;
-    refreshEvaluationSummary(saved);
-    return JSON.parse(JSON.stringify(saved));
+    return evaluationSnapshot(saved, 'poll');
   }
 
   function cancelEvaluation(id) {
@@ -2008,8 +2158,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     if (!activeEvaluation || (key && activeEvaluation.id !== key)) {
       const saved = readSavedEvaluation();
       if (saved && (!key || saved.id === key)) {
-        refreshEvaluationSummary(saved);
-        return { ok: true, stopping: false, job: JSON.parse(JSON.stringify(saved)) };
+        return { ok: true, stopping: false, job: evaluationSnapshot(saved, 'poll') };
       }
       return { ok: false, error: '评测任务不存在' };
     }

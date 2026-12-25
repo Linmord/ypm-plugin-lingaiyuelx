@@ -12,6 +12,52 @@ export const MAX_TRACE_REQUESTS = 40;
 export const MAX_TRACE_ACTIVE = 12;
 export const MAX_RESPONSE_BODY = 64 * 1024;
 export const MAX_TRACE_PREVIEW_CHARS = 300;
+const AUXILIARY_BACKEND_RE = /(?:^|\/)(?:token|auth|login|logout|config|setting|settings|sign|signature|key|lyric|lyrics|search|playlist|user|account|comment|artist|album|songlist|detail|ping|init)(?:\/|$)/i;
+const MUSIC_CANDIDATE_RE = /music|song|url|link|decrypt|audio|stream|play|media|file|download|track/i;
+const MEDIA_CONTENT_TYPE_RE = /^(?:audio\/|video\/)|mpegurl|octet-stream|flac|mp3|mp4|mpeg|aac|ogg|wav/i;
+const MEDIA_EXT_RE = /\.(flac|mp3|m4a|aac|ogg|wav|opus)(?:[?#]|$)/i;
+
+function isMusicCandidateKey(key, url) {
+  const keyText = String(key || '');
+  let urlPath = '';
+  try {
+    const u = new URL(String(url || ''));
+    urlPath = u.host + u.pathname;
+  } catch (_) { urlPath = ''; }
+  const pathText = keyText || urlPath;
+  if (AUXILIARY_BACKEND_RE.test(pathText)) return false;
+  return MUSIC_CANDIDATE_RE.test(pathText + ' ' + urlPath);
+}
+
+function isMediaContentType(value) {
+  return MEDIA_CONTENT_TYPE_RE.test(String(value || '').trim());
+}
+
+function normalizeUrlForCompare(value) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  try {
+    const u = new URL(text);
+    return (u.origin + u.pathname).replace(/\/+$/, '');
+  } catch (_) {
+    return text.split('#')[0].split('?')[0].replace(/\/+$/, '');
+  }
+}
+
+function isDirectMediaRecord(r, trace) {
+  if (!r) return false;
+  const status = Number(r.status) || 0;
+  if (status === 206) return true;
+  if (isMediaContentType(r.contentType)) return true;
+  const resultUrl = trace && trace.resultUrl ? normalizeUrlForCompare(trace.resultUrl) : '';
+  if (resultUrl && normalizeUrlForCompare(r.url) === resultUrl) return true;
+  if (MEDIA_EXT_RE.test(String(r.url || ''))) return true;
+  if (r.body && resultUrl) {
+    const escaped = String(trace.resultUrl || '').replace(/\//g, '\\/');
+    if (r.body.includes(String(trace.resultUrl || '')) || (escaped && r.body.includes(escaped))) return true;
+  }
+  return false;
+}
 export const MAX_BACKEND_TRACE_ENTRIES = 40;
 export const MAX_ROUTE_PLATFORMS = 12;
 export const MAX_ROUTE_QUALITIES = 16;
@@ -151,6 +197,9 @@ function emptyRuntime() {
     lastMs: 0,
     lastStatus: 0,
     lastError: '',
+    lastRequestOk: true,
+    lastOkAt: 0,
+    musicCandidate: false,
     firstSeen: 0,
     lastSeen: 0,
     lastPolicy: basePolicy(),
@@ -215,6 +264,7 @@ function ensureRoute(runtime, platform, quality) {
   if (!hasOwn(table, qKey)) {
     table[qKey] = {
       calls: 0, ok: 0, fail: 0, lastSeen: 0, lastSuccessAt: 0,
+      lastResultOk: true,
       autoSkipUntil: 0, autoSkipProbeActive: false, autoSkipBypass: false,
     };
   }
@@ -223,6 +273,8 @@ function ensureRoute(runtime, platform, quality) {
 
 function routeAttemptedBackend(b, platform) {
   if (!b || !b.routes || typeof b.routes !== 'object') return false;
+  // 仅统计真实音乐候选后端；从未参与音乐/直链产出的辅助/令牌接口不计入动态多后端与 autoSkip 判定
+  if (b.musicCandidate !== true) return false;
   const tables = platform ? (hasOwn(b.routes, platform) ? [b.routes[platform]] : []) : Object.values(b.routes);
   for (const table of tables) {
     if (!table || typeof table !== 'object') continue;
@@ -249,7 +301,7 @@ function clearAutoSkip(runtime) {
       if (!cell || typeof cell !== 'object') continue;
       cell.autoSkipUntil = 0;
       cell.autoSkipProbeActive = false;
-      cell.autoSkipBypass = (Number(cell.fail) || 0) >= 1 && (Number(cell.ok) || 0) === 0;
+      cell.autoSkipBypass = (Number(cell.fail) || 0) >= 1 && (Number(cell.ok) || 0) === 0 && cell.lastResultOk !== true;
     }
   }
 }
@@ -268,6 +320,7 @@ function cloneRoutes(routes, current = Date.now()) {
         fail: cell.fail || 0,
         lastSeen: cell.lastSeen || 0,
         lastSuccessAt: cell.lastSuccessAt || 0,
+        lastResultOk: cell.lastResultOk !== false,
         autoSkipUntil: until,
         autoSkipping: Boolean(until > current),
       };
@@ -460,6 +513,9 @@ export function createBackendManager({ files = () => null, store = null, now = (
       lastMs: rt.lastMs || 0,
       lastStatus: rt.lastStatus || 0,
       lastError: rt.lastError || '',
+      lastRequestOk: rt.lastRequestOk !== false,
+      lastOkAt: rt.lastOkAt || 0,
+      musicCandidate: rt.musicCandidate === true,
       consecutiveFailures: rt.consecutiveFailures || 0,
       autoSkipped: rt.autoSkipped || 0,
       autoSkipUntil,
@@ -807,6 +863,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       finalized: false,
       attributed: false,
       winnerBackend: '',
+      resultUrl: '',
       requests: [],
       sawRequest: false,
     };
@@ -888,6 +945,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
           if (finished[i].ok) { winner = finished[i]; break; }
         }
       }
+      trace.resultUrl = resultUrl;
       if (winner) {
         trace.attributed = true;
         trace.winnerBackend = winner.backendKey;
@@ -911,7 +969,14 @@ export function createBackendManager({ files = () => null, store = null, now = (
         if (winner && key === winner.backendKey) continue;
         const b = touch(key);
         if (recs.some((r) => r.isProbe)) b.halfOpenInFlight = false;
-        if (recs.some((r) => r.ok)) {
+        for (const r of recs) {
+          if (!r || !r.ok) continue;
+          if (isDirectMediaRecord(r, trace)) {
+            r.mediaSuccess = true;
+            b.musicCandidate = true;
+          }
+        }
+        if (recs.some((r) => r.ok && !r.mediaSuccess)) {
           b.unattributed++;
         }
       }
@@ -955,8 +1020,9 @@ export function createBackendManager({ files = () => null, store = null, now = (
         } else {
           const hadOk = recs.some((r) => r.ok);
           if (!hadRealFail && hadOk) {
+            b.lastRequestOk = false;
             noteFailure(b, reason, b.lastPolicy);
-            if (cell) cell.fail++;
+            if (cell) { cell.fail++; cell.lastResultOk = false; }
           }
         }
       }
@@ -1021,6 +1087,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
           autoSkipped: false,
           attributed: false,
           error: 'backend not selected',
+          contentType: '',
           body: '',
           preview: '',
           previewTruncated: false,
@@ -1051,6 +1118,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     const trace = givenTrace || traceForRequest(name) || null;
     if (!b.firstSeen) b.firstSeen = current;
     b.lastSeen = current;
+    if (!b.musicCandidate && isMusicCandidateKey(key, url)) b.musicCandidate = true;
     b.calls++;
     const record = {
       backendKey: key,
@@ -1070,6 +1138,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       autoSkipped: false,
       attributed: false,
       error: '',
+      contentType: '',
       body: '',
       preview: '',
       previewTruncated: false,
@@ -1107,7 +1176,9 @@ export function createBackendManager({ files = () => null, store = null, now = (
     }
     // 动态多后端源：某后端在某路由「从未成功且已真实失败」时按路由自动跳过（TTL 内快速失败，到期/手动重置允许一次试探）
     if (policy.autoSkip !== false && policy.autoSkipTtlMs > 0 && trace && trace.platform && routeCell
+      && b.musicCandidate === true
       && observedRuntimeBackendCount(rt, trace.platform) >= 2
+      && routeCell.lastResultOk !== true
       && (Number(routeCell.ok) || 0) === 0 && (Number(routeCell.fail) || 0) >= 1) {
       if (routeCell.autoSkipProbeActive) {
         b.autoSkipped++;
@@ -1244,6 +1315,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     record.realFail = !ok;
     record.timeout = timedOut;
     record.error = err ? safeErrorMessage(err) : (ok ? '' : `HTTP ${status || 'error'}`);
+    record.contentType = String(outcome.contentType || '').slice(0, 120);
     if (outcome.body !== undefined) {
       const text = String(outcome.body == null ? '' : outcome.body);
       record.body = text.length > MAX_RESPONSE_BODY ? text.slice(0, MAX_RESPONSE_BODY) : text;
@@ -1270,6 +1342,15 @@ export function createBackendManager({ files = () => null, store = null, now = (
     b.lastSeen = end;
     if (ok) {
       b.httpOk++;
+      b.lastRequestOk = true;
+      b.lastOkAt = end;
+      b.consecutiveFailures = 0;
+      b.lastError = '';
+      if (plan.routeCell) {
+        plan.routeCell.lastResultOk = true;
+        plan.routeCell.autoSkipUntil = 0;
+        plan.routeCell.autoSkipProbeActive = false;
+      }
       if (plan.isProbe) {
         // 网络试探已完成即释放半开锁；带 trace 时最终归因由 finishTrace 决定，避免 handler 永不 settle 时永久卡死
         b.halfOpenInFlight = false;
@@ -1280,11 +1361,12 @@ export function createBackendManager({ files = () => null, store = null, now = (
       }
     } else {
       b.httpFail++;
+      b.lastRequestOk = false;
       if (timedOut) b.timeouts++;
       noteFailure(b, timedOut ? 'timeout' : (err ? safeErrorMessage(err) : `HTTP ${status || 'error'}`), plan.policy);
       if (plan.trace && plan.trace.platform) {
         const cell = ensureRoute(b, plan.trace.platform, plan.trace.quality);
-        if (cell) cell.fail++;
+        if (cell) { cell.fail++; cell.lastResultOk = false; }
       }
     }
     b.inFlight = Math.max(0, b.inFlight - 1);
@@ -1317,8 +1399,14 @@ export function createBackendManager({ files = () => null, store = null, now = (
         else { status = 'pending'; label = '未完成'; }
       } else if (r.ok) {
         if (r.attributed) { status = 'ok'; label = '成功'; }
-        else if (trace.abandoned) { status = 'unattributed'; label = '未产出（已放弃）'; }
-        else { status = 'unattributed'; label = '未产出/未归因'; }
+        else if (r.mediaSuccess || isDirectMediaRecord(r, trace)) {
+          const resultUrl = trace.resultUrl ? normalizeUrlForCompare(trace.resultUrl) : '';
+          const direct = Number(r.status) === 206
+            || (resultUrl && normalizeUrlForCompare(r.url) === resultUrl)
+            || MEDIA_EXT_RE.test(String(r.url || ''));
+          status = 'media-ok'; label = direct ? '直链成功' : '媒体成功';
+        } else if (trace.abandoned) { status = 'unattributed'; label = '未产出（已放弃）'; }
+        else { status = 'no-result'; label = '无结果/未采用'; }
       } else if (r.timeout) {
         status = 'timeout'; label = '超时';
       } else {
@@ -1347,6 +1435,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
         blocked: Boolean(r.blocked),
         notSelected: Boolean(r.notSelected),
         autoSkipped: Boolean(r.autoSkipped),
+        contentType: String(r.contentType || ''),
       };
     });
   }
