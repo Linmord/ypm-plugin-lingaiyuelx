@@ -86,7 +86,6 @@
   "网易云音乐": "NetEase Cloud Music",
   "网络暂时不稳定，正在重试…": "Connection unstable. Retrying…",
   "该列表过大，暂不支持一次载入，请拆分后再打开": "This list is too large. Split it into smaller lists to open it",
-  "该歌单超过一万首，暂不支持一次载入，请拆分后再打开": "This playlist exceeds 10,000 tracks. Split it into smaller playlists to open it",
   "请先登录QQ音乐": "Sign in to QQ Music first",
   "请先登录网易云音乐": "Sign in to NetEase Cloud Music first",
   "请用网易云音乐 App 扫码，并在手机上确认登录": "Scan with the NetEase Cloud Music app and confirm sign-in on your phone",
@@ -232,5 +231,19 @@
   "复制终端命令": "Copy terminal command",
   "已复制终端命令，粘贴到终端运行即可": "Terminal command copied. Paste it into a terminal to run.",
   "已切换到{other}，重新进入首页或发现页后生效（头像将在重载插件后更新）": "Switched to {other}; re-enter Home or Discover (avatar updates after plugin reload)",
-  "无法自动打开浏览器，请手动访问 {url}": "Unable to open your browser automatically. Please visit {url} manually"
+  "无法自动打开浏览器，请手动访问 {url}": "Unable to open your browser automatically. Please visit {url} manually",
+  "歌单曲目位置无效": "Invalid track position in the playlist",
+  "这个歌单不支持排序": "This playlist cannot be reordered",
+  "歌单顺序已变化，请重新打开后再排序": "The playlist order has changed. Reopen it before reordering",
+  "QQ 音乐账号已切换，请重新打开歌单后再排序": "QQ Music account switched. Reopen the playlist before reordering",
+  "网易云账号已切换，请重新打开歌单后再排序": "NetEase Cloud Music account switched. Reopen the playlist before reordering",
+  "这个歌单共 {count} 首，超过一万首暂不支持拖拽排序以免打乱顺序": "This playlist has {count} tracks; drag sorting is not supported for playlists over 10,000 tracks to avoid scrambling the order",
+  "QQ 音乐没有返回有效的歌单目录编号，无法排序": "QQ Music did not return a valid playlist folder ID, cannot reorder",
+  "QQ 音乐没有返回完整的歌单曲目，无法排序": "QQ Music did not return the complete track list, cannot reorder",
+  "QQ 音乐没有返回完整的歌曲编号，无法排序": "QQ Music did not return complete song IDs, cannot reorder",
+  "请先登录 QQ 音乐": "Please sign in to QQ Music first",
+  "这个歌单不支持这个操作": "This playlist does not support this operation",
+  "QQ 音乐没有返回有效的歌单目录编号": "QQ Music did not return a valid playlist directory ID",
+  "QQ 音乐返回的歌单与目标不一致": "The playlist returned by QQ Music does not match the target",
+  "QQ 音乐账号已切换，请重新操作": "QQ Music account has switched, please try again"
 }

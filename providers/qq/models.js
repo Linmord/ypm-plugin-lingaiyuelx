@@ -56,8 +56,12 @@ function pickUrl(value) {
 
 const midLike = (value) => typeof value === "string" && /^[A-Za-z0-9]+$/.test(value) && !/^\d+$/.test(value);
 
-function coverImageUrl(kind, mid, size) {
+export function coverUrl(kind, mid, size = 500) {
   return midLike(mid) ? `https://y.gtimg.cn/music/photo_new/${kind}R${size}x${size}M000${encodeURIComponent(mid)}.jpg` : "";
+}
+
+function coverImageUrl(kind, mid, size) {
+  return coverUrl(kind, mid, size);
 }
 
 function coverImages(kind, mid) {
@@ -187,11 +191,63 @@ export function track(raw = {}) {
   };
 }
 
+/**
+ * 歌单列表行专用精简 track：只保留宿主渲染/菜单/播放所需的 id/name/artists/album/duration/url/unavailable。
+ * 去掉 album.images、album.released/kind/trackCount 及 artists[].images，且不写 songCache；
+ * 1 万首时 JSON 体积比通用 track() 减半，避免 128 MB QuickJS 参数转换 OOM。
+ */
+export function playlistTrack(raw = {}) {
+  const value = raw.songInfo || raw.song_info || raw.musicData || raw.track || raw;
+  const id = String(
+    value.mid || value.songmid || value.songMid || value.song_mid || value.id || value.songid || value.songId || ""
+  );
+  if (!id) return null;
+  const rawAlbum = value.album || value.albums || {
+    id: value.albumid || value.album_id,
+    mid: value.albummid || value.albumMid || value.album_mid,
+    name: value.albumname || value.albumName || value.album_name,
+  };
+  const albumId = String(
+    rawAlbum.mid || rawAlbum.albumMid || rawAlbum.albumMId || rawAlbum.album_mid || rawAlbum.albummid ||
+    rawAlbum.albumID || rawAlbum.id || rawAlbum.albumId || ""
+  );
+  const albumImage = coverUrl("T002", albumId, 500) ||
+    absolute(rawAlbum.pic || rawAlbum.picurl || rawAlbum.pic_url || rawAlbum.picUrl || rawAlbum.cover || rawAlbum.logo);
+  const artists = arr(value.singer || value.singers || value.artist || value.artists)
+    .map((entry) => {
+      const source = entry?.basic_info || entry || {};
+      const name = clean(source.name || source.title || source.singerName || source.singer_name || source.nick) || t("未知歌手");
+      const mid = String(source.mid || source.singerMid || source.singerMID || source.singer_mid || source.SingerMid || "");
+      const numeric = String(source.id || source.singerID || "");
+      const aid = mid || (numeric && name ? `sid:${numeric}:${encodeURIComponent(name)}`
+        : name ? `sname:${encodeURIComponent(name)}` : "");
+      return { id: aid, name, imageUrl: coverUrl("T001", mid, 500) || undefined };
+    })
+    .filter((item) => item.id || item.name);
+  let duration = Number(value.interval ?? value.duration ?? 0);
+  if (duration > 0 && duration < 10000) duration *= 1000;
+  else if (duration > 0 && !Number.isFinite(duration)) duration = 0;
+  const status = Number(value.status ?? 0);
+  return {
+    id,
+    name: clean(value.title || value.name || value.songname || value.songName) || t("未知歌曲"),
+    artists,
+    album: {
+      id: albumId,
+      name: clean(rawAlbum.albumName || rawAlbum.album_name || rawAlbum.name || rawAlbum.title) || t("未知专辑"),
+      imageUrl: albumImage,
+    },
+    duration: duration > 0 ? duration : undefined,
+    url: `https://y.qq.com/n/ryqq/songDetail/${encodeURIComponent(id)}`,
+    unavailable: status === 1 || status === 2 || status === -1,
+  };
+}
+
 export function playlist(value = {}, options = {}) {
   const opts = typeof options === "boolean" ? { mine: options } : (options || {});
   const id = String(opts.id ?? value.tid ?? value.dissid ?? value.disstid ?? value.id ?? "");
   const imageUrl = pickUrl(value.cover) || absolute(
-    value.picurl || value.pic_url || value.logo || value.imgurl || value.bigpicUrl || value.pic || value.coverUrl
+    value.picurl || value.pic_url || value.picUrl || value.logo || value.imgurl || value.bigpicUrl || value.pic || value.coverUrl
   );
   const rawOwner = value.nickname || value.nick || value.creator?.nick || value.creator?.name || value.host_nick;
   const description = cleanText(value.desc || value.descinfo || value.description || value.subhead || "");
