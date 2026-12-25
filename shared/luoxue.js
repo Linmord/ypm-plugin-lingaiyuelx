@@ -14,6 +14,7 @@ import { cappedTimeoutMs, pushAmbientDeadline, popAmbientDeadline } from './dead
 import { unmaskText, unwrapMaskedUrl } from './unmask.js';
 import { createBackendManager } from './lx-backends.js';
 import { cleanErrorText } from './error-text.js';
+import { sourceHitQualityText } from './quality-labels.js';
 import {
   currentNoticeMode, noticeSeen, clearPendingNotice, deferNotice, showLiveNotice, sameNoticeTrack,
 } from './notice.js';
@@ -2046,13 +2047,10 @@ async function notifySourceHit(name, source, notice, qualityInfo = null) {
   try {
     const mode = currentNoticeMode();
     if (mode === 'off') return;
-    const actual = qualityInfo && qualityInfo.actual;
-    const label = qualityLabel(actual) || '';
-    const spec = formatAudioSpec(qualityInfo);
-    const qualityText = spec ? label + '·' + spec : label;
+    const qualityText = sourceHitQualityText(source, qualityInfo);
     let text = t('来自{name}:{quality}', {
       name: clipText(name, 24),
-      quality: clipText(qualityText, 32),
+      quality: clipText(qualityText, 56),
     });
     text = clipToastText(text, NOTICE_LIMIT);
     if (!text) return;

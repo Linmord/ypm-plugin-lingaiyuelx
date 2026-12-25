@@ -6,7 +6,8 @@ import * as netease from './providers/netease/api.js';
 import * as qq from './providers/qq/api.js';
 import { encode, decode, PROVIDERS } from './shared/ids.js';
 import { scoped } from './shared/storage.js';
-import { normalizeQualityMode, qualityModeBand, normalizeCoreQuality, qualityLabel, formatAudioSpec } from './shared/audio-probe.js';
+import { normalizeQualityMode, qualityModeBand, normalizeCoreQuality, qualityLabel } from './shared/audio-probe.js';
+import { OFFICIAL_PLATFORM_LABEL, platformQualityLabel } from './shared/quality-labels.js';
 import * as accountStore from './shared/accounts.js';
 import { t } from './shared/i18n.js';
 import { isConsoleAlive, setConsoleAlive } from './shared/console-state.js';
@@ -1030,48 +1031,13 @@ function definitiveBridgeError(error) {
 
 const officialNoticeProbes = new Map();
 const OFFICIAL_NOTICE_PROBE_MS = 1200;
-const OFFICIAL_PLATFORM_LABEL = { netease: '网易云音乐', qq: 'QQ音乐' };
-const OFFICIAL_LEVEL_LABEL = {
-  '128k': '128k',
-  '192k': '192k',
-  '320k': '320k',
-  standard: '128k',
-  higher: '192k',
-  exhigh: '320k',
-  high: '320k',
-  flac: '无损',
-  flac24bit: 'Hi-Res',
-  lossless: '无损',
-  hires: 'Hi-Res',
-  jyeffect: '音效',
-  sky: 'Sky',
-  master: 'Master',
-  jymaster: 'Master',
-  atmos2: '臻品全景声',
-  atmos: 'Atmos',
-  atmos_plus: 'Atmos+',
-  low: '低码率',
-};
-const OFFICIAL_STATIC_SPEC = {
-  master: '192kHz/24bit',
-  jymaster: '192kHz/24bit',
-  jyeffect: '96kHz/24bit',
-  atmos2: '44.1kHz/16bit',
-  hires: '24bit',
-};
 
 function cleanNoticePart(value, max) {
   return String(value ?? '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, max);
 }
 
-function officialQualityText(result, audioInfo) {
-  const level = cleanNoticePart(result?.level, 24).toLowerCase();
-  const core = normalizeCoreQuality(result?.quality);
-  const label = (level && OFFICIAL_LEVEL_LABEL[level]) || (core && qualityLabel(core)) ||
-    cleanNoticePart(result?.quality || '', 12) || '官方音质';
-  let spec = formatAudioSpec(audioInfo);
-  if (!spec && level && OFFICIAL_STATIC_SPEC[level]) spec = OFFICIAL_STATIC_SPEC[level];
-  return spec ? label + '·' + spec : label;
+function officialQualityText(provider, result, audioInfo) {
+  return platformQualityLabel(provider, result, audioInfo);
 }
 
 async function currentHostTrackId() {
@@ -1089,7 +1055,8 @@ async function currentHostTrackId() {
 function officialNoticeText(provider, account, result, audioInfo) {
   const platform = cleanNoticePart(OFFICIAL_PLATFORM_LABEL[provider] || LABEL[provider] || provider, 12) || '官方平台';
   const accountName = cleanNoticePart(account?.name || accountStore.current(provider)?.name || '当前账号', 24) || '当前账号';
-  const quality = cleanNoticePart(officialQualityText(result, audioInfo), 32) || '官方音质';
+  // 平台与账号已各自限长，音质代号留足 64 字，确保总长 ≤120 且不会截掉音质/规格
+  const quality = cleanNoticePart(officialQualityText(provider, result, audioInfo), 64) || '官方音质';
   return ('来自官方音源·' + platform + '·' + accountName + '·' + quality).slice(0, 120);
 }
 
@@ -1244,8 +1211,9 @@ async function tryAutoOfficial({ provider, id, quality, deadline, noticeId, pref
       && (sourceTry.position > 1 || sourceTry.account.id !== accountStore.activeId(provider));
     if (usedAlternateAccount) {
       console.warn('[official-bridge] auto ' + provider + ' 第 ' + sourceTry.position + ' 个账号取址成功');
-      await notifyOfficialBridge(noticeId, provider, sourceTry.account, sourceTry.result);
     }
+    // 当前账号直接成功同样要提示来源与音质；只在这里通知一次，外层不再重复
+    await notifyOfficialBridge(noticeId, provider, sourceTry.account || accountStore.current(provider), sourceTry.result);
     return { result: sourceTry.result };
   }
   firstError = sourceTry.error || firstError;
@@ -1547,6 +1515,8 @@ async function streamOnce({ id: value, quality = 'high', silent = false, live = 
 
     try {
       const result = await api.stream({ id, quality, deadline });
+      // 原生官方直连成功（off / fallback / prefer 回原平台）同样提示来源与音质
+      await notifyOfficialBridge(noticeId, provider, accountStore.current(provider), result);
       return { ...result, url: result.url };
     } catch (e) {
       // 播客节目没有可替代的第三方音源，失败直接返回。
