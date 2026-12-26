@@ -2950,7 +2950,7 @@ function evalCellView(cell, quality, running) {
   let detail = cell.reason || cell.error || '未返回可用音频';
   if (cell.ok) {
     cls = 'ok'; mark = '✓'; main = '达标'; detail = cell.actualLabel || lxQualityLabel(cell.actualType || quality);
-    if (cell.crossSource || cell.via) detail = '兜底平台 ' + lxCrossPlatformLabel(cell.via || cell.sourcePlatform) + ' · ' + detail;
+    if (cell.crossSource || cell.via) detail = '跨平台兜底（' + lxCrossPlatformLabel(cell.via || cell.sourcePlatform) + '） · ' + detail;
   } else if (cell.state === 'cooldown') {
     cls = 'warn'; mark = '◷'; main = '冷却中'; detail = cell.reason || '音源限流或冷却中，稍后重试';
   } else if (cell.state === 'near') {
@@ -2961,7 +2961,7 @@ function evalCellView(cell, quality, running) {
     cls = 'err'; mark = '✕'; main = '超时'; detail = cell.reason || '请求超时';
   }
   const foot = fmtMs(cell.elapsedMs || 0) + (cell.host ? ' · ' + cell.host : '');
-  const crossTip = cell && (cell.crossSource || cell.via) ? '兜底平台 ' + lxCrossPlatformLabel(cell.via || cell.sourcePlatform) : '';
+  const crossTip = cell && (cell.crossSource || cell.via) ? '跨平台兜底（' + lxCrossPlatformLabel(cell.via || cell.sourcePlatform) + '）' : '';
   return { cls, mark, main, detail, foot, tip: [label + '：' + main, crossTip, detail, foot, cell.httpStatus ? 'HTTP ' + cell.httpStatus : ''].filter(Boolean).join(' · ') };
 }
 

@@ -1498,7 +1498,24 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     const signal = options && options.signal;
     if (signal && typeof signal.addEventListener === 'function') {
       job.signal = signal;
-      job.signalListener = () => abandonTrace(signal.reason || new Error('request abandoned'));
+      job.signalListener = () => {
+        const reason = signal.reason instanceof Error ? signal.reason : new Error(signal.reason || 'request abandoned');
+        abandonTrace(reason);
+        if (options && options.abortReleasesSlot === true && !job.finished) {
+          // 仅两阶段取址的原平台阶段显式允许：放弃后立即释放同源串行槽位，避免挂起的原平台调用阻塞跨平台兜底。
+          job.finished = true;
+          if (job.timer) {
+            clearTimeout(job.timer);
+            job.timer = null;
+          }
+          if (job.signal && job.signalListener && typeof job.signal.removeEventListener === 'function') {
+            try { job.signal.removeEventListener('abort', job.signalListener); } catch (_) { /* ignore */ }
+          }
+          if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
+          if (!reason.code) reason.code = 'REQUEST_ABORTED';
+          job.reject(reason);
+        }
+      };
       if (signal.aborted) {
         job.signalListener();
       } else {
@@ -2848,6 +2865,15 @@ export async function getLoadedSources() {
         delete baseOptions.onTrace;
         const crossRequested = baseOptions.crossPlatformFallback === true;
         delete baseOptions.crossPlatformFallback;
+        const hasOverallDeadline = Number.isFinite(Number(baseOptions.overallDeadline)) && Number(baseOptions.overallDeadline) > 0;
+        const hasNativeDeadline = Number.isFinite(Number(baseOptions.nativeDeadline)) && Number(baseOptions.nativeDeadline) > 0;
+        const explicitDeadline = Number.isFinite(Number(baseOptions.deadline)) && Number(baseOptions.deadline) > 0
+          ? Number(baseOptions.deadline)
+          : 0;
+        const overallDeadline = hasOverallDeadline ? Number(baseOptions.overallDeadline) : (explicitDeadline || Date.now() + 8000);
+        const nativeDeadline = hasNativeDeadline ? Number(baseOptions.nativeDeadline) : (explicitDeadline || overallDeadline);
+        delete baseOptions.overallDeadline;
+        delete baseOptions.nativeDeadline;
 
         const runTypes = (src, info, reqOptions, emitTrace) => {
           const types = pickQualityCandidates(entry.qualities?.[src], requestedQuality);
@@ -2895,14 +2921,60 @@ export async function getLoadedSources() {
           const nativeTraces = [];
           let nativeHit = null;
           let nativeErr = null;
+          const nativeSignal = baseOptions.signal || null;
+          let nativeAbort = null;
+          let nativeOuterAbort = null;
+          const phaseDeadline = hasNativeDeadline ? nativeDeadline : (crossRequested ? overallDeadline : 0);
+          const nativeOptions = phaseDeadline
+            ? { ...baseOptions, deadline: phaseDeadline }
+            : baseOptions;
+          if (crossRequested && hasNativeDeadline && typeof AbortController === 'function') {
+            nativeAbort = new AbortController();
+            if (nativeSignal && typeof nativeSignal.addEventListener === 'function') {
+              nativeOuterAbort = () => {
+                try { nativeAbort.abort(nativeSignal.reason || new Error('request abandoned')); } catch (_) { /* ignore */ }
+              };
+              if (nativeSignal.aborted) {
+                try { nativeAbort.abort(nativeSignal.reason || new Error('request abandoned')); } catch (_) { /* ignore */ }
+              } else {
+                nativeSignal.addEventListener('abort', nativeOuterAbort, { once: true });
+              }
+            }
+            nativeOptions.signal = nativeAbort.signal;
+            nativeOptions.abortReleasesSlot = true;
+          }
           try {
-            nativeHit = await runTypes(source, musicInfo, baseOptions, (trace) => {
+            const nativeRun = Promise.resolve().then(() => runTypes(source, musicInfo, nativeOptions, (trace) => {
               nativeTraces.push(...(Array.isArray(trace) ? trace : []));
               if (originalOnTrace) {
                 try { originalOnTrace(trace); } catch (_) { /* ignore */ }
               }
-            });
-          } catch (err) { nativeErr = err; }
+            }));
+            if (crossRequested && hasNativeDeadline) {
+              const remainingMs = Math.max(1, nativeDeadline - Date.now());
+              let nativeTimer = null;
+              const timeoutRun = new Promise((_, reject) => {
+                nativeTimer = setTimeout(() => {
+                  const err = new Error('原平台取址超时');
+                  try { if (nativeAbort) nativeAbort.abort(err); } catch (_) { /* ignore */ }
+                  reject(err);
+                }, remainingMs);
+              });
+              try {
+                nativeHit = await Promise.race([nativeRun, timeoutRun]);
+              } finally {
+                if (nativeTimer) clearTimeout(nativeTimer);
+              }
+            } else {
+              nativeHit = await nativeRun;
+            }
+          } catch (err) {
+            nativeErr = err;
+          } finally {
+            if (nativeSignal && nativeOuterAbort && typeof nativeSignal.removeEventListener === 'function') {
+              try { nativeSignal.removeEventListener('abort', nativeOuterAbort); } catch (_) { /* ignore */ }
+            }
+          }
           if (nativeHit && nativeHit.valid !== false) return strip(nativeHit);
           if (!crossRequested) {
             if (nativeErr) throw nativeErr;
@@ -2916,7 +2988,7 @@ export async function getLoadedSources() {
             artist: musicInfo.artist || musicInfo.singer || '',
             duration: Number(musicInfo.duration ?? musicInfo.interval) || 0,
           };
-          const fallbackDeadline = Number.isFinite(Number(baseOptions.deadline)) ? Number(baseOptions.deadline) : Date.now() + 8000;
+          const fallbackDeadline = overallDeadline;
           const fallbackResult = await resolveCrossSourceFallback({
             meta, originalPlatform: source, scriptPlatforms: scriptPlatformsFor(entry),
             deadline: fallbackDeadline, signal: baseOptions.signal || null,

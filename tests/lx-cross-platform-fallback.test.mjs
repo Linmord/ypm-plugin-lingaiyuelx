@@ -44,12 +44,12 @@ function jsonRes(body) {
   return { ok: true, status: 200, headers: { forEach() {}, get() { return 'application/json'; } }, async text() { return text; } };
 }
 
-function makeFlacBytes(sampleRate = 44100, bits = 16) {
+function makeFlacBytes(sampleRate = 44100, bits = 16, seconds = 210) {
   const bytes = new Uint8Array(8 + 34 + 64);
   bytes.set([0x66, 0x4c, 0x61, 0x43], 0);
   bytes[4] = 0x80; bytes[5] = 0; bytes[6] = 0; bytes[7] = 34;
   const p = 8;
-  const total = sampleRate * 210;
+  const total = sampleRate * seconds;
   bytes[p + 10] = (sampleRate >> 12) & 0xff;
   bytes[p + 11] = (sampleRate >> 4) & 0xff;
   bytes[p + 12] = ((sampleRate & 0x0f) << 4) | (1 << 1) | (((bits - 1) >> 4) & 1);
@@ -59,8 +59,8 @@ function makeFlacBytes(sampleRate = 44100, bits = 16) {
   return bytes;
 }
 
-function audioRes(status = 206) {
-  const bytes = makeFlacBytes();
+function audioRes(status = 206, seconds = 210) {
+  const bytes = makeFlacBytes(44100, 16, seconds);
   return {
     ok: true, status,
     headers: {
@@ -87,6 +87,7 @@ function audioRes(status = 206) {
 }
 
 const GOOD_URL = 'https://kw-lv.kuwo.cn/test.flac';
+const GOOD_URL_352 = GOOD_URL + '?duration=352';
 globalThis.fetch = async (url, init = {}) => {
   const text = String(url);
   if (text.includes('search.kuwo.cn/r.s')) {
@@ -123,7 +124,7 @@ globalThis.fetch = async (url, init = {}) => {
       },
     });
   }
-  if (text.startsWith(GOOD_URL)) return audioRes();
+  if (text.startsWith(GOOD_URL)) return audioRes(206, text.includes('duration=352') ? 352 : 210);
   throw new Error('未预期的 fetch：' + text + ' method=' + (init.method || 'GET'));
 };
 
@@ -225,7 +226,7 @@ const mgSourceScript = `/* @name MG兜底源 */
 
 const luoxue = await import('../shared/luoxue.js');
 const cross = await import('../shared/lx-cross-source.js');
-const { createSourceManager } = await import('../console/sources.mjs');
+const { createSourceManager, setSourceTimeoutForTest, setRetryBudgetForTest } = await import('../console/sources.mjs');
 test.after(() => { console.warn = originalWarn; });
 
 const musicInfo = {
@@ -798,6 +799,127 @@ test('单次取址超时默认放宽到 9s：8s 慢成功 live 直接返回不�
   assert.ok(elapsed >= 7800 && elapsed < 9000, '总耗时应覆盖 8s 且 <9s，实际 ' + elapsed + 'ms');
   assert.equal(toastMessages.length, 1);
   assert.match(toastMessages[0], /酷我·/);
+});
+
+test('控制台评测：native 1.7s 失败后跨平台兜底仍获独立预算并命中 kw 285030', { timeout: 15000 }, async () => {
+  resetState();
+  globalThis.host.__console = true;
+  setSourceTimeoutForTest();
+  const slowNativeScript = `/* @name 够爱跨平台测试源 */
+(function () {
+  var lx = globalThis.lx;
+  lx.on('request', function (payload) {
+    if (payload.source === 'tx') {
+      return new Promise(function (resolve, reject) {
+        setTimeout(function () { reject(new Error('native chain all failed')); }, 1700);
+      });
+    }
+    return Promise.resolve(${JSON.stringify(GOOD_URL_352)});
+  });
+  lx.send('inited', { status: true, sources: {
+    tx: { name: 'tx', qualitys: ['flac'] },
+    kw: { name: 'kw', qualitys: ['flac'] },
+  } });
+})();`;
+  globalThis.__crossDelayMs = 0;
+  globalThis.__crossKwFail = false;
+  try {
+    await loadSource(slowNativeScript, '够爱跨平台测试源');
+    const entry = (await luoxue.getLoadedSources()).find((item) => item.name === '够爱跨平台测试源');
+    const manager = makeManager(entry);
+    const enoughInfo = {
+      name: '够爱', title: '够爱', singer: '东城卫', artist: '东城卫',
+      duration: 352, interval: 352, songmid: '001TXQwj2Aoz3n', id: '001TXQwj2Aoz3n', source: 'tx',
+    };
+    const sample = { title: enoughInfo.name, info: enoughInfo };
+    const started = Date.now();
+    const cell = await manager.testCapability(entry, 'tx', 'flac', [sample], true);
+    const elapsed = Date.now() - started;
+    assert.equal(cell.ok, true, 'native 1.7s 失败后应通过 kw 兜底达标，实际: ' + (cell.reason || cell.error || cell.state));
+    assert.equal(cell.via, 'kw');
+    assert.equal(cell.crossSource, true);
+    assert.equal(cell.nativeFailed, true);
+    assert.equal(cell.matchedPlatformId, '285030');
+    assert.equal(cell.actualType, 'flac');
+    assert.ok(searchCount > 0, '应实际发起 kw 跨平台搜索');
+    assert.ok(elapsed >= 1650 && elapsed < 10000, '总耗时应包含 1.7s 原生阶段且落在总预算内，实际 ' + elapsed + 'ms');
+  } finally {
+    setSourceTimeoutForTest();
+  }
+});
+
+test('控制台评测：原平台超时后仍用独立兜底预算成功（测试缩放超时）', { timeout: 10000 }, async () => {
+  resetState();
+  globalThis.host.__console = true;
+  const hangingNativeScript = `/* @name 原生超时兜底源 */
+(function () {
+  var lx = globalThis.lx;
+  lx.on('request', function (payload) {
+    if (payload.source === 'tx') return new Promise(function () {});
+    return Promise.resolve(${JSON.stringify(GOOD_URL_352)});
+  });
+  lx.send('inited', { status: true, sources: {
+    tx: { name: 'tx', qualitys: ['flac'] },
+    kw: { name: 'kw', qualitys: ['flac'] },
+  } });
+})();`;
+  setSourceTimeoutForTest(180);
+  setRetryBudgetForTest(120);
+  globalThis.__crossDelayMs = 0;
+  globalThis.__crossKwFail = false;
+  try {
+    await loadSource(hangingNativeScript, '原生超时兜底源');
+    const entry = (await luoxue.getLoadedSources()).find((item) => item.name === '原生超时兜底源');
+    const manager = makeManager(entry);
+    const enoughInfo = {
+      name: '够爱', title: '够爱', singer: '东城卫', artist: '东城卫',
+      duration: 352, interval: 352, songmid: '001TXQwj2Aoz3n', id: '001TXQwj2Aoz3n', source: 'tx',
+    };
+    const sample = { title: enoughInfo.name, info: enoughInfo };
+    const started = Date.now();
+    const cell = await manager.testCapability(entry, 'tx', 'flac', [sample], true);
+    const elapsed = Date.now() - started;
+    assert.equal(cell.ok, true, '原平台超时后应在总预算内由兜底成功，实际: ' + (cell.reason || cell.error || cell.state) + ' elapsed=' + elapsed + ' searches=' + searchCount + ' warnings=' + warnings.slice(-4).join(' || '));
+    assert.equal(cell.via, 'kw');
+    assert.equal(cell.crossSource, true);
+    assert.equal(cell.nativeFailed, true);
+    assert.equal(cell.matchedPlatformId, '285030');
+    assert.ok(elapsed >= 150 && elapsed < 2000, '原平台超时后兜底应立即接上，实际 ' + elapsed + 'ms');
+  } finally {
+    setSourceTimeoutForTest();
+    setRetryBudgetForTest();
+  }
+});
+
+test('控制台评测：非跨平台兜底源保持 sourceTimeout 预算，不额外保留 5s', { timeout: 10000 }, async () => {
+  resetState();
+  globalThis.host.__console = true;
+  const hangingKwScript = `/* @name 非兜底超时源 */
+(function () {
+  var lx = globalThis.lx;
+  lx.on('request', function () { return new Promise(function () {}); });
+  lx.send('inited', { status: true, sources: { kw: { name: 'kw', qualitys: ['flac'] } } });
+})();`;
+  setSourceTimeoutForTest(120);
+  setRetryBudgetForTest(50);
+  globalThis.__crossDelayMs = 0;
+  globalThis.__crossKwFail = false;
+  try {
+    await loadSource(hangingKwScript, '非兜底超时源');
+    const entry = (await luoxue.getLoadedSources()).find((item) => item.name === '非兜底超时源');
+    const manager = makeManager(entry);
+    const sample = { title: '够爱', info: { name: '够爱', title: '够爱', singer: '东城卫', duration: 352, interval: 352, source: 'kw' } };
+    const started = Date.now();
+    const cell = await manager.testCapability(entry, 'kw', 'flac', [sample], true);
+    const elapsed = Date.now() - started;
+    assert.equal(cell.ok, false);
+    assert.equal(cell.state, 'timeout');
+    assert.ok(elapsed >= 90 && elapsed < 1200, '非跨平台源应按 sourceTimeout 超时而非额外加 5s，实际 ' + elapsed + 'ms');
+    assert.equal(searchCount, 0, '非跨平台源不应触发跨平台搜索');
+  } finally {
+    setSourceTimeoutForTest();
+    setRetryBudgetForTest();
+  }
 });
 
 test('单次超时后后续兜底仍能命中，失败时延受控（测试缩放超时）', async () => {

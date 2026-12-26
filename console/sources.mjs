@@ -13,7 +13,10 @@ import {
 } from '../shared/audio-probe.js';
 import { unmaskText, unwrapMaskedUrl } from '../shared/unmask.js';
 import { cleanErrorText } from '../shared/error-text.js';
-import { crossSearchHealthSnapshot } from '../shared/lx-cross-source.js';
+import {
+  crossSearchHealthSnapshot, candidatePlatformsFor, scriptPlatformsFor,
+  isCrossPlatformSupported, CROSS_FALLBACK_RESERVE_MS,
+} from '../shared/lx-cross-source.js';
 import { validateEvaluationBackends } from './backends.mjs';
 
 const SUBSCRIPTION_REPOS = [
@@ -741,13 +744,25 @@ async function requestSource(entry, source, quality, info, options = {}) {
   delete requestOptions.waitBudgetMs;
   // 明确标记检查/评测上下文：lx-backends 仅在此上下文放行 enabled=false 后端做一次复检探针
   requestOptions.backendProbe = true;
-  const requestDeadline = Number.isFinite(Number(requestOptions.deadline)) && Number(requestOptions.deadline) > 0
-    ? Math.min(Number(requestOptions.deadline), Date.now() + timeoutMs)
-    : Date.now() + timeoutMs;
-  requestOptions.deadline = requestDeadline;
   if (!Object.prototype.hasOwnProperty.call(requestOptions, 'crossPlatformFallback')) {
     requestOptions.crossPlatformFallback = CHECK_PLATFORMS.includes(source);
   }
+  const crossFallbackActive = requestOptions.crossPlatformFallback === true &&
+    CHECK_PLATFORMS.includes(source) &&
+    isCrossPlatformSupported(source) &&
+    candidatePlatformsFor(scriptPlatformsFor(entry), source).length > 0;
+  const reserveMs = crossFallbackActive ? CROSS_FALLBACK_RESERVE_MS : 0;
+  const callerDeadline = Number.isFinite(Number(requestOptions.deadline)) && Number(requestOptions.deadline) > 0
+    ? Number(requestOptions.deadline)
+    : 0;
+  const nativeDeadline = callerDeadline ? Math.min(callerDeadline, Date.now() + timeoutMs) : Date.now() + timeoutMs;
+  const overallDeadline = nativeDeadline + reserveMs;
+  // 两阶段预算：原平台阶段最多 timeoutMs，跨平台兜底另留独立 reserve；
+  // 同时传给 entry.request，避免原平台耗尽预算后兜底被 4s 门槛直接跳过。
+  requestOptions.deadline = nativeDeadline;
+  requestOptions.nativeDeadline = nativeDeadline;
+  requestOptions.overallDeadline = overallDeadline;
+  const overallTimeoutMs = crossFallbackActive ? Math.max(1, overallDeadline - Date.now()) : timeoutMs;
   if (controller) requestOptions.signal = controller.signal;
   const task = Promise.resolve().then(() => entry.request(source, quality, info, requestOptions));
   const tracked = task.finally(() => {
@@ -756,7 +771,7 @@ async function requestSource(entry, source, quality, info, options = {}) {
   tracked.catch(() => { /* 预挂拒绝处理避免未处理拒绝告警；错误仍由返回的 tracked 抛给调用方 */ });
   pendingSourceRuns.set(entry, tracked);
   try {
-    return await withTimeout(tracked, timeoutMs, '音源取址超时');
+    return await withTimeout(tracked, overallTimeoutMs, '音源取址超时');
   } catch (e) {
     const message = sanitizeMessage(e);
     if (controller && /音源取址超时|超时|timeout|timed out/i.test(message)) {
