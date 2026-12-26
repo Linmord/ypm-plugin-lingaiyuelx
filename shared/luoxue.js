@@ -31,13 +31,10 @@ import {
 
 import { getAsyncLocalStorage, setAsyncLocalStorageForTest } from './async-context.js';
 
-// 异步调用上下文：用于识别某个脚本 handler 实例是否已被放弃/超时，
-// 使其 await 之后迟到的 lx.request 在进入 trace/allowlist/网络前直接拒绝。
-// Node 控制台通过 shared/async-context.js 静态注入 AsyncLocalStorage（Node 18+ 可用）；
-// QuickJS/无 ALS 环境使用 runWithJobInvocation 维护的同步栈 + per-host 未收尾 abandoned job 集合回退。
-const NativeScriptPromise = typeof Promise !== 'undefined' ? Promise : null;
+// 异步调用上下文：用于同步调用栈内识别当前 handler job；无 ALS 的异步续体不依赖全局
+// “单拍 held”猜测旧 job，而是由每代脚本独立的 lx 宿主隔离（旧 job 被放弃时整代宿主退役，
+// 其捕获的 lx.request 永久返回 REQUEST_ABANDONED；后续新 job 使用重新执行脚本得到的新代宿主）。
 const fallbackInvocationStack = [];
-let fallbackHeldInvocation = null;
 function runWithJobInvocation(job, fn) {
   const storage = getAsyncLocalStorage();
   if (storage) return storage.run(job, fn);
@@ -45,124 +42,20 @@ function runWithJobInvocation(job, fn) {
   fallbackInvocationStack.push(job);
   try { return fn(); } finally { fallbackInvocationStack.pop(); }
 }
-function holdFallbackInvocation(job) {
-  if (!job || getAsyncLocalStorage() || !NativeScriptPromise) return;
-  fallbackHeldInvocation = job;
-  const clear = () => { if (fallbackHeldInvocation === job) fallbackHeldInvocation = null; };
-  try {
-    if (typeof queueMicrotask === 'function') queueMicrotask(clear);
-    else NativeScriptPromise.resolve().then(clear);
-  } catch (_) {
-    fallbackHeldInvocation = null;
-  }
-}
 function currentJobInvocation() {
   const storage = getAsyncLocalStorage();
   if (storage) {
     try { return storage.getStore() || null; } catch (_) { return null; }
   }
-  if (fallbackInvocationStack.length) return fallbackInvocationStack[fallbackInvocationStack.length - 1];
-  return fallbackHeldInvocation || null;
+  return fallbackInvocationStack.length ? fallbackInvocationStack[fallbackInvocationStack.length - 1] : null;
 }
 function captureJobInvocation() {
   const storage = getAsyncLocalStorage();
   if (storage) {
     try { return storage.getStore() || (fallbackInvocationStack.length ? fallbackInvocationStack[fallbackInvocationStack.length - 1] : null); } catch (_) { return null; }
   }
-  if (fallbackInvocationStack.length) return fallbackInvocationStack[fallbackInvocationStack.length - 1];
-  return fallbackHeldInvocation || null;
+  return fallbackInvocationStack.length ? fallbackInvocationStack[fallbackInvocationStack.length - 1] : null;
 }
-/** 在 job 上下文中执行回调，并把无 ALS 的微任务续体（await 后的同步段）延续到下一个微任务。 */
-function invokeWithJobContinuation(job, fn) {
-  let out;
-  try {
-    if (job) runWithJobInvocation(job, () => { out = fn(); });
-    else out = fn();
-  } finally {
-    holdFallbackInvocation(job);
-  }
-  return out;
-}
-
-/**
- * 无 ALS 回退用的 script-visible Promise 包装：
- * 把 then/catch/finally 回调绑定到创建/注册时的 job 上下文，覆盖脚本显式 Promise 链与
- * async/await 对 thenable 的等待；并在回调返回后保持微任务上下文直到下一拍清空。
- */
-function createScopedPromise() {
-  const NativeP = NativeScriptPromise;
-  if (!NativeP) return null;
-  function wrap(inner, job) {
-    const wrapper = {
-      __pr28ScopedPromise: true,
-      then(onFulfilled, onRejected) {
-        const nextJob = job || captureJobInvocation();
-        const nextInner = inner.then(
-          (value) => invokeWithJobContinuation(nextJob, () => (typeof onFulfilled === 'function' ? onFulfilled(value) : value)),
-          (reason) => invokeWithJobContinuation(nextJob, () => {
-            if (typeof onRejected === 'function') return onRejected(reason);
-            throw reason;
-          }),
-        );
-        return wrap(NativeP.resolve(nextInner), nextJob || captureJobInvocation());
-      },
-      catch(onRejected) {
-        return wrapper.then(undefined, onRejected);
-      },
-      finally(onFinally) {
-        return wrapper.then(
-          (value) => {
-            if (typeof onFinally !== 'function') return value;
-            return NativeP.resolve(onFinally()).then(() => value);
-          },
-          (reason) => {
-            if (typeof onFinally !== 'function') throw reason;
-            return NativeP.resolve(onFinally()).then(() => { throw reason; });
-          },
-        );
-      },
-    };
-    return wrapper;
-  }
-  function ScopedPromise(executor) {
-    const job = captureJobInvocation();
-    let resolveNative;
-    let rejectNative;
-    const inner = new NativeP((resolve, reject) => {
-      resolveNative = resolve;
-      rejectNative = reject;
-    });
-    if (typeof executor === 'function') {
-      try {
-        executor(
-          (value) => resolveNative(value),
-          (reason) => rejectNative(reason),
-        );
-      } catch (err) {
-        rejectNative(err);
-      }
-    }
-    return wrap(inner, job);
-  }
-  ScopedPromise.resolve = (value) => wrap(NativeP.resolve(value), captureJobInvocation());
-  ScopedPromise.reject = (reason) => wrap(NativeP.reject(reason), captureJobInvocation());
-  ScopedPromise.all = (iterable) => wrap(NativeP.all(iterable ? Array.from(iterable) : []), captureJobInvocation());
-  ScopedPromise.allSettled = (iterable) => wrap(NativeP.allSettled(iterable ? Array.from(iterable) : []), captureJobInvocation());
-  ScopedPromise.race = (iterable) => wrap(NativeP.race(iterable ? Array.from(iterable) : []), captureJobInvocation());
-  if (typeof NativeP.any === 'function') {
-    ScopedPromise.any = (iterable) => wrap(NativeP.any(iterable ? Array.from(iterable) : []), captureJobInvocation());
-  }
-  ScopedPromise.prototype = {};
-  try {
-    if (typeof Symbol === 'function' && Symbol.hasInstance) {
-      Object.defineProperty(ScopedPromise, Symbol.hasInstance, {
-        value: (value) => Boolean(value && value.__pr28ScopedPromise === true),
-      });
-    }
-  } catch (_) { /* 某些引擎不支持自定义 hasInstance */ }
-  return ScopedPromise;
-}
-const ScriptScopedPromise = createScopedPromise();
 /** 仅用于测试模拟无 ALS 环境（Node 18/QuickJS 回退路径）。 */
 export function setJobInvocationStorageForTest(storage) {
   setAsyncLocalStorageForTest(storage);
@@ -608,17 +501,21 @@ function createScriptTimerRuntime(sandbox) {
     activeRequests: 0,
     timers: new Set(),
     blocked: 0,
+    retired: false,
+    retiredBudget: 0,
   };
   runtime.setTimeout = (fn, delay = 0, ...args) => {
     if (!nativeSetTimeout || typeof fn !== 'function') return 0;
     const boundInvocation = captureJobInvocation();
     const ms = Math.max(0, Number(delay) || 0);
     const initPending = runtime.loading && !(sandbox && sandbox.inited);
-    const allowed = runtime.activeRequests > 0 || (initPending && ms <= INITED_WAIT);
+    const retiredAllowed = runtime.retired && runtime.retiredBudget > 0 && runtime.activeRequests <= 0;
+    const allowed = runtime.activeRequests > 0 || retiredAllowed || (initPending && ms <= INITED_WAIT);
     if (!allowed) {
       runtime.blocked++;
       return 0;
     }
+    if (retiredAllowed) runtime.retiredBudget--;
     const id = nativeSetTimeout(() => {
       runtime.timers.delete(id);
       const fire = () => {
@@ -631,7 +528,7 @@ function createScriptTimerRuntime(sandbox) {
           console.warn('[luoxue] 音源定时回调异常: ' + (e && e.message ? e.message : e));
         }
       };
-      if (boundInvocation) invokeWithJobContinuation(boundInvocation, fire);
+      if (boundInvocation) runWithJobInvocation(boundInvocation, fire);
       else fire();
     }, ms);
     runtime.timers.add(id);
@@ -1046,6 +943,18 @@ const LX_MOBILE_DEFAULT_HEADERS = Object.freeze({
 
 function createHost(name, sandbox, sourceText, options = {}) {
   const trackBackends = Boolean(options && options.trackBackends === true);
+  let generationRetired = false;
+  const rejectRetiredRequest = (callback) => {
+    const abandonedErr = new Error('音源请求已放弃');
+    abandonedErr.code = 'REQUEST_ABANDONED';
+    const fireAbandoned = () => {
+      if (typeof callback !== 'function') return;
+      try { callback(abandonedErr, null, null); }
+      catch (e) { console.warn('[luoxue] 脚本 request 回调异常: ' + (e && e.message ? e.message : String(e))); }
+    };
+    if (typeof setTimeout === 'function') setTimeout(fireAbandoned, 0);
+    else Promise.resolve().then(fireAbandoned);
+  };
   const invocationState = { active: null };
   const handlers = {};
   const hostCrypto = typeof host !== 'undefined' && host.crypto ? host.crypto : null;
@@ -1067,22 +976,27 @@ function createHost(name, sandbox, sourceText, options = {}) {
     },
     request(url, options, callback) {
       // 洛雪脚本用的是回调风格：request(url, opts, (err, resp, body) => {})
-      // Node/控制台有 ALS 时精确识别异步调用链；无 ALS 时由 script Promise/timer/callback 包装绑定发起 job。
+      // 旧代宿主一旦退役，其脚本闭包（含被放弃 handler 的 await/timer/原生 async helper 续体）
+      // 捕获的 lx.request 永远拒绝；新 job 使用新代宿主，不再依赖全局上下文猜测。
+      if (generationRetired) {
+        rejectRetiredRequest(callback);
+        return;
+      }
       let invocation = currentJobInvocation();
       if (!invocation && !getAsyncLocalStorage()) invocation = invocationState.active || null;
       const requestJob = invocation || invocationState.active || null;
       if (invocation && invocation.source === name && invocation.abandoned === true) {
+        if (typeof callback !== 'function') return;
         const abandonedErr = new Error('音源请求已放弃');
         abandonedErr.code = 'REQUEST_ABANDONED';
         const fireAbandoned = () => {
-          if (typeof callback !== 'function') return;
-          invokeWithJobContinuation(requestJob, () => {
+          runWithJobInvocation(requestJob, () => {
             try { callback(abandonedErr, null, null); }
             catch (e) { console.warn('[luoxue] 脚本 request 回调异常: ' + (e && e.message ? e.message : String(e))); }
           });
         };
         if (typeof setTimeout === 'function') setTimeout(fireAbandoned, 0);
-        else NativeScriptPromise ? NativeScriptPromise.resolve().then(fireAbandoned) : fireAbandoned();
+        else Promise.resolve().then(fireAbandoned);
         return;
       }
       const opts = options || {};
@@ -1095,7 +1009,7 @@ function createHost(name, sandbox, sourceText, options = {}) {
           try { callback(err, resp, body); }
           catch (e) { console.warn('[luoxue] 脚本 request 回调异常: ' + (e && e.message ? e.message : String(e))); }
         };
-        const runInvoke = () => invokeWithJobContinuation(requestJob, invoke);
+        const runInvoke = () => runWithJobInvocation(requestJob, invoke);
         if (activeTrace) backendManager.withTrace(activeTrace, runInvoke);
         else runInvoke();
       };
@@ -1200,6 +1114,8 @@ function createHost(name, sandbox, sourceText, options = {}) {
     },
     __handlers: handlers,
     __jobInvocationState: invocationState,
+    __retireGeneration() { generationRetired = true; },
+    __isGenerationRetired() { return generationRetired; },
     __name: name,
   };
 }
@@ -1211,6 +1127,55 @@ function createHost(name, sandbox, sourceText, options = {}) {
  * @returns {{ name: string, sources: string[], actions: string[] }}
  */
 /** 真正把脚本跑起来，返回 { handler, sources }。导入和恢复共用这一段 */
+function executeScriptGeneration(key, executionText, fullText, scriptState) {
+  const sandbox = { inited: null, updateAlert: null };
+  const lx = createHost(key, sandbox, fullText, { trackBackends: true });
+  const timerRuntime = createScriptTimerRuntime(sandbox);
+  const previous = globalThis.lx;
+  try {
+    globalThis.lx = lx;
+    new Function('lx', 'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', executionText)(
+      lx,
+      createScriptConsole(Boolean(scriptState.muted), scriptState.consoleLogs),
+      timerRuntime.setTimeout,
+      timerRuntime.setInterval,
+      timerRuntime.clearTimeout,
+      timerRuntime.clearInterval,
+    );
+  } catch (e) {
+    clearTimerRuntime(timerRuntime);
+    fail('failed', t('音源脚本执行失败：{msg}', { msg: e && e.message ? e.message : String(e) }));
+  } finally {
+    if (previous === undefined) delete globalThis.lx; else globalThis.lx = previous;
+  }
+  scriptState.timerRuntime = timerRuntime;
+  return { sandbox, lx, timerRuntime };
+}
+
+/** 重新执行脚本构建新一代隔离宿主；仅在上代因 handler 被放弃/超时而退役后调用。 */
+function createGenerationRuntime(key, executionText, fullText, scriptState) {
+  const setup = executeScriptGeneration(key, executionText, fullText, scriptState);
+  const finish = (inited) => {
+    try {
+      validateRegistration(setup.lx, inited, setup.timerRuntime);
+    } catch (e) {
+      clearTimerRuntime(setup.timerRuntime);
+      throw e;
+    }
+    if (setup.timerRuntime) setup.timerRuntime.loading = false;
+    return {
+      lx: setup.lx,
+      timerRuntime: setup.timerRuntime,
+      rawHandler: setup.lx.__handlers.request,
+      inited,
+    };
+  };
+  if (setup.sandbox.inited) return finish(setup.sandbox.inited);
+  return waitInited(setup.sandbox, INITED_WAIT).then((inited) => {
+    try { return finish(inited); } catch (e) { clearTimerRuntime(setup.timerRuntime); throw e; }
+  });
+}
+
 function loadInto(name, source, importedAt, extra = {}) {
   const key = String(name || '').trim();
   const executionText = String(source || '');
@@ -1227,11 +1192,11 @@ function loadInto(name, source, importedAt, extra = {}) {
     ? wrapperPlan.allChildren
     : detectEmbeddedSourceNames(fullText);
   const disabledKeys = extra.disabledKeys instanceof Set ? extra.disabledKeys : new Set();
-  const disabledInfo = extra.disabledInfoNames instanceof Set ? extra.disabledInfoNames : new Set();
-  const selfDisabled = disabledKeys.has(key) || disabledInfo.has(normalizeScriptName(infoName));
+  const disabledInfoNames = extra.disabledInfoNames instanceof Set ? extra.disabledInfoNames : new Set();
+  const selfDisabled = disabledKeys.has(key) || disabledInfoNames.has(normalizeScriptName(infoName));
   const blockedBy = wrapperPlan
     ? []
-    : embeddedNames.filter((item) => disabledInfo.has(normalizeScriptName(item)));
+    : embeddedNames.filter((item) => disabledInfoNames.has(normalizeScriptName(item)));
   if (extra.skipDisabled && (selfDisabled || blockedBy.length > 0)) return null;
   const consoleLogs = [];
   const scriptState = {
@@ -1244,46 +1209,25 @@ function loadInto(name, source, importedAt, extra = {}) {
     consoleLogs,
   };
 
-  const sandbox = { inited: null, updateAlert: null };
-  const lx = createHost(key, sandbox, fullText, { trackBackends: true });
-  const timerRuntime = createScriptTimerRuntime(sandbox);
-
-  // 用 new Function 构造一个作用域：脚本里 const {EVENT_NAMES...} = globalThis.lx
-  // 需要 globalThis.lx 指向我们的垫片。QuickJS 支持改写 globalThis，但为了不污染
-  // 其他音源，运行完立刻恢复。
-  const previous = globalThis.lx;
-  try {
-    globalThis.lx = lx;
-    new Function('lx', 'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'Promise', executionText)(
-      lx,
-      createScriptConsole(Boolean(scriptState.muted), consoleLogs),
-      timerRuntime.setTimeout,
-      timerRuntime.setInterval,
-      timerRuntime.clearTimeout,
-      timerRuntime.clearInterval,
-      ScriptScopedPromise || Promise,
-    );
-  } catch (e) {
-    clearTimerRuntime(timerRuntime);
-    fail('failed', t('音源脚本执行失败：{msg}', { msg: e && e.message ? e.message : String(e) }));
-  } finally {
-    if (previous === undefined) delete globalThis.lx; else globalThis.lx = previous;
-  }
-
-  scriptState.timerRuntime = timerRuntime;
+  // 初始代：脚本里 const {EVENT_NAMES...} = globalThis.lx，需要 globalThis.lx 指向垫片；
+  // QuickJS 支持改写 globalThis，运行完立刻恢复避免污染其他音源。
+  const createGeneration = () => createGenerationRuntime(key, executionText, fullText, scriptState);
+  const setup = executeScriptGeneration(key, executionText, fullText, scriptState);
+  const lx = setup.lx;
+  const timerRuntime = setup.timerRuntime;
   const finishRegister = (value) => {
     try {
-      return register(key, fullText, lx, value, importedAt, scriptState);
+      return register(key, fullText, lx, value, importedAt, { ...scriptState, timerRuntime, createGeneration });
     } catch (e) {
       clearTimerRuntime(timerRuntime);
       throw e;
     }
   };
-  const inited = sandbox.inited;
+  const inited = setup.sandbox.inited;
   if (inited) return finishRegister(inited);
   // 有的脚本是异步初始化的（先 await 拉配置，或 setTimeout 里才 send(inited)），
   // 脚本执行完这一刻还没上报——等一会儿再看，别再把它当成「没初始化」。
-  return waitInited(sandbox, INITED_WAIT).then(finishRegister);
+  return waitInited(setup.sandbox, INITED_WAIT).then(finishRegister);
 }
 
 /**
@@ -1377,14 +1321,13 @@ export async function probeScript(name, source, { timeoutMs = PROBE_WAIT } = {})
   try {
     // 与正式导入同一沙箱信任级别：初始化期同样会执行脚本里的 lx.request / lx.on 等注册逻辑
     globalThis.lx = lx;
-    new Function('lx', 'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'Promise', text)(
+    new Function('lx', 'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', text)(
       lx,
       createScriptConsole(true),
       timerRuntime.setTimeout,
       timerRuntime.setInterval,
       timerRuntime.clearTimeout,
       timerRuntime.clearInterval,
-      ScriptScopedPromise || Promise,
     );
   } catch (e) {
     executionError = e;
@@ -1634,7 +1577,88 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     try { return unwrapMaskedUrl(value).trim(); } catch (_) { return value.trim(); }
   };
   const thenable = (value) => Boolean(value && typeof value.then === 'function');
-  const runJob = (payload, options = {}) => {
+  const generationFactory = typeof extra.createGeneration === 'function' ? extra.createGeneration : null;
+  const generations = [];
+  let generationSeq = 0;
+  let currentGeneration = {
+    id: ++generationSeq,
+    lx,
+    timerRuntime,
+    rawHandler,
+    invocationState: lx && lx.__jobInvocationState,
+    retired: false,
+    inited,
+  };
+  generations.push(currentGeneration);
+  let refreshGenerationPromise = null;
+  let disposed = false;
+  const makeUnloadedError = () => {
+    const err = new Error('source unloaded');
+    err.code = 'SOURCE_UNLOADED';
+    return err;
+  };
+  const retireGeneration = (gen) => {
+    if (!gen || gen.retired) return;
+    gen.retired = true;
+    try {
+      if (gen.timerRuntime) {
+        gen.timerRuntime.retired = true;
+        gen.timerRuntime.retiredBudget = 64;
+      }
+      if (gen.lx && typeof gen.lx.__retireGeneration === 'function') gen.lx.__retireGeneration();
+    } catch (_) { /* ignore */ }
+  };
+  const finalizeGeneration = (fresh) => {
+    const raw = fresh && (fresh.rawHandler || (fresh.lx && fresh.lx.__handlers && fresh.lx.__handlers.request));
+    if (typeof raw !== 'function' || !fresh.lx) {
+      throw new Error('音源脚本重新初始化后没有注册 request 回调');
+    }
+    const gen = {
+      id: ++generationSeq,
+      lx: fresh.lx,
+      timerRuntime: fresh.timerRuntime || null,
+      rawHandler: raw,
+      invocationState: fresh.lx.__jobInvocationState || null,
+      retired: false,
+      inited: fresh.inited || inited,
+    };
+    generations.push(gen);
+    const previous = currentGeneration;
+    currentGeneration = gen;
+    if (previous && previous !== gen) retireGeneration(previous);
+    const loadedEntry = loaded.get(key);
+    if (loadedEntry) {
+      loadedEntry.timerRuntime = gen.timerRuntime;
+      loadedEntry.generations = generations;
+    }
+    return gen;
+  };
+  const ensureCurrentGeneration = () => {
+    if (currentGeneration && !currentGeneration.retired) return currentGeneration;
+    if (!generationFactory) throw new Error('音源已放弃，无法重新初始化');
+    if (refreshGenerationPromise) return refreshGenerationPromise;
+    let built;
+    try {
+      built = generationFactory();
+    } catch (e) {
+      throw e;
+    }
+    if (thenable(built)) {
+      const promise = Promise.resolve(built).then(finalizeGeneration);
+      refreshGenerationPromise = promise;
+      promise.then(
+        () => { if (refreshGenerationPromise === promise) refreshGenerationPromise = null; },
+        () => { if (refreshGenerationPromise === promise) refreshGenerationPromise = null; },
+      );
+      return promise;
+    }
+    return finalizeGeneration(built);
+  };
+  const runJob = (payload, options = {}, generation = currentGeneration) => {
+    const gen = generation || currentGeneration;
+    const genLx = gen && gen.lx ? gen.lx : lx;
+    const genTimerRuntime = gen && gen.timerRuntime ? gen.timerRuntime : null;
+    const genRawHandler = gen && gen.rawHandler ? gen.rawHandler : rawHandler;
     const entrySignal = options && options.signal;
     if (entrySignal && entrySignal.aborted) {
       let reason = entrySignal.reason;
@@ -1642,7 +1666,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       if (!reason.code) reason.code = 'REQUEST_ABORTED';
       throw reason;
     }
-    if (timerRuntime) timerRuntime.activeRequests++;
+    if (genTimerRuntime) genTimerRuntime.activeRequests++;
     const trace = backendManager.beginTrace({
       source: key,
       platform: payload && payload.source ? payload.source : '',
@@ -1652,10 +1676,11 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       prefetch: Boolean(options && (options.prefetch === true || options.live === false)),
       retryBypass: Boolean(options && options.retryBypass === true),
     });
-    const invocationState = lx && lx.__jobInvocationState;
+    const invocationState = genLx && genLx.__jobInvocationState;
     const job = {
       trace,
       source: key,
+      generation: gen,
       finished: false,
       abandoned: false,
       abandonRequestsOnAbort: Boolean(options && options.abandonRequestsOnAbort === true),
@@ -1671,6 +1696,9 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     const markJobAbandoned = () => {
       if (job.abandoned) return;
       job.abandoned = true;
+      // 旧 handler 可能仍在其 await/timer/原生 async helper 续体中运行：整代宿主退役，
+      // 其闭包捕获的 lx.request 永久拒绝；后续新 job 会惰性重建新代宿主。
+      retireGeneration(gen);
     };
     job.markJobAbandoned = markJobAbandoned;
     let traceEmitted = false;
@@ -1709,7 +1737,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
           if (job.signal && job.signalListener && typeof job.signal.removeEventListener === 'function') {
             try { job.signal.removeEventListener('abort', job.signalListener); } catch (_) { /* ignore */ }
           }
-          if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
+          if (genTimerRuntime) genTimerRuntime.activeRequests = Math.max(0, genTimerRuntime.activeRequests - 1);
           if (!reason.code) reason.code = 'REQUEST_ABORTED';
           job.reject(reason);
         }
@@ -1723,7 +1751,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     let result;
     if (invocationState) invocationState.active = job;
     try {
-      result = backendManager.withTrace(trace, () => invokeWithJobContinuation(job, () => rawHandler(payload)));
+      result = backendManager.withTrace(trace, () => runWithJobInvocation(job, () => genRawHandler(payload)));
     } catch (e) {
       job.finished = true;
       if (invocationState && invocationState.active === job) invocationState.active = null;
@@ -1732,7 +1760,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       }
       backendManager.finishTrace(trace, { ok: false, error: e });
       emitTrace();
-      if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
+      if (genTimerRuntime) genTimerRuntime.activeRequests = Math.max(0, genTimerRuntime.activeRequests - 1);
       throw e;
     }
     if (!thenable(result)) {
@@ -1744,7 +1772,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       const url = traceResultUrl(result);
       backendManager.finishTrace(trace, { ok: Boolean(url), url });
       emitTrace();
-      if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
+      if (genTimerRuntime) genTimerRuntime.activeRequests = Math.max(0, genTimerRuntime.activeRequests - 1);
       return { sync: true, value: result };
     }
     const promise = new Promise((resolve, reject) => {
@@ -1762,7 +1790,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       if (job.signal && job.signalListener && typeof job.signal.removeEventListener === 'function') {
         job.signal.removeEventListener('abort', job.signalListener);
       }
-      if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
+      if (genTimerRuntime) genTimerRuntime.activeRequests = Math.max(0, genTimerRuntime.activeRequests - 1);
       if (trace.finalized) {
         // trace 已因超时/放弃提前收尾：迟到 settle 只正常结束当前调用（不重复归因成功/失败）
         emitTrace();
@@ -1815,8 +1843,73 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     activeJob = null;
     handlerActive = false;
   };
+  const launchWithGeneration = (gen, payload, options, deliver) => {
+    let started;
+    try {
+      started = runJob(payload, options, gen);
+    } catch (e) {
+      deliver.reject(e);
+      drainHandlers();
+      return;
+    }
+    if (started.sync) {
+      deliver.resolve(started.value);
+      drainHandlers();
+      return;
+    }
+    handlerActive = true;
+    activeJob = started.job;
+    started.promise.then(
+      (value) => {
+        releaseSlot(started.job);
+        deliver.resolve(value);
+        drainHandlers();
+      },
+      (err) => {
+        releaseSlot(started.job);
+        deliver.reject(err);
+        drainHandlers();
+      },
+    );
+  };
+  const startNextWithGeneration = (payload, options, deliver) => {
+    let prepared;
+    try {
+      prepared = ensureCurrentGeneration();
+    } catch (e) {
+      deliver.reject(e);
+      drainHandlers();
+      return;
+    }
+    if (thenable(prepared)) {
+      handlerActive = true;
+      activeJob = null;
+      Promise.resolve(prepared).then(
+        (gen) => {
+          if (disposed) {
+            handlerActive = false;
+            activeJob = null;
+            deliver.reject(makeUnloadedError());
+            drainHandlers();
+            return;
+          }
+          handlerActive = false;
+          launchWithGeneration(gen, payload, options, deliver);
+        },
+        (err) => {
+          handlerActive = false;
+          activeJob = null;
+          deliver.reject(err);
+          drainHandlers();
+        },
+      );
+      return;
+    }
+    launchWithGeneration(prepared, payload, options, deliver);
+  };
   const drainHandlers = () => {
-    while (!handlerActive && handlerWaiters.length) {
+    if (disposed || handlerActive) return;
+    while (handlerWaiters.length) {
       const waiting = handlerWaiters.shift();
       const waiterSignal = waiting.options && waiting.options.signal;
       if (waiterSignal && waiterSignal.aborted) {
@@ -1826,51 +1919,39 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
         waiting.reject(reason);
         continue;
       }
-      let started;
-      try {
-        started = runJob(waiting.payload, waiting.options || {});
-      } catch (e) {
-        waiting.reject(e);
-        continue;
-      }
-      if (started.sync) {
-        waiting.resolve(started.value);
-        continue;
-      }
-      handlerActive = true;
-      activeJob = started.job;
-      started.promise.then(
-        (value) => {
-          releaseSlot(started.job);
-          waiting.resolve(value);
-          drainHandlers();
-        },
-        (err) => {
-          releaseSlot(started.job);
-          waiting.reject(err);
-          drainHandlers();
-        },
-      );
+      startNextWithGeneration(waiting.payload, waiting.options || {}, { resolve: waiting.resolve, reject: waiting.reject });
       return;
     }
   };
   const handler = (payload, options = {}) => {
     if (!handlerActive && handlerWaiters.length === 0) {
-      const started = runJob(payload, options);
-      if (started.sync) return started.value;
-      handlerActive = true;
-      activeJob = started.job;
-      started.promise.then(
-        () => {
-          releaseSlot(started.job);
-          drainHandlers();
-        },
-        () => {
-          releaseSlot(started.job);
-          drainHandlers();
-        },
-      );
-      return started.promise;
+      let prepared;
+      try {
+        prepared = ensureCurrentGeneration();
+      } catch (e) {
+        throw e;
+      }
+      if (!thenable(prepared)) {
+        const started = runJob(payload, options, prepared);
+        if (started.sync) return started.value;
+        handlerActive = true;
+        activeJob = started.job;
+        started.promise.then(
+          () => {
+            releaseSlot(started.job);
+            drainHandlers();
+          },
+          () => {
+            releaseSlot(started.job);
+            drainHandlers();
+          },
+        );
+        return started.promise;
+      }
+      return new Promise((resolve, reject) => {
+        handlerWaiters.push({ payload, options, resolve, reject });
+        drainHandlers();
+      });
     }
     return new Promise((resolve, reject) => {
       handlerWaiters.push({ payload, options, resolve, reject });
@@ -1878,6 +1959,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     });
   };
   const disposeHandlerQueue = () => {
+    disposed = true;
     const job = activeJob;
     activeJob = null;
     handlerActive = false;
@@ -1893,19 +1975,21 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       }
       if (!job.finished) {
         job.finished = true;
-        if (timerRuntime) timerRuntime.activeRequests = Math.max(0, timerRuntime.activeRequests - 1);
-        const err = new Error('source unloaded');
-        err.code = 'SOURCE_UNLOADED';
+        const jobTimerRuntime = job.generation && job.generation.timerRuntime;
+        if (jobTimerRuntime) jobTimerRuntime.activeRequests = Math.max(0, jobTimerRuntime.activeRequests - 1);
+        const err = makeUnloadedError();
         backendManager.finishTrace(job.trace, { ok: false, error: err });
         if (typeof job.emitTrace === 'function') job.emitTrace();
         if (typeof job.reject === 'function') job.reject(err);
       }
     }
+    for (const gen of generations) {
+      retireGeneration(gen);
+      try { clearTimerRuntime(gen.timerRuntime); } catch (_) { /* ignore */ }
+    }
     while (handlerWaiters.length) {
       const waiting = handlerWaiters.shift();
-      const err = new Error('source unloaded');
-      err.code = 'SOURCE_UNLOADED';
-      waiting.reject(err);
+      waiting.reject(makeUnloadedError());
     }
   };
   const wrapperPlan = extra.wrapperPlan || null;
