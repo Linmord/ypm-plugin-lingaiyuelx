@@ -232,7 +232,7 @@ test('P1-1 探针B：旧 handler 原生 async helper 链后 lx.request 被拒（
   const script = `/* @name ${name} */
 (function () {
   var lx = globalThis.lx;
-  async function helperA() { await new Promise(function (resolve) { setTimeout(resolve, 5); }); return 1; }
+  async function helperA() { await Promise.resolve(); return 1; }
   async function helperB() { await Promise.resolve(); return 2; }
   lx.on('request', async function (payload) {
     if (payload.action !== 'musicUrl') throw new Error('unsupported');
