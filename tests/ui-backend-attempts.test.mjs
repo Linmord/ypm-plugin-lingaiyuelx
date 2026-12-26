@@ -76,7 +76,8 @@ test('UI：评测详情包含后端尝试区块、复制全部与结果 meta，�
 test('UI：动态后端与其它 details 展开状态由状态控制、toggle 持久化、清理失效源', () => {
   assert.doesNotMatch(html, /<details class="lx-backends" open>/);
   assert.match(html, /data-details-key="' \+ esc\(detailsKey\) \+ '"/);
-  assert.match(html, /lxDetailsOpen\(detailsKey, true\) \? ' open' : ''/);
+  assert.match(html, /lxDetailsOpen\(detailsKey, false\) \? ' open' : ''/);
+  assert.match(html, /lxDetailsOpen\('lx-shared-backends', false\) \? ' open' : ''/);
   assert.match(html, /function bindLxDetailsState\(/);
   assert.match(html, /summary\.addEventListener\('click', \(\) => \{[\s\S]*?setLxDetailsOpen\(details\.dataset\.detailsKey, details\.open\)/);
   assert.match(html, /bindLxDetailsState\(\$\('#luoxue'\)\)/);
@@ -95,6 +96,7 @@ test('UI：动态后端与其它 details 展开状态由状态控制、toggle �
     setItem: (key, value) => { store.set(key, String(value)); },
   };
   const api1 = new Function('localStorage', code)(fakeLocalStorage);
+  assert.equal(api1.lxDetailsOpen('lx-new-panel'), false, '未指定 fallback 时默认折叠');
   assert.equal(api1.lxDetailsOpen('lx-backends:源A', true), true, '默认值可配置');
   api1.setLxDetailsOpen('lx-backends:源A', false);
   api1.setLxDetailsOpen('lx-diag:源B', true);
