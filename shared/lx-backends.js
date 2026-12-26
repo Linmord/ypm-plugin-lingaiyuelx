@@ -20,6 +20,119 @@ const AUXILIARY_BACKEND_RE = /(?:^|[\/._-])(?:token|auth|login|logout|config|set
 const MUSIC_CANDIDATE_PATH_RE = /(?:^|\/)(?:music|song|songs|audio|stream|media|track|tracks|qqmusic|tencent|netease|wy|kugou|kuwo|migu|meting)(?:[\/_.-]|$)|(?:^|\/)(?:geturl|get_url|resolve|decrypt|playurl|song_url|download)(?:[\/_.-]|$)/i;
 const MEDIA_CONTENT_TYPE_RE = /^(?:audio\/|video\/)|mpegurl|octet-stream|flac|mp3|mp4|mpeg|aac|ogg|wav/i;
 const MEDIA_EXT_RE = /\.(flac|mp3|m4a|aac|ogg|wav|opus)(?:[?#]|$)/i;
+const SENSITIVE_KEYS = [
+  'vkey', 'guid', 'token', 'access_token', 'refresh_token', 'api_key', 'apikey',
+  'key', 'sign', 'signature', 'cookie', 'auth', 'authkey', 'session', 'session_key',
+  'skey', 'pskey', 'g_tk', 'csrf', 'csrf_token', 'pkey', 'ekey', 'secret', 'password',
+  'pass', 'uin', 'qq', 'music_key', 'quality_key', 'qrc', 'tgt', 'ticket',
+].join('|');
+const SENSITIVE_QUERY_RE = new RegExp("([?&](?:" + SENSITIVE_KEYS + ")=)([^&#\\s\"'<>]+)", 'gi');
+const SENSITIVE_QUOTED_RE = new RegExp("((?:^|[^A-Za-z0-9_-])(?:\"|')?(?:" + SENSITIVE_KEYS + ")(?:\"|')?\\s*[:=]\\s*)([\"'])([\\s\\S]*?)\\2", 'gi');
+const SENSITIVE_ASSIGN_RE = new RegExp("((?:^|[^A-Za-z0-9_-])(?:\"|')?(?:" + SENSITIVE_KEYS + ")(?:\"|')?\\s*[:=]\\s*)([^\"'\\r\\n&<>},]+)", 'gi');
+
+/** 对日志/摘要中的敏感 query、JSON 字段和表单值打码（保留字段名便于排障） */
+export function redactSensitiveText(value) {
+  return String(value == null ? '' : value)
+    .replace(SENSITIVE_QUERY_RE, '$1***')
+    .replace(SENSITIVE_QUOTED_RE, '$1$2***$2')
+    .replace(SENSITIVE_ASSIGN_RE, '$1***');
+}
+
+/** 有界响应摘要：JSON 仅保留排障字段，其余按前缀截断；始终先脱敏 */
+export function summarizeResponseSnippet(value, maxLen = 200) {
+  const raw = String(value == null ? '' : value);
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  let text = '';
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const picked = {};
+        for (const key of ['code', 'subcode', 'status', 'result', 'message', 'msg', 'reason', 'error', 'errmsg', 'errMsg']) {
+          if (Object.prototype.hasOwnProperty.call(parsed, key) && parsed[key] !== undefined && parsed[key] !== null) {
+            picked[key] = parsed[key];
+          }
+        }
+        if (Object.keys(picked).length) text = JSON.stringify(picked);
+      }
+    } catch (_) { /* 非完整 JSON 时按原始文本摘要 */ }
+  }
+  if (!text) text = trimmed;
+  text = redactSensitiveText(text).replace(/\s+/g, ' ').trim();
+  const limit = Math.max(16, Math.round(Number(maxLen) || 200));
+  if (text.length > limit) text = text.slice(0, Math.max(0, limit - 1)) + '…';
+  return text;
+}
+
+function compactFailureAttempt(entry, options = {}) {
+  const item = entry || {};
+  const key = String(item.backendKey || item.key || 'unknown');
+  const method = String(item.method || 'GET').toUpperCase();
+  const statusCode = Number(item.statusCode) || 0;
+  const statusText = String(item.status || 'failed');
+  const label = String(item.label || '');
+  const durationMs = Math.max(0, Math.round(Number(item.durationMs) || 0));
+  const bodyLimit = Math.max(16, Math.round(Number(options.bodyLimit) || 160));
+  const errorLimit = Math.max(16, Math.round(Number(options.errorLimit) || 100));
+  const phaseText = redactSensitiveText(String(item.phase || '')).replace(/\s+/g, ' ').trim();
+  const errorText = redactSensitiveText(String(item.error || '')).replace(/\s+/g, ' ').trim();
+  const bodyText = summarizeResponseSnippet(item.responsePreview || item.body || '', bodyLimit);
+  let line = key + ' ' + method + ' HTTP' + (statusCode || '-') + ' ' + statusText +
+    (label && label !== statusText ? '/' + label : '') + ' ' + durationMs + 'ms';
+  if (phaseText) line += ' stage=' + phaseText.slice(0, 60);
+  if (errorText) line += ' err=' + errorText.slice(0, errorLimit);
+  if (bodyText) line += ' body=' + bodyText;
+  const maxChars = Number(options.maxChars);
+  if (Number.isFinite(maxChars) && maxChars > 0 && line.length > maxChars) {
+    line = line.slice(0, Math.max(0, maxChars - 1)) + '…';
+  }
+  return line;
+}
+
+/** 单次失败后端尝试的有界摘要（供 trace 记录/日志使用） */
+export function summarizeFailureAttempt(entry, options = {}) {
+  return compactFailureAttempt(entry, {
+    bodyLimit: options.bodyLimit || 200,
+    errorLimit: options.errorLimit || 160,
+    maxChars: options.maxChars || 360,
+  });
+}
+
+/** 把一次脚本 trace 的失败尝试压成单行汇总（最多 N 条，超长/超出有界） */
+export function formatFailureTraceSummary(attempts, options = {}) {
+  const list = Array.isArray(attempts) ? attempts : [];
+  const failed = list.filter((item) => {
+    if (!item) return false;
+    return item.status !== 'ok' && item.status !== 'media-ok';
+  });
+  const source = failed.length ? failed : list;
+  if (!source.length) return '';
+  const maxAttempts = Math.max(1, Math.min(20, Math.round(Number(options.maxAttempts) || 8)));
+  const maxChars = Math.max(120, Math.min(1200, Math.round(Number(options.maxChars) || 600)));
+  const shown = source.slice(0, maxAttempts);
+  const overflowCount = Math.max(0, source.length - shown.length);
+  const overflow = overflowCount ? ' …+' + overflowCount : '';
+  const separator = ' | ';
+  const budget = Math.max(80, maxChars - overflow.length - separator.length * Math.max(0, shown.length - 1));
+  const perAttempt = Math.max(48, Math.floor(budget / shown.length));
+  const parts = shown.map((item) => {
+    const base = compactFailureAttempt(item, {
+      bodyLimit: 200,
+      errorLimit: 120,
+      maxChars: perAttempt,
+    });
+    if (base.length <= perAttempt) return base;
+    return base.slice(0, Math.max(0, perAttempt - 1)) + '…';
+  });
+  let line = parts.join(separator);
+  if (line.length + overflow.length > maxChars) {
+    line = line.slice(0, Math.max(0, maxChars - overflow.length - 1)) + '…';
+  }
+  line += overflow;
+  if (line.length > maxChars) line = line.slice(0, maxChars);
+  return line;
+}
 
 function isMusicCandidateKey(key, url) {
   const keyText = String(key || '');
@@ -2233,6 +2346,18 @@ export function createBackendManager({ files = () => null, store = null, now = (
         ? Math.max(0, Number(r.durationMs) || 0)
         : Math.max(0, current - (Number(r.startedAt) || current));
       const noHttp = Boolean(r.blocked || r.notSelected);
+      const responsePreview = String(r.preview || '').slice(0, MAX_TRACE_PREVIEW_CHARS);
+      const failureSummary = status === 'ok' || status === 'media-ok' ? '' : summarizeFailureAttempt({
+        backendKey: key,
+        method: r.method || 'GET',
+        status,
+        label,
+        statusCode: noHttp ? 0 : (Number(r.status) || 0),
+        durationMs: Math.round(durationMs),
+        phase: r.phase || '',
+        error: r.error || '',
+        responsePreview,
+      });
       return {
         backendKey: key,
         key,
@@ -2245,8 +2370,9 @@ export function createBackendManager({ files = () => null, store = null, now = (
         statusCode: noHttp ? 0 : (Number(r.status) || 0),
         durationMs: Math.round(durationMs),
         error: String(r.error || '').slice(0, 240),
-        responsePreview: String(r.preview || '').slice(0, MAX_TRACE_PREVIEW_CHARS),
+        responsePreview,
         responseTruncated: Boolean(r.previewTruncated),
+        failureSummary,
         route: { platform, quality },
         phase: r.phase || '',
         blocked: Boolean(r.blocked),

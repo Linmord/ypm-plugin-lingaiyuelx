@@ -12,7 +12,7 @@ import { scoped } from './storage.js';
 import { findId } from './searchid.js';
 import { cappedTimeoutMs, pushAmbientDeadline, popAmbientDeadline } from './deadline.js';
 import { unmaskText, unwrapMaskedUrl } from './unmask.js';
-import { createBackendManager } from './lx-backends.js';
+import { createBackendManager, formatFailureTraceSummary } from './lx-backends.js';
 import { cleanErrorText } from './error-text.js';
 import { sourceHitQualityText } from './quality-labels.js';
 import {
@@ -2856,10 +2856,14 @@ export function getSourceBackendAllowlist(nameOrObj) {
  * 自动模式：自动档按三档全通组（无损）→ 两档全通组（320k）→ 128k 组逐级尝试；
  * 固定档只走对应档位的可用音源，不降级。运行期失败只写日志并继续，不改 health.json。
  */
-async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best', musicInfo, notice = null, officialError = '', startedAt = 0, deadline: globalDeadline, live = null, suppressFailureNotice = false, retryBypass = false }) {
+async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best', musicInfo, notice = null, officialError = '', startedAt = 0, deadline: globalDeadline, live = null, suppressFailureNotice = false, retryBypass = false, suppressHitNotice = false, onFailure = null }) {
   const playerRuntime = !isConsoleRuntime();
   const liveContext = typeof live === 'boolean' ? live : (notice ? await noticeIsLive(notice) : true);
   const notifyFailure = async (reason) => {
+    const text = String(reason || lastErrorText || officialError || '');
+    if (typeof onFailure === 'function') {
+      try { onFailure(text); } catch (_) { /* 采集失败原因不得影响取址 */ }
+    }
     if (suppressFailureNotice || !liveContext) return;
     await notifyFinalFailure(notice, reason);
   };
@@ -2881,12 +2885,14 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   const finishResolve = async (hit, note = '') => {
     console.warn('[luoxue] 取址完成：使用「' + hit.from + '」(' + qualityLabel(hit.type) + ')' +
       (note ? ' · ' + note : '') + '，总耗时 ' + (Date.now() - resolveStartedAt) + 'ms');
-    await notifySourceHit(hit.from, source, notice, {
-      actual: hit.type,
-      sampleRate: hit.sampleRate,
-      bitsPerSample: hit.bitsPerSample,
-      avgKbps: hit.avgKbps,
-    });
+    if (!suppressHitNotice) {
+      await notifySourceHit(hit.from, source, notice, {
+        actual: hit.type,
+        sampleRate: hit.sampleRate,
+        bitsPerSample: hit.bitsPerSample,
+        avgKbps: hit.avgKbps,
+      });
+    }
     return hit;
   };
 
@@ -2902,6 +2908,13 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     const startedAt = Date.now();
     const elapsedMs = () => (Date.now() - startedAt) + 'ms';
     const reqLabel = qualityLabel(targetQuality);
+    let latestTrace = null;
+    const logFailureSummary = (phaseLabel) => {
+      if (!Array.isArray(latestTrace) || !latestTrace.length) return;
+      const summary = formatFailureTraceSummary(latestTrace, { maxAttempts: 8, maxChars: 600 });
+      if (!summary) return;
+      console.warn('[luoxue] 后端失败摘要（' + phaseLabel + '）: ' + summary);
+    };
     const qNote = pickedType && pickedType !== targetQuality
       ? '请求 ' + reqLabel + ' → 取 ' + qualityLabel(pickedType)
       : reqLabel;
@@ -2915,6 +2928,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
         prefetch: !liveContext,
         ...(retryBypass || options.retryBypass ? { retryBypass: true } : {}),
         ...(controller ? { signal: controller.signal } : {}),
+        onTrace: (attempts) => { latestTrace = Array.isArray(attempts) ? attempts : null; },
       };
       url = await withTimeout(
         Promise.resolve().then(() => script.handler({
@@ -2931,12 +2945,14 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
       }
       lastErrorText = message;
       console.warn('[luoxue] 「' + script.name + '」(' + source + ' ' + reqLabel + ') 取址失败（耗时 ' + elapsedMs() + '）: ' + message);
+      logFailureSummary(script.name + ' · ' + source + ' ' + reqLabel);
       return { status: 'failed' };
     }
     if (typeof url === 'string') url = unwrapMaskedUrl(url);
     if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
       lastErrorText = '未返回播放地址';
       console.warn('[luoxue] 「' + script.name + '」(' + source + ' ' + reqLabel + ') 未返回地址（耗时 ' + elapsedMs() + '）');
+      logFailureSummary(script.name + ' · ' + source + ' ' + reqLabel);
       return { status: 'failed' };
     }
     const left = deadline - Date.now();
@@ -2954,6 +2970,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
       lastErrorText = probe.error;
       console.warn('[luoxue] 「' + script.name + '」(' + source + ' ' + reqLabel + ') 返回的播放地址不可用（耗时 ' + elapsedMs() + '）: ' +
         probe.error + '，尝试下一个音源');
+      logFailureSummary(script.name + ' · ' + source + ' ' + reqLabel);
       return { status: 'failed' };
     }
     const actualType = probe.actualType || effectiveSourceType(pickedType, url) || pickedType;
@@ -3838,6 +3855,144 @@ export function kickAutoMaintenance() {
     .finally(() => { autoRunning = false; });
 }
 
+const inFlightResolves = new Map();
+const MAX_RESOLVE_FLIGHTS = 64;
+
+function normalizeFlightValue(value) {
+  return String(value == null ? '' : value).trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function resolveScriptSignature(scripts) {
+  return (Array.isArray(scripts) ? scripts : []).map((entry) => {
+    if (!entry) return '';
+    const name = String(entry.name || '').trim();
+    const sources = Array.isArray(entry.sources) ? entry.sources.slice().sort().join(',') : '';
+    return name + ':' + String(entry.hash || '') + ':' + String(entry.importedAt || '') +
+      ':' + (entry.managed ? 'm' : 'a') + ':' + sources;
+  }).filter(Boolean).join(';');
+}
+
+function sourceSelectionSignature() {
+  const selection = readSourceSelection();
+  return selection.mode === 'manual' ? 'manual:' + normalizeFlightValue(selection.name) : 'auto';
+}
+
+function stableSongKey(musicInfo, fallback = {}) {
+  const info = musicInfo || {};
+  const ids = [info.songmid, info.hash, info.FileHash, info.id, info.musicId, info.rid, fallback.id, fallback.songmid];
+  for (const value of ids) {
+    const token = normalizeFlightValue(value);
+    if (token) return 'id:' + token;
+  }
+  const parts = [
+    info.name || info.title || fallback.title || fallback.name,
+    info.singer || info.artist || fallback.artist || fallback.singer,
+    info.interval ?? info.duration ?? fallback.duration ?? fallback.interval,
+  ].map(normalizeFlightValue);
+  return 'meta:' + parts.join('|');
+}
+
+function buildResolveFlightKey({ scripts, source, quality, mode, musicInfo, retryBypass }) {
+  const modeKey = normalizeQualityMode(mode) || 'auto_best';
+  return [
+    'id',
+    normalizeFlightValue(source),
+    stableSongKey(musicInfo),
+    normalizeFlightValue(quality),
+    modeKey,
+    retryBypass ? 'rb' : '',
+    sourceSelectionSignature(),
+    resolveScriptSignature(scripts),
+  ].join('|');
+}
+
+async function deliverResolveOutcome(flight, outcome) {
+  if (!outcome || typeof outcome !== 'object') return;
+  const active = flight.waiters.filter((caller) => caller && !caller.timedOut);
+  if (!active.length) return;
+  if (outcome.hit) {
+    const hit = outcome.hit;
+    const chosen = active.find((caller) => caller.liveContext && !(caller.notice && caller.notice.silent)) ||
+      active.find((caller) => !(caller.notice && caller.notice.silent)) || active[0];
+    if (!chosen || (chosen.notice && chosen.notice.silent)) return;
+    try {
+      await notifySourceHit(hit.from, hit.source || '', chosen.notice, {
+        actual: hit.type,
+        sampleRate: hit.sampleRate,
+        bitsPerSample: hit.bitsPerSample,
+        avgKbps: hit.avgKbps,
+      });
+    } catch (_) { /* 前端提示失败不影响取址 */ }
+    return;
+  }
+  if (outcome.notifyFailure === false) return;
+  const chosen = active.find((caller) => !caller.suppressFailureNotice && caller.liveContext) || null;
+  if (!chosen) return;
+  try { await notifyResolutionFailure(chosen.notice, outcome.reason || ''); } catch (_) { /* 忽略 */ }
+}
+
+async function deliverResolveFailure(flight, err) {
+  const active = flight.waiters.filter((caller) => caller && !caller.timedOut);
+  const chosen = active.find((caller) => !caller.suppressFailureNotice && caller.liveContext) || null;
+  if (!chosen) return;
+  try { await notifyResolutionFailure(chosen.notice, cleanErrorText(err)); } catch (_) { /* 忽略 */ }
+}
+
+function startResolveFlight(key, caller, runner) {
+  const flight = { key, waiters: [caller], promise: null };
+  flight.promise = (async () => {
+    try {
+      const outcome = await runner();
+      await deliverResolveOutcome(flight, outcome);
+      return outcome;
+    } catch (err) {
+      await deliverResolveFailure(flight, err);
+      throw err;
+    } finally {
+      if (inFlightResolves.get(key) === flight) inFlightResolves.delete(key);
+    }
+  })();
+  inFlightResolves.set(key, flight);
+  while (inFlightResolves.size > MAX_RESOLVE_FLIGHTS) {
+    const oldest = inFlightResolves.keys().next().value;
+    if (oldest === key) break;
+    inFlightResolves.delete(oldest);
+  }
+  return flight;
+}
+
+function awaitResolveFlight(flight, deadline, caller) {
+  const hasDeadline = Number.isFinite(deadline);
+  const waitMs = hasDeadline ? Math.max(0, deadline - Date.now()) : null;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
+    const onValue = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      resolve({ timedOut: false, value });
+    };
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      reject(err);
+    };
+    flight.promise.then(onValue, onError);
+    if (hasDeadline) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        timer = null;
+        if (caller) caller.timedOut = true;
+        resolve({ timedOut: true });
+      }, waitMs);
+    }
+  });
+}
+
 export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mode = 'auto_best', notice = null, officialError = '', deadline, startedAt: givenStartedAt, live = null, suppressFailureNotice = false, retryBypass = false }) {
   const startedAt = givenStartedAt || Date.now();
   resolveActiveUntil = Number.isFinite(deadline) ? deadline : startedAt + PLAYER_RESOLVE_BUDGET;
@@ -3848,41 +4003,107 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
   if (notice && !notice.silent && notice.trackId != null && liveContext) {
     clearPendingNotice(notice.trackId);
   }
-  return resolveFromScripts({ scripts, source, quality, mode, musicInfo, notice, officialError, startedAt, deadline, live: liveContext, suppressFailureNotice, retryBypass });
+  const key = buildResolveFlightKey({ scripts, source, quality, mode, musicInfo, retryBypass });
+  const caller = {
+    notice,
+    liveContext,
+    suppressFailureNotice: Boolean(suppressFailureNotice),
+    timedOut: false,
+  };
+  let flight = inFlightResolves.get(key);
+  if (flight) {
+    flight.waiters.push(caller);
+  } else {
+    flight = startResolveFlight(key, caller, async () => {
+      let failureReason = '';
+      // 共享底层请求不受某一个等待者的短 deadline 取消：最短也按完整取址预算运行，
+      // 每个调用者仍由 awaitResolveFlight 按自己的 deadline 决定何时返回。
+      const sharedDeadline = Math.max(
+        Number.isFinite(deadline) ? deadline : 0,
+        Date.now() + Math.max(RESOLVE_BUDGET, PLAYER_RESOLVE_BUDGET),
+      );
+      const hit = await resolveFromScripts({
+        scripts, source, quality, mode, musicInfo,
+        notice: null,
+        officialError,
+        startedAt,
+        deadline: sharedDeadline,
+        live: liveContext,
+        suppressFailureNotice: true,
+        retryBypass,
+        suppressHitNotice: true,
+        onFailure: (reason) => { failureReason = reason || failureReason; },
+      });
+      return { hit: hit || null, reason: failureReason || officialError || '', notifyFailure: true };
+    });
+  }
+  const waited = await awaitResolveFlight(flight, deadline, caller);
+  if (waited.timedOut) {
+    console.warn('[luoxue] 同曲取址等待超时（共享请求继续）: ' + source + ' ' + quality);
+    return null;
+  }
+  return waited.value && waited.value.hit ? waited.value.hit : null;
 }
 
 export async function resolveUrl({ title, artist, duration, quality = '320k' }) {
   const scripts = await readyScripts();
   if (!scripts.length) return null;
-  // 脚本的 musicUrl 要的是平台自己的歌曲 ID，不是歌名。
-  // 所以先按歌名去各平台搜出最匹配的 ID，再按「脚本支持哪个平台」逐个试。
-  const found = await findId({ title, artist, duration, sources: ['kw', 'kg', 'tx'] }).catch((e) => {
-    console.warn('[luoxue] 按歌名搜索歌曲 ID 失败：' + cleanErrorText(e));
-    return null;
-  });
-  if (!found) {
-    console.warn('[luoxue] 没搜到匹配的歌曲 ID，跳过: ' + title);
-    return null;
+  const selection = readSourceSelection();
+  const key = [
+    'name',
+    normalizeFlightValue(title),
+    normalizeFlightValue(artist),
+    normalizeFlightValue(duration),
+    normalizeFlightValue(quality),
+    normalizeFlightValue(selection.mode) + ':' + normalizeFlightValue(selection.name),
+    resolveScriptSignature(scripts),
+  ].join('|');
+  const caller = { notice: null, liveContext: true, suppressFailureNotice: false, timedOut: false };
+  let flight = inFlightResolves.get(key);
+  if (flight) {
+    flight.waiters.push(caller);
+  } else {
+    flight = startResolveFlight(key, caller, async () => {
+      // 脚本的 musicUrl 要的是平台自己的歌曲 ID，不是歌名。
+      // 所以先按歌名去各平台搜出最匹配的 ID，再按「脚本支持哪个平台」逐个试。
+      const found = await findId({ title, artist, duration, sources: ['kw', 'kg', 'tx'] }).catch((e) => {
+        console.warn('[luoxue] 按歌名搜索歌曲 ID 失败：' + cleanErrorText(e));
+        return null;
+      });
+      if (!found) {
+        console.warn('[luoxue] 没搜到匹配的歌曲 ID，跳过: ' + title);
+        return { hit: null, reason: '', notifyFailure: false };
+      }
+      const source = found.source;
+      const musicInfo = {
+        name: found.item.title || title,
+        singer: found.item.artist || artist,
+        title: found.item.title || title,
+        artist: found.item.artist || artist,
+        interval: found.item.duration || duration,
+        duration: found.item.duration || duration,
+        songmid: found.item.songmid || found.item.id,
+        hash: found.item.FileHash || found.item.id,
+        FileHash: found.item.FileHash || found.item.id,
+        HQFileHash: found.item.HQFileHash || '',
+        SQFileHash: found.item.SQFileHash || '',
+        rid: found.item.id,
+        id: found.item.id,
+        musicId: found.item.id,
+        source,
+      };
+      let failureReason = '';
+      const hit = await resolveFromScripts({
+        scripts, source, quality, musicInfo,
+        suppressFailureNotice: true,
+        suppressHitNotice: true,
+        onFailure: (reason) => { failureReason = reason || failureReason; },
+      });
+      return { hit: hit || null, reason: failureReason, notifyFailure: true };
+    });
   }
-  const source = found.source;
-  const musicInfo = {
-    name: found.item.title || title,
-    singer: found.item.artist || artist,
-    title: found.item.title || title,
-    artist: found.item.artist || artist,
-    interval: found.item.duration || duration,
-    duration: found.item.duration || duration,
-    songmid: found.item.songmid || found.item.id,
-    hash: found.item.FileHash || found.item.id,
-    FileHash: found.item.FileHash || found.item.id,
-    HQFileHash: found.item.HQFileHash || '',
-    SQFileHash: found.item.SQFileHash || '',
-    rid: found.item.id,
-    id: found.item.id,
-    musicId: found.item.id,
-    source,
-  };
-  return resolveFromScripts({ scripts, source, quality, musicInfo });
+  const waited = await awaitResolveFlight(flight, null, caller);
+  return waited.value && waited.value.hit ? waited.value.hit : null;
 }
 
 function withTimeout(promise, ms) {
