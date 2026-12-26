@@ -987,7 +987,7 @@ test('看门狗：handler 永不 settle 会超时释放同源槽位并 drain 后
   } finally {
     setHandlerWatchdogMsForTest();
   }
-  assert.equal(setHandlerWatchdogMsForTest(), 7000, '默认看门狗窗口应为 TIMEOUT + 2000ms');
+  assert.equal(setHandlerWatchdogMsForTest(), 11000, '默认看门狗窗口应为 TIMEOUT(9000) + 2000ms');
 });
 
 test('看门狗不干扰正常快速 handler：短窗口下并发串行调用均正常返回', async () => {

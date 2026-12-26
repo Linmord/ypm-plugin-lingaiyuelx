@@ -307,6 +307,14 @@ export function platformLabel(platform) {
   return CROSS_PLATFORM_LABELS[String(platform || '').toLowerCase()] || String(platform || '');
 }
 
+/** 跨平台命中提示前缀：始终把平台名放在开头，未知平台用平台码，缺省不产生空括号 */
+export function crossPlatformNoticePrefix(via, sourcePlatform) {
+  const key = String(via || sourcePlatform || '').trim();
+  if (!key) return '跨平台兜底·';
+  const label = platformLabel(key);
+  return '跨平台兜底（' + label + '）·';
+}
+
 export function isCrossPlatformSupported(source) {
   return Object.prototype.hasOwnProperty.call(DEFAULT_ADAPTERS, String(source || '').toLowerCase());
 }
