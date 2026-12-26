@@ -61,10 +61,14 @@ function rank(candidates, { title, artist, duration }) {
 }
 
 /** 酷我：MUSICRID + DURATION（秒） */
-async function searchKuwo(title, artist) {
-  const url = 'http://search.kuwo.cn/r.s?all=' + encodeURIComponent([title, mainArtist(artist)].filter(Boolean).join(' '))
-    + '&ft=music&itemset=web_2013&client=kt&pn=0&rn=30&rformat=json&encoding=utf8';
-  const r = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(cappedTimeoutMs(12000)) });
+async function searchKuwo(title, artist, options = {}) {
+  const limit = Math.max(1, Math.min(30, Number(options.rn) || 30));
+  const url = 'https://search.kuwo.cn/r.s?all=' + encodeURIComponent([title, mainArtist(artist)].filter(Boolean).join(' '))
+    + '&ft=music&itemset=web_2013&client=kt&pn=0&rn=' + limit + '&rformat=json&encoding=utf8';
+  const r = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://www.kuwo.cn/' },
+    signal: options.signal || AbortSignal.timeout(cappedTimeoutMs(Number(options.timeoutMs) || 12000)),
+  });
   if (!r.ok) throw new Error('kuwo ' + r.status);
   const body = looseJson(await r.text());
   return (body.abslist || []).map((x) => ({
@@ -77,10 +81,13 @@ async function searchKuwo(title, artist) {
 }
 
 /** 酷狗：FileHash + SQFileHash/HQFileHash，Duration 是秒 */
-async function searchKugou(title, artist) {
+async function searchKugou(title, artist, options = {}) {
   const url = 'https://songsearch.kugou.com/song_search_v2?keyword=' + encodeURIComponent([title, mainArtist(artist)].filter(Boolean).join(' '))
     + '&page=1&pagesize=30&platform=WebFilter&userid=-1&clientver=2000';
-  const r = await fetch(url, { headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(cappedTimeoutMs(12000)) });
+  const r = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://www.kugou.com/' },
+    signal: options.signal || AbortSignal.timeout(cappedTimeoutMs(Number(options.timeoutMs) || 12000)),
+  });
   if (!r.ok) throw new Error('kugou ' + r.status);
   const j = await r.json();
   const list = (j.data && j.data.lists) || [];
@@ -97,10 +104,13 @@ async function searchKugou(title, artist) {
 }
 
 /** QQ：songmid，interval 是秒 */
-async function searchQq(title, artist) {
+async function searchQq(title, artist, options = {}) {
   const url = 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=' + encodeURIComponent([title, mainArtist(artist)].filter(Boolean).join(' '))
     + '&format=json&n=30&p=1';
-  const r = await fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' }, signal: AbortSignal.timeout(cappedTimeoutMs(12000)) });
+  const r = await fetch(url, {
+    headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' },
+    signal: options.signal || AbortSignal.timeout(cappedTimeoutMs(Number(options.timeoutMs) || 12000)),
+  });
   if (!r.ok) throw new Error('qq ' + r.status);
   const j = await r.json();
   const list = (j.data && j.data.song && j.data.song.list) || [];

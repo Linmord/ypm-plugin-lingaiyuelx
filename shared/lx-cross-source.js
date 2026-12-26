@@ -1,0 +1,509 @@
+// 通用多平台同曲兜底引擎（原生平台失败后按脚本声明平台搜索并严格匹配，再交给同一脚本取址）。
+// 所有搜索适配器均为公开接口/仓内已有 provider 搜索能力，不接入登录态抓包或硬编码 token。
+import { scoreCrossSourceCandidate } from './official-match.js';
+import { SEARCHERS } from './searchid.js';
+import { search as qqSearch } from '../providers/qq/api.js';
+import { search as neteaseSearch } from '../providers/netease/api.js';
+
+export const CROSS_FALLBACK_RESERVE_MS = 5000;
+export const CROSS_FALLBACK_MIN_REMAINING_MS = 4000;
+export const CROSS_FALLBACK_MIN_NATIVE_MS = 9000;
+export const CROSS_SEARCH_TOTAL_MS = 3000;
+export const CROSS_SEARCH_MIN_MS = 600;
+export const CROSS_SCRIPT_MIN_MS = 2000;
+export const CROSS_MAX_CONCURRENCY = 4;
+export const CROSS_PLATFORM_PRIORITY = ['kw', 'wy', 'tx', 'kg', 'mg', 'qs'];
+
+export const CROSS_PLATFORM_LABELS = {
+  kw: '酷我', wy: '网易云', tx: 'QQ', kg: '酷狗', mg: '咪咕', qs: '汽水',
+};
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+function abortError(message = 'aborted') {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function cleanText(value) {
+  return String(value == null ? '' : value)
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/g, ' ').replace(/&apos;/g, "'").replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\s+/g, ' ').trim();
+}
+
+function mainArtist(value) {
+  return String(value || '').split(/[&,、/]|\bfeat\.?\b|\bft\.?\b|\bfeaturing\b/i)[0]
+    .replace(/\(.*?\)|（.*?）/g, '').trim();
+}
+
+function artistText(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => {
+      if (typeof item === 'string') return item;
+      return item && (item.name || item.artistName || item.singerName) ? String(item.name || item.artistName || item.singerName) : '';
+    }).filter(Boolean).join(' / ');
+  }
+  if (value && typeof value === 'object') return String(value.name || value.artistName || value.singerName || '');
+  return cleanText(value);
+}
+
+function titleText(value) {
+  if (value && typeof value === 'object') return cleanText(value.name || value.title || value.songName || value.songname || '');
+  return cleanText(value);
+}
+
+function looseJson(text) {
+  const raw = String(text || '').trim();
+  try { return JSON.parse(raw); } catch (_) { /* fall through */ }
+  const fixed = raw.replace(/'/g, '"').replace(/\\(?!u[0-9a-fA-F]{4}|"|\\|\/)/g, '');
+  return JSON.parse(fixed);
+}
+
+function durationSeconds(value, assumeMs = false) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  if (assumeMs) return Math.round((n / 1000) * 10) / 10;
+  return n > 1000 ? Math.round((n / 1000) * 10) / 10 : Math.round(n * 10) / 10;
+}
+
+function normalizeCandidate(item, options = {}) {
+  if (!item || typeof item !== 'object') return null;
+  const id = String(item.id ?? item.songmid ?? item.mid ?? item.hash ?? item.FileHash ?? item.rid ?? item.songId ?? item.contentId ?? '').trim();
+  if (!id) return null;
+  const title = titleText(item.title ?? item.name ?? item.songname ?? item.songName ?? item.SONGNAME ?? '');
+  const artist = artistText(item.artist ?? item.artists ?? item.singer ?? item.singerName ?? item.SingerName ?? item.ARTIST ?? item.author ?? '');
+  const duration = Number(item.duration ?? item.interval ?? item.Duration ?? item.DURATION ?? 0) || 0;
+  return {
+    id,
+    title,
+    artist,
+    duration: Number.isFinite(duration) && duration > 0 ? Math.round(duration * 10) / 10 : 0,
+    raw: item,
+    ...(options.extra || {}),
+  };
+}
+
+async function raceWithSignal(promise, signal) {
+  if (!signal || typeof signal.addEventListener !== 'function') return promise;
+  if (signal.aborted) throw abortError('aborted');
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const onAbort = () => {
+      if (done) return;
+      done = true;
+      reject(abortError('aborted'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(promise).then((value) => {
+      if (done) return;
+      done = true;
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    }, (err) => {
+      if (done) return;
+      done = true;
+      signal.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+  });
+}
+
+function makeSearchSignal(parent, budgetMs) {
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const ms = Math.max(1, Math.round(Number(budgetMs) || CROSS_SEARCH_TOTAL_MS));
+  const timer = setTimeout(() => {
+    if (!controller) return;
+    try { controller.abort(abortError('search timeout')); } catch (_) { try { controller.abort(); } catch (_) { /* ignore */ } }
+  }, ms);
+  let onAbort = null;
+  if (controller && parent) {
+    onAbort = () => {
+      try { controller.abort(parent.reason || abortError('aborted')); } catch (_) { try { controller.abort(); } catch (_) { /* ignore */ } }
+    };
+    if (parent.aborted) onAbort();
+    else if (typeof parent.addEventListener === 'function') parent.addEventListener('abort', onAbort, { once: true });
+  }
+  return {
+    signal: controller ? controller.signal : parent || null,
+    cleanup() {
+      clearTimeout(timer);
+      if (onAbort && parent && typeof parent.removeEventListener === 'function') parent.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
+function searchQuery(meta) {
+  return [meta.title || meta.name, mainArtist(meta.artist || meta.singer)].filter(Boolean).join(' ').trim();
+}
+
+async function searchKwAdapter(meta, opts = {}) {
+  const items = await SEARCHERS.kw(meta.title || meta.name || '', meta.artist || meta.singer || '', { rn: 8, signal: opts.signal });
+  return (Array.isArray(items) ? items : []).map((item) => normalizeCandidate(item)).filter(Boolean);
+}
+
+async function searchKgAdapter(meta, opts = {}) {
+  const items = await SEARCHERS.kg(meta.title || meta.name || '', meta.artist || meta.singer || '', { signal: opts.signal });
+  return (Array.isArray(items) ? items : []).map((item) => normalizeCandidate(item)).filter(Boolean);
+}
+
+async function providerItems(list, assumeDurationMs = true) {
+  return (Array.isArray(list) ? list : []).map((item) => normalizeCandidate({
+    id: item.id,
+    title: item.name || item.title,
+    artist: Array.isArray(item.artists) ? item.artists.map((a) => a.name || a).join(' / ') : (item.artist || ''),
+    duration: durationSeconds(item.duration, assumeDurationMs),
+  })).filter(Boolean);
+}
+
+async function searchTxAdapter(meta, opts = {}) {
+  const query = searchQuery(meta);
+  if (!query) return [];
+  const result = await raceWithSignal(qqSearch({
+    query, kind: 'tracks', offset: 0, deadline: Number.isFinite(opts.deadline) ? opts.deadline : Date.now() + 2500,
+  }), opts.signal);
+  return providerItems(result && result.tracks, true);
+}
+
+async function searchWyAdapter(meta, opts = {}) {
+  const query = searchQuery(meta);
+  if (!query) return [];
+  const result = await raceWithSignal(neteaseSearch({
+    query, kind: 'tracks', offset: 0, deadline: Number.isFinite(opts.deadline) ? opts.deadline : Date.now() + 2500,
+  }), opts.signal);
+  return providerItems(result && result.tracks, true);
+}
+
+async function searchMgAdapter(meta, opts = {}) {
+  const query = searchQuery(meta);
+  if (!query) return [];
+  const switchParam = JSON.stringify({ song: 1, album: 0, singer: 0, tagSong: 0, mv: 0 });
+  const url = 'https://pd.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_all.do'
+    + '?ua=' + encodeURIComponent(UA)
+    + '&text=' + encodeURIComponent(query)
+    + '&searchSwitch=' + encodeURIComponent(switchParam)
+    + '&pageNo=1&pageSize=10&isCopyright=1';
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: { 'User-Agent': UA, Referer: 'https://music.migu.cn/', Accept: 'application/json' },
+    signal: opts.signal || AbortSignal.timeout(CappedSearchTimeout(opts.deadline)),
+  });
+  if (!response.ok) throw new Error('migu ' + response.status);
+  const json = looseJson(await response.text());
+  const list = json?.songResultData?.resultList
+    || json?.resultList
+    || json?.data?.resultList
+    || json?.data?.songs
+    || [];
+  return (Array.isArray(list) ? list : []).map((item) => {
+    const id = String(item.copyrightId || item.contentId || item.songId || item.id || '').trim();
+    const rawDuration = item.duration ?? item.length ?? item.songDuration ?? 0;
+    return normalizeCandidate({
+      id,
+      title: item.songName || item.name || item.title,
+      artist: item.singerList || item.singer || item.artists || item.singerName || '',
+      duration: durationSeconds(rawDuration, false),
+      songId: String(item.songId || item.id || id),
+      contentId: String(item.contentId || item.id || id),
+      copyrightId: String(item.copyrightId || id),
+    });
+  }).filter(Boolean);
+}
+
+function CappedSearchTimeout(deadline) {
+  if (!Number.isFinite(deadline)) return CROSS_SEARCH_TOTAL_MS;
+  return Math.max(1, Math.min(CROSS_SEARCH_TOTAL_MS + 200, deadline - Date.now()));
+}
+
+function buildMusicInfo(platform, candidate, originalMeta = {}) {
+  const id = String(candidate.id || '').trim();
+  const raw = candidate.raw && typeof candidate.raw === 'object' ? candidate.raw : {};
+  const title = candidate.title || originalMeta.title || originalMeta.name || '';
+  const artist = candidate.artist || originalMeta.artist || originalMeta.singer || '';
+  const duration = Number(candidate.duration) || Number(originalMeta.duration ?? originalMeta.interval) || 0;
+  const base = {
+    ...originalMeta,
+    source: platform,
+    name: title, title, songname: title, songName: title,
+    singer: artist, artist, artistName: artist, author: artist,
+    interval: duration, duration,
+    album: originalMeta.album || originalMeta.albumName || '', albumName: originalMeta.albumName || originalMeta.album || '',
+    songmid: id, id, musicId: id, rid: id, hash: id, FileHash: id,
+    HQFileHash: '', SQFileHash: '', songId: id, songMid: id, mid: id,
+  };
+  if (platform === 'kg') {
+    base.hash = String(raw.FileHash || raw.hash || raw.id || id);
+    base.FileHash = base.hash;
+    base.SQFileHash = String(raw.SQFileHash || raw.sqhash || '');
+    base.HQFileHash = String(raw.HQFileHash || raw.hqhash || '');
+  } else if (platform === 'mg') {
+    base.songId = String(raw.songId || id);
+    base.contentId = String(raw.contentId || id);
+    base.copyrightId = String(raw.copyrightId || id);
+    base.songmid = base.songId;
+    base.id = base.songId;
+  } else if (platform === 'can') {
+    // never
+  } else if (platform === 'qs') {
+    base.meta = { ...(originalMeta.meta || {}), qs: { id } };
+    base.trackId = id;
+  } else if (platform === 'tx') {
+    base.mediaMid = String(raw.mediaMid || originalMeta.mediaMid || id);
+    base.strMediaMid = String(raw.strMediaMid || base.mediaMid);
+  }
+  return base;
+}
+
+function adapterFor(platform, id, label, searchByMeta) {
+  return {
+    id,
+    label,
+    supportsSearch: true,
+    searchByMeta,
+    buildMusicInfo: (candidate, originalMeta) => buildMusicInfo(id, candidate, originalMeta),
+  };
+}
+
+export const DEFAULT_ADAPTERS = {
+  kw: adapterFor('kw', 'kw', '酷我', searchKwAdapter),
+  wy: adapterFor('wy', 'wy', '网易云', searchWyAdapter),
+  tx: adapterFor('tx', 'tx', 'QQ', searchTxAdapter),
+  kg: adapterFor('kg', 'kg', '酷狗', searchKgAdapter),
+  mg: adapterFor('mg', 'mg', '咪咕', searchMgAdapter),
+  qs: {
+    id: 'qs', label: '汽水', supportsSearch: false,
+    searchByMeta: async () => [],
+    buildMusicInfo: (candidate, originalMeta) => buildMusicInfo('qs', candidate, originalMeta),
+  },
+};
+
+export function platformLabel(platform) {
+  return CROSS_PLATFORM_LABELS[String(platform || '').toLowerCase()] || String(platform || '');
+}
+
+export function isCrossPlatformSupported(source) {
+  return Object.prototype.hasOwnProperty.call(DEFAULT_ADAPTERS, String(source || '').toLowerCase());
+}
+
+export function scriptPlatformsFor(script) {
+  const scriptObj = script || {};
+  const sources = Array.isArray(scriptObj.sources)
+    ? scriptObj.sources
+    : (scriptObj.qualities && typeof scriptObj.qualities === 'object' ? Object.keys(scriptObj.qualities) : []);
+  return [...new Set(sources.map((item) => String(item || '').toLowerCase()).filter(Boolean))].filter((platform) => {
+    const qualities = scriptObj.qualities && scriptObj.qualities[platform];
+    return !Array.isArray(qualities) || qualities.length > 0;
+  });
+}
+
+export function candidatePlatformsFor(scriptPlatforms, originalPlatform, adapters = DEFAULT_ADAPTERS) {
+  const original = String(originalPlatform || '').toLowerCase();
+  const list = Array.isArray(scriptPlatforms) ? scriptPlatforms : [];
+  const out = [];
+  for (const raw of list) {
+    const platform = String(raw || '').toLowerCase();
+    if (!platform || platform === original || out.includes(platform)) continue;
+    const adapter = adapters && adapters[platform];
+    if (!adapter || adapter.supportsSearch === false) continue;
+    out.push(platform);
+  }
+  const rank = (platform) => {
+    const index = CROSS_PLATFORM_PRIORITY.indexOf(platform);
+    return index >= 0 ? index : 99;
+  };
+  return out.sort((a, b) => rank(a) - rank(b));
+}
+
+export function computeNativePhaseDeadline({ deadline, startedAt = Date.now(), reserveMs = CROSS_FALLBACK_RESERVE_MS, minNativeMs = CROSS_FALLBACK_MIN_NATIVE_MS } = {}) {
+  if (!Number.isFinite(deadline)) return deadline;
+  return Math.min(deadline, Math.max(startedAt + minNativeMs, deadline - reserveMs));
+}
+
+export function hasCrossFallbackBudget(deadline, minRemainingMs = CROSS_FALLBACK_MIN_REMAINING_MS) {
+  if (!Number.isFinite(deadline)) return true;
+  return deadline - Date.now() >= minRemainingMs;
+}
+
+export function pickUniqueStrictMatch(meta, items) {
+  const list = Array.isArray(items) ? items : [];
+  const byId = new Map();
+  for (let index = 0; index < list.length; index++) {
+    const candidate = normalizeCandidate(list[index]);
+    if (!candidate) continue;
+    const score = scoreCrossSourceCandidate(meta, candidate);
+    if (score < 0) continue;
+    const previous = byId.get(candidate.id);
+    if (!previous || score > previous.score) {
+      byId.set(candidate.id, { candidate, score, index });
+    }
+  }
+  const scored = [...byId.values()].sort((a, b) => (b.score - a.score) || (a.index - b.index));
+  if (!scored.length) return { ok: false, reason: 'no_match' };
+  if (scored.length > 1 && scored[1].score === scored[0].score) return { ok: false, reason: 'ambiguous_match' };
+  const best = scored[0];
+  const targetDuration = Number(meta?.duration ?? meta?.interval ?? 0);
+  const durationDiff = targetDuration > 0 ? Math.abs(targetDuration - Number(best.candidate.duration || 0)) : 0;
+  return { ok: true, candidate: best.candidate, score: best.score, durationDiff: Math.round(durationDiff * 10) / 10 };
+}
+
+async function runPool(items, limit, worker) {
+  let index = 0;
+  const runners = Array.from({ length: Math.min(Math.max(1, limit), items.length) }, async () => {
+    for (;;) {
+      const current = index++;
+      if (current >= items.length) return;
+      await worker(items[current], current);
+    }
+  });
+  await Promise.all(runners);
+}
+
+export async function searchCrossSourceMatches({
+  meta, originalPlatform, scriptPlatforms, deadline, signal,
+  adapters = DEFAULT_ADAPTERS, maxConcurrency = CROSS_MAX_CONCURRENCY,
+  searchBudgetMs = CROSS_SEARCH_TOTAL_MS,
+} = {}) {
+  const platforms = candidatePlatformsFor(scriptPlatforms, originalPlatform, adapters);
+  const now = Date.now();
+  const remaining = Number.isFinite(deadline) ? Math.max(0, deadline - now) : searchBudgetMs;
+  const budget = Math.max(CROSS_SEARCH_MIN_MS, Math.min(Number(searchBudgetMs) || CROSS_SEARCH_TOTAL_MS, remaining));
+  const searchDeadline = now + budget;
+  const { signal: searchSignal, cleanup } = makeSearchSignal(signal, budget);
+  const results = [];
+  try {
+    await runPool(platforms, maxConcurrency, async (platform) => {
+      const adapter = adapters[platform];
+      try {
+        if (searchSignal && searchSignal.aborted) {
+          results.push({ platform, ok: false, items: [], reason: 'aborted' });
+          return;
+        }
+        const items = await raceWithSignal(Promise.resolve().then(() => adapter.searchByMeta({
+          title: meta.title || meta.name || '',
+          artist: meta.artist || meta.singer || '',
+          duration: Number(meta.duration ?? meta.interval ?? 0) || 0,
+        }, { deadline: searchDeadline, signal: searchSignal })), searchSignal);
+        const list = Array.isArray(items) ? items : [];
+        if (!list.length) {
+          results.push({ platform, ok: false, items: [], reason: 'empty' });
+          return;
+        }
+        const picked = pickUniqueStrictMatch(meta, list);
+        if (!picked.ok) {
+          results.push({ platform, ok: false, items: list, reason: picked.reason });
+          return;
+        }
+        results.push({ platform, ok: true, items: list, match: picked });
+      } catch (err) {
+        const aborted = err && err.name === 'AbortError' || (searchSignal && searchSignal.aborted);
+        results.push({ platform, ok: false, items: [], reason: aborted ? 'aborted' : String(err && err.message || err).slice(0, 120) });
+      }
+    });
+  } finally {
+    cleanup();
+  }
+  const matches = results
+    .filter((item) => item && item.ok && item.match)
+    .map((item) => ({
+      platform: item.platform,
+      candidate: item.match.candidate,
+      score: item.match.score,
+      durationDiff: item.match.durationDiff,
+    }))
+    .sort((a, b) => {
+      const ai = CROSS_PLATFORM_PRIORITY.indexOf(a.platform);
+      const bi = CROSS_PLATFORM_PRIORITY.indexOf(b.platform);
+      return (ai < 0 ? 99 : ai) - (bi < 0 ? 99 : bi);
+    });
+  const failures = results.filter((item) => item && !item.ok).map((item) => ({
+    platform: item.platform, reason: item.reason || 'failed', items: item.items || [],
+  }));
+  return { matches, failures, platforms, budget };
+}
+
+function clipLog(value, max = 80) {
+  const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+  if (text.length <= max) return text;
+  return text.slice(0, Math.max(1, max - 1)) + '…';
+}
+
+export async function resolveCrossSourceFallback({
+  meta, originalPlatform, scriptPlatforms, deadline, signal,
+  adapters = DEFAULT_ADAPTERS, tryPlatform, scriptName = '',
+  log = (message) => { try { console.warn(message); } catch (_) { /* ignore */ } },
+  searchBudgetMs = CROSS_SEARCH_TOTAL_MS, reason: nativeReason = '',
+} = {}) {
+  const original = String(originalPlatform || '').toLowerCase();
+  const candidates = candidatePlatformsFor(scriptPlatforms, original, adapters);
+  if (!candidates.length) {
+    return { ok: false, skipped: true, reason: 'no_candidate_platforms', matches: [], attempted: [], failures: [] };
+  }
+  if (!hasCrossFallbackBudget(deadline)) {
+    log('[luoxue] 跨平台兜底跳过：剩余预算不足（<' + CROSS_FALLBACK_MIN_REMAINING_MS + 'ms），原平台=' + original + '《' +
+      clipLog(meta?.title || meta?.name || '', 30) + '》');
+    return { ok: false, skipped: true, reason: 'budget', matches: [], attempted: [], failures: [] };
+  }
+  const remaining = Number.isFinite(deadline) ? Math.max(0, deadline - Date.now()) : CROSS_SEARCH_TOTAL_MS;
+  const budget = Math.max(CROSS_SEARCH_MIN_MS, Math.min(Number(searchBudgetMs) || CROSS_SEARCH_TOTAL_MS, remaining - CROSS_SCRIPT_MIN_MS));
+  const search = await searchCrossSourceMatches({
+    meta, originalPlatform: original, scriptPlatforms, deadline, signal, adapters, searchBudgetMs: budget,
+  });
+  const matchText = search.matches.length
+    ? search.matches.map((item) => item.platform + '=' + item.candidate.id + '(差' + item.durationDiff.toFixed(1) + 's)').join(', ')
+    : '无';
+  const failureText = search.failures.length
+    ? '；未命中/不可用：' + search.failures.map((item) => item.platform + '=' + item.reason).join(', ')
+    : '';
+  log('[luoxue] 跨平台兜底：' + platformLabel(original) + '《' + clipLog(meta?.title || meta?.name || '', 30) + '》原生失败' +
+    (nativeReason ? '（' + clipLog(nativeReason, 60) + '）' : '') + ' → 候选匹配：' + matchText + failureText);
+  const attempted = [];
+  const failures = [...search.failures];
+  for (const item of search.matches) {
+    const left = Number.isFinite(deadline) ? deadline - Date.now() : Infinity;
+    if (Number.isFinite(deadline) && left < 700) {
+      failures.push({ platform: item.platform, reason: 'budget' });
+      log('[luoxue] 跨平台兜底：预算剩余不足（' + Math.round(Math.max(0, left)) + 'ms），停止继续尝试平台');
+      break;
+    }
+    const adapter = adapters[item.platform];
+    if (!adapter || typeof tryPlatform !== 'function') continue;
+    const info = adapter.buildMusicInfo(item.candidate, meta || {});
+    let outcome;
+    let failure = '';
+    try {
+      outcome = await tryPlatform(item.platform, info, { match: item, deadline, signal });
+    } catch (err) {
+      failure = String(err && err.message || err || 'failed').slice(0, 160);
+    }
+    const hit = outcome && outcome.hit ? outcome.hit : (outcome && outcome.url ? outcome : null);
+    if (hit && typeof hit.url === 'string' && /^https?:\/\//i.test(hit.url)) {
+      attempted.push({ platform: item.platform, ok: true, id: item.candidate.id });
+      log('[luoxue] 跨平台兜底：用「' + (scriptName || '音源') + '」' + item.platform + ' 取址成功（' +
+        platformLabel(item.platform) + ' id=' + item.candidate.id + '，差 ' + item.durationDiff.toFixed(1) + 's）');
+      return {
+        ok: true,
+        via: item.platform,
+        platform: item.platform,
+        candidate: item.candidate,
+        match: item,
+        musicInfo: info,
+        hit,
+        matches: search.matches,
+        attempted,
+        failures,
+      };
+    }
+    if (outcome && outcome.ok === false && outcome.reason) failure = String(outcome.reason).slice(0, 160);
+    attempted.push({ platform: item.platform, ok: false, id: item.candidate.id, reason: failure || 'failed' });
+    failures.push({ platform: item.platform, reason: failure || 'failed' });
+  }
+  log('[luoxue] 跨平台兜底失败：' + platformLabel(original) + '《' + clipLog(meta?.title || meta?.name || '', 30) +
+    '》尝试平台 ' + (attempted.length ? attempted.map((item) => item.platform + (item.ok ? '=ok' : '=' + (item.reason || 'failed'))).join(', ') : '无') +
+    (Number.isFinite(deadline) ? '，预算剩余 ' + Math.round(Math.max(0, deadline - Date.now())) + 'ms' : ''));
+  return {
+    ok: false, reason: 'all_failed', matches: search.matches, attempted, failures,
+  };
+}

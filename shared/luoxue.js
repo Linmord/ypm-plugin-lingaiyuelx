@@ -16,6 +16,11 @@ import { createBackendManager, formatFailureTraceSummary } from './lx-backends.j
 import { cleanErrorText } from './error-text.js';
 import { sourceHitQualityText } from './quality-labels.js';
 import {
+  computeNativePhaseDeadline, hasCrossFallbackBudget, isCrossPlatformSupported,
+  platformLabel as crossPlatformLabel, resolveCrossSourceFallback, scriptPlatformsFor,
+  CROSS_FALLBACK_RESERVE_MS,
+} from './lx-cross-source.js';
+import {
   currentNoticeMode, noticeSeen, clearPendingNotice, deferNotice, showLiveNotice, sameNoticeTrack,
 } from './notice.js';
 import {
@@ -2098,7 +2103,9 @@ async function notifySourceHit(name, source, notice, qualityInfo = null) {
   try {
     const mode = currentNoticeMode();
     if (mode === 'off') return;
-    const qualityText = sourceHitQualityText(source, qualityInfo);
+    const qualitySource = qualityInfo && qualityInfo.sourcePlatform ? qualityInfo.sourcePlatform : source;
+    let qualityText = sourceHitQualityText(qualitySource, qualityInfo);
+    if (qualityInfo && qualityInfo.crossSource) qualityText = '跨平台兜底·' + qualityText;
     let text = t('来自{name}:{quality}', {
       name: clipText(name, 24),
       quality: clipText(qualityText, 56),
@@ -2294,7 +2301,7 @@ function applyHealthCell(entry, platform, quality, cell) {
   }
 }
 
-function recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, elapsedMs, musicInfo) {
+function recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, elapsedMs, musicInfo, extra = {}) {
   if (isConsoleRuntime() || !probe || !probe.ok) return;
   const tier = satisfies
     ? normalizeCoreQuality(targetQuality)
@@ -2323,6 +2330,15 @@ function recordPlaybackSuccess(script, source, targetQuality, pickedType, probe,
       testSong: String((musicInfo && (musicInfo.name || musicInfo.title)) || ''),
       testMode: 'playback',
       attempts: [],
+      ...(extra && typeof extra === 'object' ? {
+        ...(extra.via ? { via: String(extra.via) } : {}),
+        ...(extra.crossSource === true ? { crossSource: true } : {}),
+        ...(extra.nativeFailed === true ? { nativeFailed: true } : {}),
+        ...(extra.sourcePlatform ? { sourcePlatform: String(extra.sourcePlatform) } : {}),
+        ...(extra.matchedPlatformId ? { matchedPlatformId: String(extra.matchedPlatformId) } : {}),
+        ...(extra.matched ? { matched: extra.matched } : {}),
+        ...(extra.nativeError ? { nativeError: String(extra.nativeError).slice(0, 200) } : {}),
+      } : {}),
     });
   } catch (_) { /* 播放学习失败不影响播放 */ }
 }
@@ -2695,41 +2711,130 @@ export async function getLoadedSources() {
         if (entry.blockedBy && entry.blockedBy.length > 0) {
           return Promise.reject(new Error('内嵌子源「' + entry.blockedBy.join('、') + '」已禁用，已自动跳过'));
         }
-        const types = pickQualityCandidates(entry.qualities?.[source], requestedQuality);
-        const candidates = types.length ? types : [requestedQuality];
-        let latestTrace = null;
-        const requestOptions = { ...(options || {}) };
-        const originalOnTrace = typeof requestOptions.onTrace === 'function' ? requestOptions.onTrace : null;
-        requestOptions.onTrace = (attempts) => {
-          latestTrace = Array.isArray(attempts) ? attempts : [];
-          if (originalOnTrace) {
-            try { originalOnTrace(latestTrace); } catch (_) { /* ignore */ }
-          }
+        const baseOptions = { ...(options || {}) };
+        const originalOnTrace = typeof baseOptions.onTrace === 'function' ? baseOptions.onTrace : null;
+        delete baseOptions.onTrace;
+        const crossRequested = baseOptions.crossPlatformFallback === true;
+        delete baseOptions.crossPlatformFallback;
+
+        const runTypes = (src, info, reqOptions, emitTrace) => {
+          const types = pickQualityCandidates(entry.qualities?.[src], requestedQuality);
+          const candidates = types.length ? types : [requestedQuality];
+          let latestTrace = null;
+          const handlerOptions = { ...reqOptions };
+          handlerOptions.onTrace = (attempts) => {
+            latestTrace = Array.isArray(attempts) ? attempts : [];
+            if (emitTrace) {
+              try { emitTrace(latestTrace); } catch (_) { /* ignore */ }
+            }
+          };
+          const tryType = (index) => {
+            const type = candidates[index];
+            latestTrace = null;
+            return Promise.resolve()
+              .then(() => entry.handler({
+                action: 'musicUrl',
+                source: src,
+                info: { type, musicInfo: info },
+              }, handlerOptions))
+              .then((rawUrl) => {
+                const url = unwrapMaskedUrl(rawUrl);
+                const valid = typeof url === 'string' && /^https?:\/\//i.test(url);
+                if (!valid && index + 1 < candidates.length) return tryType(index + 1);
+                return {
+                  url,
+                  type: effectiveSourceType(type, url),
+                  valid,
+                  ...(latestTrace ? { backendTrace: latestTrace } : {}),
+                };
+              }, (err) => {
+                if (index + 1 < candidates.length) return tryType(index + 1);
+                throw err;
+              });
+          };
+          return tryType(0);
         };
-        const tryType = (index) => {
-          const type = candidates[index];
-          latestTrace = null;
-          return Promise.resolve()
-            .then(() => entry.handler({
-              action: 'musicUrl',
-              source,
-              info: { type, musicInfo },
-            }, requestOptions))
-            .then((rawUrl) => {
-              const url = unwrapMaskedUrl(rawUrl);
-              const valid = typeof url === 'string' && /^https?:\/\//i.test(url);
-              if (!valid && index + 1 < candidates.length) return tryType(index + 1);
-              return {
-                url,
-                type: effectiveSourceType(type, url),
-                ...(latestTrace ? { backendTrace: latestTrace } : {}),
-              };
-            }, (err) => {
-              if (index + 1 < candidates.length) return tryType(index + 1);
-              throw err;
+        const strip = (hit) => {
+          if (!hit || typeof hit !== 'object') return hit;
+          const { valid, ...rest } = hit;
+          return rest;
+        };
+        return (async () => {
+          const nativeTraces = [];
+          let nativeHit = null;
+          let nativeErr = null;
+          try {
+            nativeHit = await runTypes(source, musicInfo, baseOptions, (trace) => {
+              nativeTraces.push(...(Array.isArray(trace) ? trace : []));
+              if (originalOnTrace) {
+                try { originalOnTrace(trace); } catch (_) { /* ignore */ }
+              }
             });
-        };
-        return tryType(0);
+          } catch (err) { nativeErr = err; }
+          if (nativeHit && nativeHit.valid !== false) return strip(nativeHit);
+          if (!crossRequested) {
+            if (nativeErr) throw nativeErr;
+            return strip(nativeHit);
+          }
+
+          const nativeError = cleanErrorText(nativeErr) || '音源没有返回有效播放地址';
+          const combinedTraces = [...nativeTraces];
+          const meta = {
+            title: musicInfo.title || musicInfo.name || '',
+            artist: musicInfo.artist || musicInfo.singer || '',
+            duration: Number(musicInfo.duration ?? musicInfo.interval) || 0,
+          };
+          const fallbackDeadline = Number.isFinite(Number(baseOptions.deadline)) ? Number(baseOptions.deadline) : Date.now() + 8000;
+          const fallbackResult = await resolveCrossSourceFallback({
+            meta, originalPlatform: source, scriptPlatforms: scriptPlatformsFor(entry),
+            deadline: fallbackDeadline, signal: baseOptions.signal || null,
+            scriptName: entry.name, reason: nativeError,
+            tryPlatform: async (platform, platformInfo) => {
+              try {
+                const res = await runTypes(platform, platformInfo, {
+                  ...baseOptions, deadline: fallbackDeadline, crossPlatformFallback: false,
+                }, (trace) => {
+                  for (const item of Array.isArray(trace) ? trace : []) {
+                    combinedTraces.push({ ...item, phase: item.phase || 'cross-source', crossSource: true, via: platform, sourcePlatform: platform });
+                  }
+                });
+                if (res && res.valid !== false && typeof res.url === 'string' && /^https?:\/\//i.test(res.url)) return { ok: true, hit: strip(res) };
+                return { ok: false, reason: '音源没有返回有效播放地址' };
+              } catch (err) {
+                return { ok: false, reason: cleanErrorText(err) || String(err && err.message || err) };
+              }
+            },
+          });
+          if (originalOnTrace) {
+            try { originalOnTrace(combinedTraces.slice()); } catch (_) { /* ignore */ }
+          }
+          if (fallbackResult && fallbackResult.ok && fallbackResult.hit) {
+            const hit = fallbackResult.hit;
+            const matched = fallbackResult.match || {};
+            const candidate = matched.candidate || {};
+            return {
+              ...hit,
+              backendTrace: combinedTraces,
+              via: fallbackResult.via,
+              sourcePlatform: fallbackResult.via,
+              crossSource: true,
+              nativeFailed: true,
+              matchedPlatformId: String(candidate.id || ''),
+              matched: {
+                platform: fallbackResult.via,
+                id: String(candidate.id || ''),
+                title: candidate.title || '',
+                artist: candidate.artist || '',
+                duration: Number(candidate.duration) || 0,
+                durationDiff: Number(matched.durationDiff) || 0,
+                score: Number(matched.score) || 0,
+              },
+              nativeError,
+            };
+          }
+          if (nativeErr) throw nativeErr;
+          return strip(nativeHit);
+        })();
       },
     };
   });
@@ -2887,7 +2992,7 @@ export function getSourceBackendAllowlist(nameOrObj) {
  * 自动模式：自动档按三档全通组（无损）→ 两档全通组（320k）→ 128k 组逐级尝试；
  * 固定档只走对应档位的可用音源，不降级。运行期失败只写日志并继续，不改 health.json。
  */
-async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best', musicInfo, notice = null, officialError = '', startedAt = 0, deadline: globalDeadline, live = null, suppressFailureNotice = false, retryBypass = false, suppressHitNotice = false, onFailure = null }) {
+async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best', musicInfo, notice = null, officialError = '', startedAt = 0, deadline: globalDeadline, live = null, suppressFailureNotice = false, retryBypass = false, suppressHitNotice = false, onFailure = null, crossPlatformFallback = false }) {
   const playerRuntime = !isConsoleRuntime();
   const liveContext = typeof live === 'boolean' ? live : (notice ? await noticeIsLive(notice) : true);
   const notifyFailure = async (reason) => {
@@ -2899,8 +3004,15 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     await notifyFinalFailure(notice, reason);
   };
   const resolveStartedAt = startedAt || Date.now();
-  let deadline = Number.isFinite(globalDeadline) ? globalDeadline : resolveStartedAt + (playerRuntime ? PLAYER_RESOLVE_BUDGET : RESOLVE_BUDGET);
-  resolveActiveUntil = deadline;
+  const overallDeadline = Number.isFinite(globalDeadline) ? globalDeadline : resolveStartedAt + (playerRuntime ? PLAYER_RESOLVE_BUDGET : RESOLVE_BUDGET);
+  const fallbackEnabled = crossPlatformFallback === true && isCrossPlatformSupported(source);
+  const nativeDeadline = fallbackEnabled
+    ? computeNativePhaseDeadline({ deadline: overallDeadline, startedAt: resolveStartedAt })
+    : overallDeadline;
+  let deadline = nativeDeadline;
+  resolveActiveUntil = overallDeadline;
+  let fallbackUsed = false;
+  let lastTriedScript = null;
   const expectedSec = Number(musicInfo && (musicInfo.duration || musicInfo.interval)) || 0;
   const health = readHealth();
   const routeTier = normalizeCoreQuality(quality) || 'flac';
@@ -2914,23 +3026,31 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   const tierOrder = ['flac', '320k', '128k'];
 
   const finishResolve = async (hit, note = '') => {
+    const crossNote = hit && hit.crossSource ? '跨平台兜底（' + crossPlatformLabel(hit.via || hit.sourcePlatform) + '）' : '';
+    const notes = [note, crossNote].filter(Boolean).join(' · ');
     console.warn('[luoxue] 取址完成：使用「' + hit.from + '」(' + qualityLabel(hit.type) + ')' +
-      (note ? ' · ' + note : '') + '，总耗时 ' + (Date.now() - resolveStartedAt) + 'ms');
+      (notes ? ' · ' + notes : '') + '，总耗时 ' + (Date.now() - resolveStartedAt) + 'ms');
     if (!suppressHitNotice) {
-      await notifySourceHit(hit.from, source, notice, {
+      await notifySourceHit(hit.from, hit.sourcePlatform || source, notice, {
         actual: hit.type,
         sampleRate: hit.sampleRate,
         bitsPerSample: hit.bitsPerSample,
         avgKbps: hit.avgKbps,
+        ...(hit.crossSource ? { crossSource: true, sourcePlatform: hit.sourcePlatform || hit.via || '' } : {}),
       });
     }
     return hit;
   };
 
-  const attemptOne = async (entry, targetQuality, phaseNote = '', options = {}) => {
+  const attemptOne = async (entry, targetQuality, phaseNote = '', options = {}, context = {}) => {
     const { script } = entry;
+    const effectiveSource = context.source || source;
+    const effectiveInfo = context.musicInfo || musicInfo;
+    const crossMeta = context.crossMeta || null;
+    const expectedSecAttempt = Number(effectiveInfo && (effectiveInfo.duration || effectiveInfo.interval)) || expectedSec;
+    if (!context.crossSource) lastTriedScript = script;
     const pickedType = entry.type;
-    const sig = script.name + '\u0000' + pickedType;
+    const sig = script.name + '\u0000' + effectiveSource + '\u0000' + pickedType;
     if (tried.has(sig)) return { status: 'duplicate' };
     const remaining = deadline - Date.now();
     if (remaining < 1000) return { status: 'budget' };
@@ -2949,7 +3069,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     const qNote = pickedType && pickedType !== targetQuality
       ? '请求 ' + reqLabel + ' → 取 ' + qualityLabel(pickedType)
       : reqLabel;
-    console.warn('[luoxue] 顺序尝试「' + script.name + '」(' + source + ' · ' + qNote +
+    console.warn('[luoxue] 顺序尝试「' + script.name + '」(' + effectiveSource + ' · ' + qNote +
       (phaseNote ? ' · ' + phaseNote : '') + ')');
     let url;
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -2958,14 +3078,15 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
         live: liveContext,
         prefetch: !liveContext,
         ...(retryBypass || options.retryBypass ? { retryBypass: true } : {}),
+        ...(crossMeta ? { crossPlatformFallback: false } : {}),
         ...(controller ? { signal: controller.signal } : {}),
         onTrace: (attempts) => { latestTrace = Array.isArray(attempts) ? attempts : null; },
       };
       url = await withTimeout(
         Promise.resolve().then(() => script.handler({
           action: 'musicUrl',
-          source,
-          info: { type: pickedType, musicInfo },
+          source: effectiveSource,
+          info: { type: pickedType, musicInfo: effectiveInfo },
         }, handlerOptions)),
         Math.min(TIMEOUT, remaining),
       );
@@ -2975,33 +3096,33 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
         try { controller.abort(e); } catch (_) { /* 已放弃 */ }
       }
       lastErrorText = message;
-      console.warn('[luoxue] 「' + script.name + '」(' + source + ' ' + reqLabel + ') 取址失败（耗时 ' + elapsedMs() + '）: ' + message);
-      logFailureSummary(script.name + ' · ' + source + ' ' + reqLabel);
+      console.warn('[luoxue] 「' + script.name + '」(' + effectiveSource + ' ' + reqLabel + ') 取址失败（耗时 ' + elapsedMs() + '）: ' + message);
+      logFailureSummary(script.name + ' · ' + effectiveSource + ' ' + reqLabel);
       return { status: 'failed' };
     }
     if (typeof url === 'string') url = unwrapMaskedUrl(url);
     if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
       lastErrorText = '未返回播放地址';
-      console.warn('[luoxue] 「' + script.name + '」(' + source + ' ' + reqLabel + ') 未返回地址（耗时 ' + elapsedMs() + '）');
-      logFailureSummary(script.name + ' · ' + source + ' ' + reqLabel);
+      console.warn('[luoxue] 「' + script.name + '」(' + effectiveSource + ' ' + reqLabel + ') 未返回地址（耗时 ' + elapsedMs() + '）');
+      logFailureSummary(script.name + ' · ' + effectiveSource + ' ' + reqLabel);
       return { status: 'failed' };
     }
     const left = deadline - Date.now();
     if (left < 800) {
       lastErrorText = '取址超时';
-      console.warn('[luoxue] 「' + script.name + '」(' + source + ' ' + reqLabel + ') 总预算不足，跳过试播（耗时 ' + elapsedMs() + '）');
+      console.warn('[luoxue] 「' + script.name + '」(' + effectiveSource + ' ' + reqLabel + ') 总预算不足，跳过试播（耗时 ' + elapsedMs() + '）');
       return { status: 'failed' };
     }
     const probe = await probePlaybackUrl(url, Math.min(PREFLIGHT_TIMEOUT, left), {
-      durationSec: expectedSec,
+      durationSec: expectedSecAttempt,
       quality: targetQuality,
       claimedType: pickedType,
     });
     if (!probe.ok) {
       lastErrorText = probe.error;
-      console.warn('[luoxue] 「' + script.name + '」(' + source + ' ' + reqLabel + ') 返回的播放地址不可用（耗时 ' + elapsedMs() + '）: ' +
+      console.warn('[luoxue] 「' + script.name + '」(' + effectiveSource + ' ' + reqLabel + ') 返回的播放地址不可用（耗时 ' + elapsedMs() + '）: ' +
         probe.error + '，尝试下一个音源');
-      logFailureSummary(script.name + ' · ' + source + ' ' + reqLabel);
+      logFailureSummary(script.name + ' · ' + effectiveSource + ' ' + reqLabel);
       return { status: 'failed' };
     }
     const actualType = probe.actualType || effectiveSourceType(pickedType, url) || pickedType;
@@ -3009,17 +3130,36 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     const targetRank = qualityRank(targetQuality);
     const satisfies = probe.qualitySatisfied !== false &&
       (targetRank < 0 || (actualRank >= 0 && actualRank >= targetRank));
+    const compactMatched = crossMeta ? {
+      platform: effectiveSource,
+      id: String(crossMeta.id || ''),
+      title: String(crossMeta.title || ''),
+      artist: String(crossMeta.artist || ''),
+      duration: Number(crossMeta.duration) || 0,
+      durationDiff: Number(crossMeta.durationDiff) || 0,
+      score: Number(crossMeta.score) || 0,
+    } : null;
+    const crossExtra = crossMeta ? {
+      via: effectiveSource,
+      crossSource: true,
+      nativeFailed: true,
+      sourcePlatform: effectiveSource,
+      matchedPlatformId: String(crossMeta.id || ''),
+      matched: compactMatched,
+      nativeError: String(crossMeta.nativeError || ''),
+    } : {};
     const hit = {
       url, from: script.name, source, type: actualType,
       sampleRate: Number(probe.sampleRate) || 0,
       bitsPerSample: Number(probe.bitsPerSample) || 0,
       avgKbps: Number(probe.avgKbps) || 0,
+      ...(crossMeta ? crossExtra : {}),
     };
     const actualLabel = probe.actualLabel || qualityLabel(actualType);
     if (satisfies || options.acceptBelow) {
-      recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, Date.now() - startedAt, musicInfo);
-      console.warn('[luoxue] 「' + script.name + '」命中 ' + source + ': ' +
-        (musicInfo.name || '') + ' (id=' + (musicInfo.id || '') + ')' +
+      recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, Date.now() - startedAt, musicInfo, crossExtra);
+      console.warn('[luoxue] 「' + script.name + '」命中 ' + effectiveSource + ': ' +
+        (effectiveInfo.name || '') + ' (id=' + (effectiveInfo.id || '') + ')' +
         '（耗时 ' + elapsedMs() + '，实测 ' + actualLabel +
         (probe.audioSeconds > 0 ? '，音频 ' + Math.round(probe.audioSeconds) + 's' : '') +
         (satisfies ? '' : '，自动音质接受该实际档位') + '）');
@@ -3027,8 +3167,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     }
     const note = probe.qualityReason || actualLabel;
     lastErrorText = note || reqLabel;
-    recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, Date.now() - startedAt, musicInfo);
-    console.warn('[luoxue] 「' + script.name + '」(' + source + ') 可播但未达 ' + reqLabel + '：' + note +
+    recordPlaybackSuccess(script, source, targetQuality, pickedType, probe, actualType, satisfies, Date.now() - startedAt, musicInfo, crossExtra);
+    console.warn('[luoxue] 「' + script.name + '」(' + effectiveSource + ') 可播但未达 ' + reqLabel + '：' + note +
       '（耗时 ' + elapsedMs() + '），继续下一个音源');
     return { status: 'below' };
   };
@@ -3038,12 +3178,79 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     let lastResult = { status: 'failed' };
     for (const type of types) {
       if (deadline - Date.now() < 1000) return { status: 'budget' };
-      if (tried.has(entry.script.name + '\u0000' + type)) continue;
+      if (tried.has(entry.script.name + '\u0000' + source + '\u0000' + type)) continue;
       const result = await attemptOne({ ...entry, type }, targetQuality, phaseNote, options);
       lastResult = result;
       if (result.status === 'hit' || result.status === 'budget') return result;
     }
     return lastResult;
+  };
+
+  const runCrossFallback = async (script, nativeReason = '') => {
+    if (!fallbackEnabled || fallbackUsed || !script) return null;
+    fallbackUsed = true;
+    const nativeError = cleanErrorText(nativeReason) || String(nativeReason || '');
+    deadline = overallDeadline;
+    const scriptPlatforms = scriptPlatformsFor(script);
+    const meta = {
+      title: musicInfo.title || musicInfo.name || '',
+      artist: musicInfo.artist || musicInfo.singer || '',
+      duration: Number(musicInfo.duration ?? musicInfo.interval) || 0,
+    };
+    const buildSteps = (platform) => {
+      const supported = Array.isArray(script.qualities?.[platform]) ? script.qualities[platform] : [];
+      if (autoMode) {
+        let steps = tierOrder
+          .filter((tier) => !supported.length || supported.some((value) => normalizeCoreQuality(value) === tier))
+          .flatMap((tier) => {
+            const types = pickQualityCandidates(supported, tier, { strictLossless: true });
+            return (types.length ? types : [tier]).map((type) => ({ tier, type }));
+          });
+        if (!steps.length) steps = [{ tier: requested, type: requested }];
+        return steps;
+      }
+      const types = pickQualityCandidates(supported, requested, { strictLossless: true });
+      return (types.length ? types : [requested]).map((type) => ({ tier: requested, type }));
+    };
+    const result = await resolveCrossSourceFallback({
+      meta, originalPlatform: source, scriptPlatforms, deadline: overallDeadline,
+      scriptName: script.name, reason: nativeError,
+      tryPlatform: async (platform, platformInfo, opts) => {
+        const steps = buildSteps(platform);
+        let lastFailure = '';
+        const matched = opts && opts.match ? opts.match : {};
+        const candidate = matched.candidate || {};
+        for (const step of steps) {
+          if (deadline - Date.now() < 700) { lastFailure = '取址超时'; break; }
+          const res = await attemptOne(
+            { script, type: step.type }, step.tier,
+            '跨平台兜底·' + crossPlatformLabel(platform),
+            { acceptBelow: autoMode },
+            {
+              source: platform, musicInfo: platformInfo, crossSource: true,
+              crossMeta: {
+                id: candidate.id || '', title: candidate.title || '', artist: candidate.artist || '',
+                duration: Number(candidate.duration) || 0,
+                durationDiff: Number(matched.durationDiff) || 0,
+                score: Number(matched.score) || 0,
+                nativeError: nativeError.slice(0, 200),
+              },
+            },
+          );
+          if (res.status === 'hit') return { ok: true, hit: res.hit };
+          if (res.status === 'budget') { lastFailure = '取址超时'; break; }
+          lastFailure = lastErrorText || lastFailure || '取址失败';
+        }
+        return { ok: false, reason: lastFailure || '取址失败' };
+      },
+    });
+    if (result.ok && result.hit) {
+      result.hit.via = result.hit.via || result.via;
+      result.hit.sourcePlatform = result.hit.sourcePlatform || result.via;
+      return finishResolve(result.hit, '');
+    }
+    lastErrorText = nativeError;
+    return null;
   };
 
   const selection = readSourceSelection();
@@ -3079,7 +3286,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     }
     const planTiers = [...new Set(attempts.map((step) => step.tier))];
     if (autoMode && !playerRuntime) {
-      deadline = Math.max(deadline, Date.now() + Math.max(1, planTiers.length) * TIMEOUT);
+      const extended = Math.max(deadline, Date.now() + Math.max(1, planTiers.length) * TIMEOUT);
+      deadline = fallbackEnabled ? Math.min(overallDeadline, extended) : extended;
     }
     const planLabel = autoMode
       ? '自动音质依次尝试 ' + planTiers.map((tier) => qualityLabel(tier)).join(' → ')
@@ -3107,6 +3315,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
         break;
       }
     }
+    const crossHit = await runCrossFallback(script, lastErrorText);
+    if (crossHit) return crossHit;
     console.warn('[luoxue] 指定音源取址失败：尝试 ' + attempted + ' 次' +
       (lastAttempted ? '，最后一档 ' + lastAttempted : '') + '，耗时 ' +
       (Date.now() - resolveStartedAt) + 'ms' + (lastErrorText ? '，原因：' + lastErrorText : ''));
@@ -3195,6 +3405,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
         lastErrorText = '自动模式不可用：没有支持该平台的音源';
       }
     }
+    const crossHit = await runCrossFallback(lastTriedScript, lastErrorText);
+    if (crossHit) return crossHit;
     console.warn('[luoxue] 自动回落全部失败：尝试 ' + attempted + ' 个，三档全通组 ' + groups[0].entries.length +
       ' 个，两档全通组 ' + groups[1].entries.length + ' 个，128k 路由组 ' + groups[2].entries.length +
       ' 个，耗时 ' + (Date.now() - resolveStartedAt) + 'ms');
@@ -3246,6 +3458,8 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
       if (!lastErrorText) lastErrorText = '固定档位无可用路由，已按顺序尝试全部音源仍未达标';
     }
   }
+  const crossHit = await runCrossFallback(lastTriedScript, lastErrorText);
+  if (crossHit) return crossHit;
   console.warn('[luoxue] 路由表取址全部失败：尝试 ' + attempted + ' 个，路由表跳过 ' + skipped + ' 个，耗时 ' +
     (Date.now() - resolveStartedAt) + 'ms（固定档位 ' + qualityLabel(requested) + '，不降级）');
   await notifyFailure( lastErrorText || officialError);
@@ -3408,7 +3622,8 @@ async function runAutoCheckJob({ entry, platform, quality }) {
   console.warn('[luoxue][auto] 开始检查「' + entry.name + '」(' + platform + ' ' + qualityLabel(quality) + ')');
   const candidates = pickQualityCandidates(entry.qualities && entry.qualities[platform], quality);
   const types = candidates.length ? candidates : [quality];
-  const overallDeadline = startedAt + TIMEOUT + PREFLIGHT_TIMEOUT;
+  const nativeDeadline = startedAt + TIMEOUT + PREFLIGHT_TIMEOUT;
+  const overallDeadline = nativeDeadline + CROSS_FALLBACK_RESERVE_MS;
   const failCell = (pickedType, state, reason, extra = {}) => ({
     ok: false,
     usable: false,
@@ -3432,97 +3647,170 @@ async function runAutoCheckJob({ entry, platform, quality }) {
     if (item.confirmed) return 1;
     return 0;
   };
+  const invokeHandler = async (sourcePlatform, info, pickedType, budgetDeadline, extraOptions = {}) => {
+    const left = budgetDeadline - Date.now();
+    if (left < 100) return { error: '检查超时', timedOut: true };
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    try {
+      const rawUrl = await withTimeout(
+        Promise.resolve().then(() => entry.handler({
+          action: 'musicUrl',
+          source: sourcePlatform,
+          info: { type: pickedType, musicInfo: info },
+        }, { ...(controller ? { signal: controller.signal } : {}), ...extraOptions })),
+        Math.min(TIMEOUT, Math.max(100, left)),
+      );
+      const url = unwrapMaskedUrl(rawUrl);
+      if (typeof url !== 'string' || !/^https?:\/\//.test(url)) return { error: '未返回播放地址' };
+      return { url };
+    } catch (e) {
+      const message = cleanErrorText(e);
+      const timedOut = /超时|timeout|timed out/i.test(message);
+      if (controller && timedOut) {
+        try { controller.abort(e); } catch (_) { /* 已放弃 */ }
+      }
+      return { error: message, timedOut };
+    }
+  };
+  const evaluateUrl = async (url, pickedType, budgetDeadline) => {
+    const probeLeft = budgetDeadline - Date.now();
+    const probe = await probePlaybackUrl(url, Math.min(PREFLIGHT_TIMEOUT, Math.max(100, probeLeft)), {
+      durationSec: sample.info.duration,
+      quality,
+      claimedType: pickedType,
+    });
+    if (!probe.ok) {
+      return failCell(pickedType, probe.trial ? 'incapable' : 'unverified', probe.error || '播放地址不可用', {
+        httpStatus: probe.httpStatus || 0,
+        contentType: probe.contentType || '',
+        host: probe.host || '',
+      });
+    }
+    const actualType = probe.actualType || effectiveSourceType(pickedType, url) || pickedType;
+    const actualRank = qualityRank(actualType);
+    const targetRank = qualityRank(quality);
+    const satisfies = probe.qualitySatisfied !== false &&
+      (targetRank < 0 || (actualRank >= 0 && actualRank >= targetRank));
+    const common = {
+      requestedQuality: quality,
+      pickedQuality: pickedType,
+      actualType,
+      actualLabel: probe.actualLabel || '',
+      quality: actualType,
+      confirmed: actualRank >= 0,
+      httpStatus: probe.httpStatus || 0,
+      contentType: probe.contentType || '',
+      host: probe.host || '',
+      ...(probe.totalBytes > 0 ? { totalBytes: probe.totalBytes } : {}),
+      ...(probe.audioSeconds > 0 ? { audioSeconds: probe.audioSeconds } : {}),
+    };
+    return satisfies
+      ? { ok: true, usable: true, state: 'ok', status: 'ok', reason: '', error: '', ...common }
+      : {
+        ok: false,
+        usable: false,
+        state: 'incapable',
+        status: 'quality_mismatch',
+        reason: probe.qualityReason || ('实际为 ' + (probe.actualLabel || actualType) + '，低于请求的 ' + qualityLabel(quality)),
+        error: probe.qualityReason || '',
+        ...common,
+      };
+  };
   let cell = null;
   let lastPicked = types[0] || quality;
   for (let index = 0; index < types.length; index++) {
     const pickedType = types[index];
     lastPicked = pickedType;
-    const remaining = overallDeadline - Date.now();
+    const remaining = nativeDeadline - Date.now();
     if (index > 0 && remaining < 200) break;
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const got = await invokeHandler(platform, sample.info, pickedType, nativeDeadline);
     let attemptCell;
-    try {
-      const rawUrl = await withTimeout(
-        Promise.resolve().then(() => entry.handler({
-          action: 'musicUrl',
-          source: platform,
-          info: { type: pickedType, musicInfo: sample.info },
-        }, controller ? { signal: controller.signal } : undefined)),
-        Math.min(TIMEOUT, Math.max(100, remaining)),
-      );
-      const url = unwrapMaskedUrl(rawUrl);
-      if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
-        attemptCell = failCell(pickedType, 'unverified', '未返回播放地址');
-      } else {
-        const probeLeft = overallDeadline - Date.now();
-        const probe = await probePlaybackUrl(url, Math.min(PREFLIGHT_TIMEOUT, Math.max(100, probeLeft)), {
-          durationSec: sample.info.duration,
-          quality,
-          claimedType: pickedType,
-        });
-        if (probe.ok) {
-          const actualType = probe.actualType || effectiveSourceType(pickedType, url) || pickedType;
-          const actualRank = qualityRank(actualType);
-          const targetRank = qualityRank(quality);
-          const satisfies = probe.qualitySatisfied !== false &&
-            (targetRank < 0 || (actualRank >= 0 && actualRank >= targetRank));
-          const common = {
-            requestedQuality: quality,
-            pickedQuality: pickedType,
-            actualType,
-            actualLabel: probe.actualLabel || '',
-            quality: actualType,
-            confirmed: actualRank >= 0,
-            httpStatus: probe.httpStatus || 0,
-            contentType: probe.contentType || '',
-            host: probe.host || '',
-            ...(probe.totalBytes > 0 ? { totalBytes: probe.totalBytes } : {}),
-            ...(probe.audioSeconds > 0 ? { audioSeconds: probe.audioSeconds } : {}),
-          };
-          attemptCell = satisfies
-            ? { ok: true, usable: true, state: 'ok', status: 'ok', reason: '', error: '', ...common }
-            : {
-              ok: false,
-              usable: false,
-              state: 'incapable',
-              status: 'quality_mismatch',
-              reason: probe.qualityReason || ('实际为 ' + (probe.actualLabel || actualType) + '，低于请求的 ' + qualityLabel(quality)),
-              error: probe.qualityReason || '',
-              ...common,
-            };
-        } else {
-          attemptCell = failCell(pickedType, probe.trial ? 'incapable' : 'unverified', probe.error || '播放地址不可用', {
-            httpStatus: probe.httpStatus || 0,
-            contentType: probe.contentType || '',
-            host: probe.host || '',
-          });
-        }
-      }
-    } catch (e) {
-      const message = cleanErrorText(e);
-      if (controller && /超时|timeout|timed out/i.test(message)) {
-        try { controller.abort(e); } catch (_) { /* 已放弃 */ }
-      }
-      attemptCell = failCell(pickedType, /超时|timeout/i.test(message) ? 'timeout' : 'unverified', message);
+    if (got.error) {
+      attemptCell = failCell(pickedType, got.timedOut ? 'timeout' : 'unverified', got.error);
+    } else {
+      attemptCell = await evaluateUrl(got.url, pickedType, nativeDeadline);
     }
     if (!cell || cellScore(attemptCell) >= cellScore(cell)) cell = attemptCell;
     if (cell.ok) break;
   }
   if (!cell) cell = failCell(lastPicked, 'unverified', '检查超时');
-  cell.elapsedMs = Date.now() - startedAt;
-  cell.checkedAt = Date.now();
-  cell.testSong = sample.title;
-  cell.testMode = 'auto-player';
-  cell.attempts = [{
+  const nativeAttempt = {
     sample: sample.title,
     state: cell.state,
     actualType: cell.actualType || '',
     actualLabel: cell.actualLabel || '',
-    error: cell.ok ? '' : (cell.reason || ''),
-    elapsedMs: cell.elapsedMs,
-  }];
+    error: cell.ok ? '' : (cell.reason || cell.error || ''),
+    elapsedMs: Date.now() - startedAt,
+  };
+  let crossChosen = null;
+  if (!cell.ok) {
+    const nativeError = cell.reason || cell.error || '取址失败';
+    const fallbackResult = await resolveCrossSourceFallback({
+      meta: {
+        title: sample.info.title || sample.info.name || '',
+        artist: sample.info.artist || sample.info.singer || '',
+        duration: Number(sample.info.duration ?? sample.info.interval) || 0,
+      },
+      originalPlatform: platform,
+      scriptPlatforms: scriptPlatformsFor(entry),
+      deadline: overallDeadline,
+      scriptName: entry.name,
+      reason: nativeError,
+      tryPlatform: async (crossPlatform, platformInfo, opts) => {
+        const crossCandidates = pickQualityCandidates(entry.qualities?.[crossPlatform], quality);
+        const crossTypes = crossCandidates.length ? crossCandidates : [quality];
+        let lastFailure = '';
+        for (const pickedType of crossTypes) {
+          const left = overallDeadline - Date.now();
+          if (left < 700) { lastFailure = '取址超时'; break; }
+          const got = await invokeHandler(crossPlatform, platformInfo, pickedType, overallDeadline, { crossPlatformFallback: false });
+          if (got.error) { lastFailure = got.error; continue; }
+          const measured = await evaluateUrl(got.url, pickedType, overallDeadline);
+          if (measured.ok) {
+            const matched = opts && opts.match ? opts.match : {};
+            const candidate = matched.candidate || {};
+            const crossMeta = {
+              via: crossPlatform,
+              crossSource: true,
+              nativeFailed: true,
+              sourcePlatform: crossPlatform,
+              matchedPlatformId: String(candidate.id || ''),
+              matched: {
+                platform: crossPlatform, id: String(candidate.id || ''), title: candidate.title || '',
+                artist: candidate.artist || '', duration: Number(candidate.duration) || 0,
+                durationDiff: Number(matched.durationDiff) || 0, score: Number(matched.score) || 0,
+              },
+              nativeError: String(nativeError).slice(0, 200),
+            };
+            crossChosen = { cell: { ...measured, ...crossMeta }, platform: crossPlatform, pickedType, url: got.url };
+            return { ok: true, hit: { url: got.url, type: measured.actualType || pickedType } };
+          }
+          lastFailure = measured.reason || measured.error || '播放地址不可用';
+        }
+        return { ok: false, reason: lastFailure || '取址失败' };
+      },
+    });
+    if (fallbackResult && fallbackResult.ok && crossChosen) {
+      cell = crossChosen.cell;
+      cell.attempts = [
+        nativeAttempt,
+        {
+          sample: sample.title, state: cell.state, actualType: cell.actualType || '', actualLabel: cell.actualLabel || '',
+          error: '', via: crossChosen.platform, crossSource: true, nativeFailed: true,
+          sourcePlatform: crossChosen.platform, matchedPlatformId: cell.matchedPlatformId || '',
+          nativeError: cell.nativeError || '', elapsedMs: Date.now() - startedAt,
+        },
+      ];
+    }
+  }
+  if (!Array.isArray(cell.attempts)) cell.attempts = [nativeAttempt];
+  cell.elapsedMs = Date.now() - startedAt;
+  cell.checkedAt = Date.now();
+  cell.testSong = sample.title;
+  cell.testMode = 'auto-player';
   applyHealthCell(entry, platform, quality, cell);
   console.warn('[luoxue][auto] 检查「' + entry.name + '」(' + platform + ' ' + qualityLabel(quality) + '): ' + cell.state +
+    (cell.crossSource ? '（跨平台兜底 ' + crossPlatformLabel(cell.via) + '）' : '') +
     (cell.reason ? '，' + cell.reason : '') + '，耗时 ' + cell.elapsedMs + 'ms');
 }
 
@@ -3923,7 +4211,7 @@ function stableSongKey(musicInfo, fallback = {}) {
   return 'meta:' + parts.join('|');
 }
 
-function buildResolveFlightKey({ scripts, source, quality, mode, musicInfo, retryBypass }) {
+function buildResolveFlightKey({ scripts, source, quality, mode, musicInfo, retryBypass, crossPlatformFallback }) {
   const modeKey = normalizeQualityMode(mode) || 'auto_best';
   return [
     'id',
@@ -3932,6 +4220,7 @@ function buildResolveFlightKey({ scripts, source, quality, mode, musicInfo, retr
     normalizeFlightValue(quality),
     modeKey,
     retryBypass ? 'rb' : '',
+    crossPlatformFallback ? 'xpf' : '',
     sourceSelectionSignature(),
     resolveScriptSignature(scripts),
   ].join('|');
@@ -3947,11 +4236,12 @@ async function deliverResolveOutcome(flight, outcome) {
       active.find((caller) => !(caller.notice && caller.notice.silent)) || active[0];
     if (!chosen || (chosen.notice && chosen.notice.silent)) return;
     try {
-      await notifySourceHit(hit.from, hit.source || '', chosen.notice, {
+      await notifySourceHit(hit.from, hit.sourcePlatform || hit.source || '', chosen.notice, {
         actual: hit.type,
         sampleRate: hit.sampleRate,
         bitsPerSample: hit.bitsPerSample,
         avgKbps: hit.avgKbps,
+        ...(hit.crossSource ? { crossSource: true, sourcePlatform: hit.sourcePlatform || hit.via || '' } : {}),
       });
     } catch (_) { /* 前端提示失败不影响取址 */ }
     return;
@@ -4024,7 +4314,7 @@ function awaitResolveFlight(flight, deadline, caller) {
   });
 }
 
-export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mode = 'auto_best', notice = null, officialError = '', deadline, startedAt: givenStartedAt, live = null, suppressFailureNotice = false, retryBypass = false }) {
+export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mode = 'auto_best', notice = null, officialError = '', deadline, startedAt: givenStartedAt, live = null, suppressFailureNotice = false, retryBypass = false, crossPlatformFallback = false }) {
   const startedAt = givenStartedAt || Date.now();
   resolveActiveUntil = Number.isFinite(deadline) ? deadline : startedAt + PLAYER_RESOLVE_BUDGET;
   kickAutoMaintenance();
@@ -4034,7 +4324,7 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
   if (notice && !notice.silent && notice.trackId != null && liveContext) {
     clearPendingNotice(notice.trackId);
   }
-  const key = buildResolveFlightKey({ scripts, source, quality, mode, musicInfo, retryBypass });
+  const key = buildResolveFlightKey({ scripts, source, quality, mode, musicInfo, retryBypass, crossPlatformFallback });
   const caller = {
     notice,
     liveContext,
@@ -4062,6 +4352,7 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
         live: liveContext,
         suppressFailureNotice: true,
         retryBypass,
+        crossPlatformFallback: crossPlatformFallback === true,
         suppressHitNotice: true,
         onFailure: (reason) => { failureReason = reason || failureReason; },
       });

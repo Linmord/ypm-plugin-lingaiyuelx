@@ -256,3 +256,64 @@ export function rankOfficialCandidates(detail, tracks, limit = 3) {
   ranked.sort((a, b) => (b.score - a.score) || (a.index - b.index));
   return ranked.slice(0, max).map(({ id, score }) => ({ id, score }));
 }
+
+function artistAliasTokens(value) {
+  const raw = String(value || '');
+  const tokens = new Set();
+  const add = (text) => {
+    for (const name of splitArtistNames(text)) {
+      const compact = compactText(name);
+      if (compact) tokens.add(compact);
+    }
+  };
+  let base = raw;
+  try {
+    base = raw.replace(/[（(\[【]([^）)\]】]*)[）)\]】]/g, (_, inner) => {
+      add(inner);
+      return ' ';
+    });
+  } catch (_) { /* keep raw */ }
+  add(base);
+  const full = compactText(base);
+  if (full) tokens.add(full);
+  return tokens;
+}
+
+/**
+ * 跨平台同曲兜底严格匹配：标题/版本标记（Live/Remix/伴奏/Cover 等）必须一致，
+ * 歌手主名（含括号别名、多歌手分隔）匹配，时长有效且差 ≤3 秒；返回分数或 -1。
+ * 与官方匹配不同：不宽免时长，不做跨语种近似；无时长直接拒绝。
+ */
+export function scoreCrossSourceCandidate(meta, candidate) {
+  if (!candidate || !candidate.id) return -1;
+  const sourceTitle = parseTitle(meta?.title || meta?.name);
+  const candTitle = parseTitle(candidate.title || candidate.name);
+  if (!sourceTitle.base || !candTitle.base) return -1;
+  const baseMatch = sourceTitle.base === candTitle.base;
+  const coreMatch = Boolean(sourceTitle.core && candTitle.core && sourceTitle.core === candTitle.core);
+  if (!baseMatch && !coreMatch) return -1;
+  if (!versionsMatch(sourceTitle, candTitle)) return -1;
+  const targetArtist = String(meta?.artist || meta?.singer || '');
+  const candArtist = String(candidate.artist || candidate.singer || '');
+  if (!targetArtist.trim() || !candArtist.trim()) return -1;
+  const target = artistAliasTokens(targetArtist);
+  const found = artistAliasTokens(candArtist);
+  let artistScore = -1;
+  for (const a of target) {
+    for (const b of found) {
+      if (a === b) { artistScore = Math.max(artistScore, 50); continue; }
+      const minLen = Math.min(a.length, b.length);
+      if (minLen >= 2 && (a.includes(b) || b.includes(a))) artistScore = Math.max(artistScore, 35);
+    }
+  }
+  if (artistScore < 0) return -1;
+  const duration = Number(meta?.duration ?? meta?.interval ?? 0);
+  const candidateDuration = Number(candidate.duration ?? candidate.interval ?? 0);
+  if (!(duration > 0 && candidateDuration > 0)) return -1;
+  const gap = Math.abs(duration - candidateDuration);
+  if (gap > 3) return -1;
+  const titleScore = baseMatch ? 100 : 85;
+  const durationScore = gap <= 1 ? 20 : gap <= 2 ? 12 : 6;
+  const score = titleScore + artistScore + durationScore;
+  return score >= 130 ? score : -1;
+}

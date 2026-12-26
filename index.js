@@ -1610,6 +1610,7 @@ async function streamOnce({ id: value, quality = 'high', silent = false, live = 
         live: liveContext,
         suppressFailureNotice: true,
         retryBypass: attemptOptions.retryBypass === true,
+        crossPlatformFallback: true,
       });
       if (!hit) return null;
       const losslessBands = ['flac', 'flac24bit', 'hires', 'atmos', 'atmos_plus', 'master'];
@@ -1621,8 +1622,10 @@ async function streamOnce({ id: value, quality = 'high', silent = false, live = 
       const actualCore = normalizeCoreQuality(effective);
       const sameBand = actualCore === normalizeCoreQuality(band);
       const downgradeNote = !sameBand && hit.type ? '，请求 ' + qualityLabel(band) + '，实际 ' + qualityLabel(hit.type) : '';
+      const crossNote = hit.crossSource ? '（跨平台兜底：' + (hit.via || hit.sourcePlatform || '') +
+        (hit.matchedPlatformId ? ' id=' + hit.matchedPlatformId : '') + '）' : '';
       console.warn('[fallback] ' + detail.title + ' 用官方 ID 从「' + hit.from + '」取到地址（' +
-        qualityLabel(effective) + downgradeNote + '）');
+        qualityLabel(effective) + downgradeNote + '）' + crossNote);
       return {
         url: hit.url,
         type,
