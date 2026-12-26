@@ -19,6 +19,7 @@ import { withRemoved } from '../shared/accounts.js';
 import { normalizeQualityMode } from '../shared/audio-probe.js';
 import { unmaskText } from '../shared/unmask.js';
 import { cleanErrorText } from '../shared/error-text.js';
+import { readPluginSettingDefaults as readPluginDefaultsFromJson, DEFAULT_PLUGIN_SETTINGS } from './settings-defaults.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -148,16 +149,11 @@ for (const level of ['log', 'warn', 'error']) {
 
 function readPluginSettingDefaults() {
   try {
-    const plugin = JSON.parse(readFileSync(path.join(PLUGIN_DIR, 'plugin.json'), 'utf8'));
-    const defaults = {};
-    for (const item of Array.isArray(plugin.settings) ? plugin.settings : []) {
-      if (!item || !item.key || !Object.prototype.hasOwnProperty.call(item, 'default')) continue;
-      defaults[item.key] = item.default;
-    }
+    const defaults = readPluginDefaultsFromJson(PLUGIN_DIR);
     if (!Object.prototype.hasOwnProperty.call(defaults, 'sourceMode')) defaults.sourceMode = 'auto';
     return defaults;
   } catch {
-    return { sourceMode: 'auto' };
+    return { ...DEFAULT_PLUGIN_SETTINGS, sourceMode: 'auto' };
   }
 }
 const PLUGIN_SETTING_DEFAULTS = readPluginSettingDefaults();

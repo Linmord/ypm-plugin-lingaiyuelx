@@ -96,34 +96,38 @@ export function crossSearchHealthSnapshot() {
   return snapshot;
 }
 
-/** 检查平台是否可发起搜索（只读）；冷却中或半开试探已占用时拒绝。 */
-function crossSearchSlotStatus(platform, now = crossSearchNow()) {
-  const state = crossSearchHealthOf(platform);
-  if (Number(state.cooldownUntil) > now) {
-    return { allowed: false, reason: 'cooldown', remainingMs: Number(state.cooldownUntil) - now, halfOpen: false };
+/** 纯只读探测平台搜索槽位（不修改 halfOpen/probeInFlight 等任何状态）。 */
+function peekCrossSearchSlot(platform, now = crossSearchNow()) {
+  const key = String(platform || '').toLowerCase();
+  const state = crossSearchHealth.get(key) || emptyCrossSearchHealth(key);
+  const cooldownUntil = Number(state.cooldownUntil) || 0;
+  const tier = Number(state.breakerTier) || 0;
+  if (cooldownUntil > now) {
+    return { allowed: false, reason: 'cooldown', remainingMs: cooldownUntil - now, halfOpen: false };
   }
-  if (state.halfOpen || (Number(state.cooldownUntil) > 0 && Number(state.breakerTier) > 0)) {
-    state.halfOpen = true;
+  const halfOpen = Boolean(state.halfOpen || (cooldownUntil > 0 && tier > 0));
+  if (halfOpen) {
     if (state.probeInFlight) return { allowed: false, reason: 'probe_in_flight', remainingMs: 0, halfOpen: true };
     return { allowed: true, reason: 'half_open', remainingMs: 0, halfOpen: true };
   }
   return { allowed: true, reason: 'ok', remainingMs: 0, halfOpen: false };
 }
 
-/** 按健康状态过滤候选平台；冷却/半开占用者进入 skipped 列表，不再发起搜索。 */
+/** 按健康状态纯只读过滤候选平台；冷却/半开占用者进入 skipped 列表，不修改健康状态。 */
 export function filterCrossSearchCandidates(platforms, now = crossSearchNow()) {
   const candidates = [];
   const skipped = [];
   for (const platform of Array.isArray(platforms) ? platforms : []) {
-    const slot = crossSearchSlotStatus(platform, now);
+    const slot = peekCrossSearchSlot(platform, now);
     if (slot.allowed) candidates.push(platform);
     else skipped.push({ platform, reason: slot.reason, remainingMs: slot.remainingMs });
   }
   return { candidates, skipped };
 }
 
+/** 显式占用搜索槽位（半开时只允许一个在途探针）。 */
 function claimCrossSearchSlot(platform) {
-  const slot = crossSearchSlotStatus(platform);
+  const slot = peekCrossSearchSlot(platform);
   if (!slot.allowed) return slot;
   const state = crossSearchHealthOf(platform);
   if (slot.halfOpen) {
@@ -243,7 +247,7 @@ function normalizeCandidate(item, options = {}) {
   if (!id) return null;
   const title = titleText(item.title ?? item.name ?? item.songname ?? item.songName ?? item.SONGNAME ?? '');
   const artist = artistText(item.artist ?? item.artists ?? item.singer ?? item.singerName ?? item.SingerName ?? item.ARTIST ?? item.author ?? '');
-  const duration = Number(item.duration ?? item.interval ?? item.Duration ?? item.DURATION ?? 0) || 0;
+  const duration = firstPositiveNumber(item.duration, item.interval, item.Duration, item.DURATION);
   return {
     id,
     title,
@@ -284,7 +288,9 @@ function makeSearchSignal(parent, budgetMs) {
   const ms = Math.max(1, Math.round(Number(budgetMs) || CROSS_SEARCH_TOTAL_MS));
   const timer = setTimeout(() => {
     if (!controller) return;
-    try { controller.abort(abortError('search timeout')); } catch (_) { try { controller.abort(); } catch (_) { /* ignore */ } }
+    const timeoutErr = abortError('search timeout');
+    timeoutErr.code = 'search_timeout';
+    try { controller.abort(timeoutErr); } catch (_) { try { controller.abort(); } catch (_) { /* ignore */ } }
   }, ms);
   let onAbort = null;
   if (controller && parent) {
@@ -317,13 +323,22 @@ async function searchKgAdapter(meta, opts = {}) {
   return (Array.isArray(items) ? items : []).map((item) => normalizeCandidate(item)).filter(Boolean);
 }
 
-async function providerItems(list, assumeDurationMs = true) {
-  return (Array.isArray(list) ? list : []).map((item) => normalizeCandidate({
-    id: item.id,
-    title: item.name || item.title,
-    artist: Array.isArray(item.artists) ? item.artists.map((a) => a.name || a).join(' / ') : (item.artist || ''),
-    duration: durationSeconds(item.duration, assumeDurationMs),
-  })).filter(Boolean);
+export async function providerItems(list, assumeDurationMs = true) {
+  return (Array.isArray(list) ? list : []).map((item) => {
+    if (!item || typeof item !== 'object') return null;
+    const raw = item.raw && typeof item.raw === 'object' ? { ...item.raw } : { ...item };
+    const mediaMid = item.mediaMid ?? item.media_mid ?? item.strMediaMid ?? item.str_media_mid ?? item.mid ?? '';
+    const strMediaMid = item.strMediaMid ?? item.str_media_mid ?? item.mediaMid ?? item.media_mid ?? item.mid ?? '';
+    if (mediaMid && raw.mediaMid == null) raw.mediaMid = String(mediaMid);
+    if (strMediaMid && raw.strMediaMid == null) raw.strMediaMid = String(strMediaMid);
+    return normalizeCandidate({
+      id: item.id ?? item.mid ?? item.songmid ?? item.songMid ?? item.song_mid,
+      title: item.name || item.title || item.songname || item.songName || '',
+      artist: Array.isArray(item.artists) ? item.artists.map((a) => a.name || a).join(' / ') : (item.artist || ''),
+      duration: durationSeconds(firstPositiveNumber(item.duration, item.interval), assumeDurationMs),
+      raw,
+    });
+  }).filter(Boolean);
 }
 
 async function searchTxAdapter(meta, opts = {}) {
@@ -345,7 +360,7 @@ async function searchWyAdapter(meta, opts = {}) {
 }
 
 function mgDurationSeconds(item) {
-  const explicit = Number(item?.duration ?? item?.songDuration ?? item?.length ?? item?.interval ?? item?.timeLength ?? 0);
+  const explicit = firstPositiveNumber(item?.duration, item?.songDuration, item?.length, item?.interval, item?.timeLength);
   if (Number.isFinite(explicit) && explicit > 0) {
     return explicit > 1000 ? Math.round((explicit / 1000) * 10) / 10 : Math.round(explicit * 10) / 10;
   }
@@ -408,19 +423,22 @@ function CappedSearchTimeout(deadline) {
   return Math.max(1, Math.min(CROSS_SEARCH_TOTAL_MS + 200, deadline - Date.now()));
 }
 
-function buildMusicInfo(platform, candidate, originalMeta = {}) {
-  const id = String(candidate.id || '').trim();
-  const raw = candidate.raw && typeof candidate.raw === 'object' ? candidate.raw : {};
-  const title = candidate.title || originalMeta.title || originalMeta.name || '';
-  const artist = candidate.artist || originalMeta.artist || originalMeta.singer || '';
-  const duration = Number(candidate.duration) || Number(originalMeta.duration ?? originalMeta.interval) || 0;
+export function buildMusicInfo(platform, candidate, originalMeta = {}) {
+  const id = String(candidate && candidate.id || '').trim();
+  const raw = candidate && candidate.raw && typeof candidate.raw === 'object' ? candidate.raw : {};
+  const metaSource = originalMeta && typeof originalMeta === 'object' ? originalMeta : {};
+  const title = candidate?.title || metaSource.title || metaSource.name || '';
+  const artist = candidate?.artist || metaSource.artist || metaSource.singer || '';
+  const duration = firstPositiveNumber(candidate?.duration, metaSource.duration, metaSource.interval);
+  const album = metaSource.album || metaSource.albumName || '';
+  const albumName = metaSource.albumName || metaSource.album || '';
+  // 白名单构造目标平台 musicInfo：绝不整包展开原平台元数据，避免旧平台 meta/hash/mediaMid/songmid 等泄漏。
   const base = {
-    ...originalMeta,
     source: platform,
     name: title, title, songname: title, songName: title,
     singer: artist, artist, artistName: artist, author: artist,
     interval: duration, duration,
-    album: originalMeta.album || originalMeta.albumName || '', albumName: originalMeta.albumName || originalMeta.album || '',
+    album, albumName,
     songmid: id, id, musicId: id, rid: id, hash: id, FileHash: id,
     HQFileHash: '', SQFileHash: '', songId: id, songMid: id, mid: id,
   };
@@ -438,11 +456,13 @@ function buildMusicInfo(platform, candidate, originalMeta = {}) {
   } else if (platform === 'can') {
     // never
   } else if (platform === 'qs') {
-    base.meta = { ...(originalMeta.meta || {}), qs: { id } };
+    base.meta = { qs: { id } };
     base.trackId = id;
   } else if (platform === 'tx') {
-    base.mediaMid = String(raw.mediaMid || originalMeta.mediaMid || id);
-    base.strMediaMid = String(raw.strMediaMid || base.mediaMid);
+    // QQ 的 mediaMid/strMediaMid 仅取目标候选 raw，缺失时回退目标候选 id，绝不回退原平台 mediaMid。
+    const mediaMid = String(raw.mediaMid || raw.strMediaMid || id);
+    base.mediaMid = mediaMid;
+    base.strMediaMid = String(raw.strMediaMid || mediaMid);
   }
   return base;
 }
@@ -542,7 +562,7 @@ export function pickUniqueStrictMatch(meta, items) {
   if (!scored.length) return { ok: false, reason: 'no_match' };
   if (scored.length > 1 && scored[1].score === scored[0].score) return { ok: false, reason: 'ambiguous_match' };
   const best = scored[0];
-  const targetDuration = Number(meta?.duration ?? meta?.interval ?? 0);
+  const targetDuration = firstPositiveNumber(meta?.duration, meta?.interval);
   const durationDiff = targetDuration > 0 ? Math.abs(targetDuration - Number(best.candidate.duration || 0)) : 0;
   return { ok: true, candidate: best.candidate, score: best.score, durationDiff: Math.round(durationDiff * 10) / 10 };
 }
@@ -592,7 +612,7 @@ export async function searchCrossSourceMatches({
         const items = await raceWithSignal(Promise.resolve().then(() => adapter.searchByMeta({
           title: meta.title || meta.name || '',
           artist: meta.artist || meta.singer || '',
-          duration: Number(meta.duration ?? meta.interval ?? 0) || 0,
+          duration: firstPositiveNumber(meta.duration, meta.interval),
         }, { deadline: searchDeadline, signal: searchSignal })), searchSignal);
         recordCrossSearchSuccess(platform);
         const list = Array.isArray(items) ? items : [];
@@ -607,10 +627,17 @@ export async function searchCrossSourceMatches({
         }
         results.push({ platform, ok: true, items: list, match: picked });
       } catch (err) {
-        const aborted = err && err.name === 'AbortError' || (searchSignal && searchSignal.aborted);
-        if (aborted) recordCrossSearchAborted(platform);
-        else recordCrossSearchFailure(platform, err, slot.halfOpen);
-        results.push({ platform, ok: false, items: [], reason: aborted ? 'aborted' : String(err && err.message || err).slice(0, 120) });
+        const reason = searchSignal && searchSignal.reason;
+        const internalTimeout = Boolean(
+          (err && err.code === 'search_timeout')
+          || (reason && reason.code === 'search_timeout')
+        );
+        // 只有调用方主动 abort 才不计平台故障；内部搜索预算超时（search timeout）必须计入失败并触发熔断/退避。
+        const callerAborted = Boolean(!internalTimeout && signal && signal.aborted);
+        if (callerAborted) recordCrossSearchAborted(platform);
+        else recordCrossSearchFailure(platform, internalTimeout ? (reason || err) : err, slot.halfOpen);
+        const failureReason = internalTimeout ? 'search timeout' : (callerAborted ? 'aborted' : String(err && err.message || err).slice(0, 120));
+        results.push({ platform, ok: false, items: [], reason: failureReason });
       }
     });
   } finally {
@@ -633,6 +660,14 @@ export async function searchCrossSourceMatches({
     platform: item.platform, reason: item.reason || 'failed', items: item.items || [],
   }));
   return { matches, failures, platforms, skipped, budget };
+}
+
+function firstPositiveNumber(...values) {
+  for (const value of values) {
+    const num = Number(value);
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  return 0;
 }
 
 function clipLog(value, max = 80) {
@@ -705,7 +740,11 @@ export async function resolveCrossSourceFallback({
     (nativeReason ? '（' + clipLog(nativeReason, 60) + '）' : '') + ' → 候选匹配：' + matchText + failureText + skipText);
   const attempted = [];
   const failures = [...search.failures];
+  if (signal && signal.aborted) {
+    return { ok: false, reason: 'aborted', matches: search.matches, attempted, failures, skippedPlatforms: skipped };
+  }
   for (const item of search.matches) {
+    if (signal && signal.aborted) break;
     const left = Number.isFinite(deadline) ? deadline - Date.now() : Infinity;
     if (Number.isFinite(deadline) && left < 700) {
       failures.push({ platform: item.platform, reason: 'budget' });

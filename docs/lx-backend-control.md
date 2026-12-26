@@ -40,7 +40,7 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 ## 自动软隔离（按路由持久化）与超时放弃
 
 - 仅对动态多后端源生效：按同 `platform` 路由有真实结果（`routes[platform][*]` 中 `ok > 0 || fail > 0`）的独立音乐候选后端数 ≥2（排除无 trace/platform 的辅助初始化请求，也排除仅 HTTP 200 但 `ok=0、fail=0` 的令牌/配置辅助接口），且请求带 trace 的 `platform` + `quality`。单后端源（即使有辅助 URL）、无 trace/无平台信息时不自动软隔离，避免误伤唯一后端。
-- 确认失败即写入该路由 cell 的持久软隔离：仅 `musicCandidate === true` 的真实音乐/直链后端，在 HTTP 非 2xx 且非 429 等明确失败证据下进入退避阶梯；`autoSkip:false` 或 `autoSkipTtlMs=0` 时不软隔离。阶梯：第 1 档 `min(autoSkipTtlMs, 60s)`，第 2 档 `autoSkipTtlMs`（默认 10 分钟），第 3 档及以上 60 分钟封顶；只有窗口外（到期探针/手动重置后）的连续确认失败才升级，窗口内失败不重复升级。
+- 确认失败即写入该路由 cell 的持久软隔离：仅 `musicCandidate === true` 的真实音乐/直链后端，在 HTTP 非 2xx 且非 429 等明确失败证据下进入退避阶梯；`autoSkip:false` 或 `autoSkipTtlMs=0` 时不软隔离。阶梯：第 1 档 `min(autoSkipTtlMs, 60s)`，第 2 档 `min(autoSkipTtlMs, 60 分钟)`（默认 10 分钟），第 3 档及以上 60 分钟封顶且单调不缩短；只有窗口外（到期探针/手动重置后）的连续确认失败才升级，窗口内失败不重复升级。
 - 持久化字段：每 `(source, 平台, 档位)` 的 `autoSkipUntil / autoSkipStage / autoSkipFailures / autoSkipLastFailureKind / autoSkipLastFailureAt` 随 `backend-stats.json` 落盘（仍受每源 80 后端、平台/档位上限、脏数据校验与节流写盘约束）；重启/重新 hydrate 恢复未到期软隔离与阶段，**不清零**。未到期时 `lx.request` 不联网，以 `Error('backend auto skipped')`（`code=BACKEND_AUTO_SKIPPED`，`resp.statusCode=503`）异步回调；到期后放行一次探针（`autoSkipProbe`），探针仍失败才升级。
 - 防误伤：单纯超时、429 限流、用户取消/abort（完全不惩罚）、abandoned/迟到请求、辅助/令牌/配置接口、HTTP 200 但无音乐产出均不升级长档、不软隔离（仅保留失败统计语义）；预取失败仍不污染后端/路由统计。自动路径绝不写 `policy.enabled=false`，`backends.json` 的手动禁用策略保持不变；永久禁用只来自控制台手动动作。
 - 成功即清：winner 归因成功、直链/媒体有效、检查探针有效与 `reenableSourceBackendAfterProbe` 成功会清除对应路由 cell 的 `autoSkipUntil / autoSkipProbeActive / autoSkipBypass / autoSkipStage / autoSkipFailures / 最后失败分类与时间` 并持久化；手动“重置冷却”（`resetSourceBackendCooldown` / `resetCooldown`）、清统计、手动启用/关闭 autoSkip 同样清除，后续确认失败从第 1 档重新开始。`ok > 0` 的后端永不被自动软隔离；其他平台/档位路由互不影响。
@@ -89,7 +89,7 @@ PR #18 让插件可以导入、探测混淆后的洛雪音源，但静态后端�
 | `maxConcurrent` | `0` | 该后端并发上限；0 不限制 |
 | `minIntervalMs` | `0` | 该后端相邻请求启动的最小间隔；0 不限制 |
 | `autoSkip` | `true` | 动态多后端源（运行态观察到 ≥2 个后端）按路由持久软隔离已确认失败的后端；设 `false` 关闭并清除既有软隔离 |
-| `autoSkipTtlMs` | `600000` | 软隔离第 2 档 TTL（默认 10 分钟）；第 1 档 `min(autoSkipTtlMs, 60s)`，第 3 档起 60 分钟封顶；到期允许一次试探，0 表示不启用自动软隔离 |
+| `autoSkipTtlMs` | `600000` | 软隔离第 2 档 TTL（默认 10 分钟，超过 60 分钟按 60 分钟封顶）；第 1 档 `min(autoSkipTtlMs, 60s)`，第 3 档起 60 分钟封顶；到期允许一次试探，0 表示不启用自动软隔离 |
 
 冷却与半开：
 

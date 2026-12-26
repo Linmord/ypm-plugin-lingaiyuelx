@@ -744,6 +744,8 @@ async function requestSource(entry, source, quality, info, options = {}) {
   delete requestOptions.waitBudgetMs;
   // 明确标记检查/评测上下文：lx-backends 仅在此上下文放行 enabled=false 后端做一次复检探针
   requestOptions.backendProbe = true;
+  // 超时/放弃后拒绝该 handler 后续迟到的 lx.request，避免绕过已释放 allowlist 或污染下一格。
+  requestOptions.abandonRequestsOnAbort = true;
   if (!Object.prototype.hasOwnProperty.call(requestOptions, 'crossPlatformFallback')) {
     requestOptions.crossPlatformFallback = CHECK_PLATFORMS.includes(source);
   }
@@ -1584,7 +1586,7 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
   if (probeKeys.length && entry && typeof entry.reenableBackendAfterProbe === 'function') {
     for (const key of probeKeys) {
       try {
-        entry.reenableBackendAfterProbe(key);
+        entry.reenableBackendAfterProbe(key, { platform: source, quality });
         autoReenabled.push(key);
       } catch (_) { /* 自动启用失败不阻塞评测结果；下次可重试 */ }
     }
@@ -1637,10 +1639,24 @@ async function testCapability(entry, source, quality, tracks = null, evaluation 
     return result;
   } finally {
     if (applied) {
-      try {
-        if (token && typeof entry.releaseBackendAllowlist === 'function') entry.releaseBackendAllowlist(token);
-        else if (legacyApplied && typeof entry.clearBackendAllowlist === 'function') entry.clearBackendAllowlist();
-      } catch (_) { /* 恢复失败不阻塞结果 */ }
+      const release = () => {
+        try {
+          if (token && typeof entry.releaseBackendAllowlist === 'function') entry.releaseBackendAllowlist(token);
+          else if (legacyApplied && typeof entry.clearBackendAllowlist === 'function') entry.clearBackendAllowlist();
+        } catch (_) { /* 恢复失败不阻塞结果 */ }
+      };
+      const pending = pendingSourceRuns.get(entry);
+      if (pending) {
+        // 单格已返回但底层脚本 handler 仍在运行：token 生命周期挂到 pending 真正 settle，
+        // 期间标记 retiring 让下一格可申请新 token，旧 handler 的迟到请求由插件侧 abandoned 标记拒绝。
+        if (token && typeof entry.retireBackendAllowlist === 'function') {
+          try { entry.retireBackendAllowlist(token); } catch (_) { /* ignore */ }
+        }
+        const releaseOnce = () => release();
+        Promise.resolve(pending).then(releaseOnce, releaseOnce);
+      } else {
+        release();
+      }
     }
   }
 }

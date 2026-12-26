@@ -187,6 +187,21 @@ export function bulkSharedBackendsAction(api, { action, keys, backendKeys } = {}
   let changed = 0;
   let matchedSources = 0;
   let changedSources = 0;
+  // 跨源同名后端切换自动跳过需收敛到同一目标值：只要还有任一条目开启自动跳过（含混合状态），统一关闭；全关闭时统一开启。
+  const targetAutoSkipByKey = new Map();
+  if (cleanAction === 'toggle-auto-skip') {
+    for (const item of sources) {
+      if (!item || !item.name || !Array.isArray(item.backends)) continue;
+      for (const backend of item.backends) {
+        if (!backend) continue;
+        const key = String(backend.key || backend.backendKey || '').trim();
+        if (!key || !wanted.has(key)) continue;
+        const current = targetAutoSkipByKey.has(key) ? targetAutoSkipByKey.get(key) : { anyEnabled: false };
+        if (backend.autoSkip !== false) current.anyEnabled = true;
+        targetAutoSkipByKey.set(key, current);
+      }
+    }
+  }
   for (const item of sources) {
     if (!item || !item.name || !Array.isArray(item.backends)) continue;
     const targets = item.backends.filter((b) => {
@@ -207,7 +222,9 @@ export function bulkSharedBackendsAction(api, { action, keys, backendKeys } = {}
           api.setSourceBackendPolicy({ name: item.name, backendKey: key, patch: { enabled: cleanAction === 'enable' } });
         } else if (cleanAction === 'toggle-auto-skip') {
           if (typeof api.setSourceBackendPolicy !== 'function') throw new Error('当前插件版本不支持动态后端管理');
-          api.setSourceBackendPolicy({ name: item.name, backendKey: key, patch: { autoSkip: target.autoSkip === false } });
+          const state = targetAutoSkipByKey.get(key) || { anyEnabled: target.autoSkip !== false };
+          const nextAutoSkip = !state.anyEnabled;
+          api.setSourceBackendPolicy({ name: item.name, backendKey: key, patch: { autoSkip: nextAutoSkip } });
         } else if (cleanAction === 'reset-cooldown') {
           if (typeof api.resetSourceBackendCooldown === 'function') {
             api.resetSourceBackendCooldown({ name: item.name, backendKey: key });
@@ -260,10 +277,12 @@ export function validateEvaluationBackends(api, rawBackends) {
   if (typeof rawBackends !== 'object' || Array.isArray(rawBackends)) {
     throw new Error('backends 必须为 { 音源名: [后端key...] } 对象');
   }
-  const clean = {};
+  const forbidden = new Set(['__proto__', 'constructor', 'prototype']);
+  const clean = Object.create(null);
   for (const [rawName, rawList] of Object.entries(rawBackends)) {
     const name = String(rawName || '').trim();
     if (!name) throw new Error('backends 中包含空音源名');
+    if (forbidden.has(name)) throw new Error('backends 中包含非法音源名：' + name);
     if (!Array.isArray(rawList)) throw new Error('音源「' + name + '」的 backends 必须为后端 key 数组');
     if (!rawList.length) throw new Error('音源「' + name + '」未选择任何后端');
     const keys = [];
@@ -271,6 +290,7 @@ export function validateEvaluationBackends(api, rawBackends) {
     for (const item of rawList) {
       const key = String(item == null ? '' : item).trim();
       if (!key) throw new Error('音源「' + name + '」的 backends 包含空后端 key');
+      if (forbidden.has(key)) throw new Error('音源「' + name + '」的 backends 包含非法后端 key：' + key);
       if (seen.has(key)) continue;
       seen.add(key);
       keys.push(key);
@@ -287,7 +307,11 @@ export function validateEvaluationBackends(api, rawBackends) {
     }
     clean[name] = keys;
   }
-  return Object.keys(clean).length ? clean : null;
+  const names = Object.keys(clean);
+  if (!names.length) return null;
+  const result = {};
+  for (const name of names) result[name] = clean[name];
+  return result;
 }
 
 
@@ -449,7 +473,7 @@ export function applyEvaluationResultAction(api, { job, platform, sourceName } =
       try {
         if (needsFix) {
           if (typeof api.reenableSourceBackendAfterProbe === 'function') {
-            api.reenableSourceBackendAfterProbe({ name, backendKey: key });
+            api.reenableSourceBackendAfterProbe({ name, backendKey: key, platform: platformName });
           } else {
             api.setSourceBackendPolicy({ name, backendKey: key, patch: { enabled: true, resetCooldown: true } });
             if (typeof api.resetSourceBackendCooldown === 'function') {

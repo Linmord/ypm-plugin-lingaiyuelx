@@ -230,13 +230,13 @@ function normalizeAutoSkipFailureKind(value) {
 function isConfirmedAutoSkipFailureKind(kind) {
   return kind === 'http' || kind === 'invalid_content' || kind === 'handler_error';
 }
-/** 退避阶梯：第 1 档 min(policy.autoSkipTtlMs, 60s)，第 2 档 policy.autoSkipTtlMs，第 3 档及以上 60 分钟封顶 */
+/** 退避阶梯：第 1 档 min(policy.autoSkipTtlMs, 60s)，第 2 档 min(policy.autoSkipTtlMs, 60m)，第 3 档及以上 60 分钟封顶（单调不缩短） */
 function autoSkipTtlForStage(stage, policy) {
   const policyTtl = Number(policy && policy.autoSkipTtlMs) || 0;
   if (policyTtl <= 0) return 0;
   const level = Math.max(1, Math.min(3, Math.round(Number(stage) || 1)));
   if (level <= 1) return Math.min(policyTtl, AUTO_SKIP_FIRST_TTL_MS);
-  if (level === 2) return policyTtl;
+  if (level === 2) return Math.min(policyTtl, AUTO_SKIP_CAP_TTL_MS);
   return AUTO_SKIP_CAP_TTL_MS;
 }
 
@@ -370,6 +370,17 @@ function normalizePersistedRoutes(raw) {
   return out;
 }
 
+function normalizeAbandonedByPlatform(raw) {
+  const out = nullDict();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [platform, count] of Object.entries(raw)) {
+    if (!platform || isForbiddenKey(platform)) continue;
+    const value = statsInt(count, 1e6);
+    if (value) out[String(platform)] = value;
+  }
+  return out;
+}
+
 function normalizeBackendSnapshot(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const calls = statsInt(raw.calls);
@@ -404,6 +415,7 @@ function normalizeBackendSnapshot(raw) {
     autoSkipped: statsInt(raw.autoSkipped),
     lateCompletions: statsInt(raw.lateCompletions),
     abandonedFailures: statsInt(raw.abandonedFailures),
+    abandonedByPlatform: normalizeAbandonedByPlatform(raw.abandonedByPlatform),
     routes,
   };
 }
@@ -438,6 +450,126 @@ function normalizeStatsState(raw) {
     if (kept) state.sources[source] = out;
   }
   return state;
+}
+
+function mergeMaxNumber(a, b) {
+  return Math.max(Number(a) || 0, Number(b) || 0);
+}
+
+function mergeMinPositive(a, b) {
+  const left = Number(a) || 0;
+  const right = Number(b) || 0;
+  if (left > 0 && right > 0) return Math.min(left, right);
+  return left || right;
+}
+
+function mergeRoutesForStats(left = {}, right = {}) {
+  const out = nullDict();
+  const platforms = new Set([...Object.keys(left || {}), ...Object.keys(right || {})]);
+  for (const platform of platforms) {
+    if (!platform || isForbiddenKey(platform)) continue;
+    const leftTable = left && left[platform] && typeof left[platform] === 'object' ? left[platform] : {};
+    const rightTable = right && right[platform] && typeof right[platform] === 'object' ? right[platform] : {};
+    const qs = nullDict();
+    const qualities = new Set([...Object.keys(leftTable), ...Object.keys(rightTable)]);
+    for (const quality of qualities) {
+      if (!quality || isForbiddenKey(quality)) continue;
+      const a = leftTable[quality] || {};
+      const b = rightTable[quality] || {};
+      const stateTime = (cell) => Math.max(Number(cell.lastSuccessAt) || 0, Number(cell.autoSkipLastFailureAt) || 0, Number(cell.lastSeen) || 0);
+      const stateSide = stateTime(b) >= stateTime(a) ? b : a;
+      const cell = {
+        calls: mergeMaxNumber(a.calls, b.calls),
+        ok: mergeMaxNumber(a.ok, b.ok),
+        fail: mergeMaxNumber(a.fail, b.fail),
+        lastSeen: mergeMaxNumber(a.lastSeen, b.lastSeen),
+        lastSuccessAt: mergeMaxNumber(a.lastSuccessAt, b.lastSuccessAt),
+        lastResultOk: stateSide.lastResultOk !== false,
+      };
+      const autoSkipUntil = Number(stateSide.autoSkipUntil) || 0;
+      const autoSkipStage = Number(stateSide.autoSkipStage) || 0;
+      const autoSkipFailures = Number(stateSide.autoSkipFailures) || 0;
+      const autoSkipLastFailureKind = normalizeAutoSkipFailureKind(stateSide.autoSkipLastFailureKind);
+      const autoSkipLastFailureAt = Number(stateSide.autoSkipLastFailureAt) || 0;
+      if (autoSkipUntil) cell.autoSkipUntil = autoSkipUntil;
+      if (autoSkipStage) cell.autoSkipStage = autoSkipStage;
+      if (autoSkipFailures) cell.autoSkipFailures = autoSkipFailures;
+      if (autoSkipLastFailureKind) cell.autoSkipLastFailureKind = autoSkipLastFailureKind;
+      if (autoSkipLastFailureAt) cell.autoSkipLastFailureAt = autoSkipLastFailureAt;
+      qs[quality] = cell;
+    }
+    if (Object.keys(qs).length) out[platform] = qs;
+  }
+  return out;
+}
+
+function mergeBackendSnapshots(left, right) {
+  const a = left || {};
+  const b = right || {};
+  const timeOf = (snap) => Math.max(Number(snap.lastSeen) || 0, Number(snap.lastOkAt) || 0);
+  const newer = timeOf(b) >= timeOf(a) ? b : a;
+  const abandonedByPlatform = normalizeAbandonedByPlatform(a.abandonedByPlatform);
+  const rightAbandoned = normalizeAbandonedByPlatform(b.abandonedByPlatform);
+  for (const [platform, count] of Object.entries(rightAbandoned)) {
+    abandonedByPlatform[platform] = Math.max(Number(abandonedByPlatform[platform]) || 0, Number(count) || 0);
+  }
+  return {
+    calls: mergeMaxNumber(a.calls, b.calls),
+    ok: mergeMaxNumber(a.ok, b.ok),
+    fail: mergeMaxNumber(a.fail, b.fail),
+    timeouts: mergeMaxNumber(a.timeouts, b.timeouts),
+    blocked: mergeMaxNumber(a.blocked, b.blocked),
+    unattributed: mergeMaxNumber(a.unattributed, b.unattributed),
+    httpOk: mergeMaxNumber(a.httpOk, b.httpOk),
+    httpFail: mergeMaxNumber(a.httpFail, b.httpFail),
+    totalMs: mergeMaxNumber(a.totalMs, b.totalMs),
+    completed: mergeMaxNumber(a.completed, b.completed),
+    lastMs: Number(newer.lastMs) || 0,
+    lastStatus: Number(newer.lastStatus) || 0,
+    lastError: String(newer.lastError || '').slice(0, 240),
+    lastRequestOk: newer.lastRequestOk !== false,
+    firstSeen: mergeMinPositive(a.firstSeen, b.firstSeen),
+    lastSeen: mergeMaxNumber(a.lastSeen, b.lastSeen),
+    lastOkAt: mergeMaxNumber(a.lastOkAt, b.lastOkAt),
+    consecutiveFailures: timeOf(a) === timeOf(b)
+      ? mergeMaxNumber(a.consecutiveFailures, b.consecutiveFailures)
+      : (Number(newer.consecutiveFailures) || 0),
+    musicCandidate: a.musicCandidate === true || b.musicCandidate === true,
+    autoReenabled: newer.autoReenabled === true,
+    lastAutoReenabledAt: mergeMaxNumber(a.lastAutoReenabledAt, b.lastAutoReenabledAt),
+    autoSkipped: mergeMaxNumber(a.autoSkipped, b.autoSkipped),
+    lateCompletions: mergeMaxNumber(a.lateCompletions, b.lateCompletions),
+    abandonedFailures: mergeMaxNumber(a.abandonedFailures, b.abandonedFailures),
+    abandonedByPlatform,
+    routes: mergeRoutesForStats(a.routes, b.routes),
+  };
+}
+
+/** 单调合并两份统计：保留双方新增 source/backend/route，计数取 max，状态字段按更新时间较新的一侧。 */
+function mergeStatsStates(diskRaw, localRaw) {
+  const disk = normalizeStatsState(diskRaw);
+  const local = normalizeStatsState(localRaw);
+  const out = emptyStatsState();
+  out.updatedAt = Math.max(Number(disk.updatedAt) || 0, Number(local.updatedAt) || 0);
+  const sourceNames = new Set([...Object.keys(disk.sources || {}), ...Object.keys(local.sources || {})]);
+  for (const source of sourceNames) {
+    if (!source || isForbiddenKey(source)) continue;
+    const leftTable = disk.sources && disk.sources[source] ? disk.sources[source] : {};
+    const rightTable = local.sources && local.sources[source] ? local.sources[source] : {};
+    const keys = new Set([...Object.keys(leftTable), ...Object.keys(rightTable)]);
+    const table = nullDict();
+    for (const key of keys) {
+      if (!key || isForbiddenKey(key)) continue;
+      const left = leftTable[key] || null;
+      const right = rightTable[key] || null;
+      const merged = left && right ? mergeBackendSnapshots(left, right) : (right || left);
+      if (!merged) continue;
+      const normalized = normalizeBackendSnapshot(merged);
+      if (normalized) table[key] = normalized;
+    }
+    if (Object.keys(table).length) out.sources[source] = table;
+  }
+  return normalizeStatsState(out);
 }
 
 /**
@@ -1005,6 +1137,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     b.autoSkipped = snapshot.autoSkipped;
     b.lateCompletions = snapshot.lateCompletions;
     b.abandonedFailures = snapshot.abandonedFailures;
+    b.abandonedByPlatform = normalizeAbandonedByPlatform(snapshot.abandonedByPlatform);
     const routes = nullDict();
     for (const [platform, table] of Object.entries(snapshot.routes || {})) {
       if (isForbiddenKey(platform)) continue;
@@ -1128,6 +1261,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       autoSkipped: Number(b.autoSkipped) || 0,
       lateCompletions: Number(b.lateCompletions) || 0,
       abandonedFailures: Number(b.abandonedFailures) || 0,
+      abandonedByPlatform: normalizeAbandonedByPlatform(b.abandonedByPlatform),
       routes,
     };
   }
@@ -1154,30 +1288,103 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return normalizeStatsState({ version: BACKEND_STATS_VERSION, updatedAt: now(), sources });
   }
 
-  function writeStatsNow() {
+  function writeStatsPayload(state) {
+    const fp = filesApi();
+    const text = JSON.stringify(state, null, 2);
+    if (fp) {
+      // 优先 tmp+rename 原子替换；宿主 files 若无 rename 则沿用其内部原子 write。
+      const rename = typeof fp.rename === 'function' ? fp.rename : (typeof fp.move === 'function' ? fp.move : null);
+      if (rename) {
+        const tmp = BACKEND_STATS_FILE + '.tmp';
+        fp.write(tmp, text);
+        rename.call(fp, tmp, BACKEND_STATS_FILE);
+      } else {
+        fp.write(BACKEND_STATS_FILE, text);
+      }
+      return;
+    }
+    if (store && typeof store.set === 'function') {
+      store.set('backendStats', state);
+      return;
+    }
+    throw new Error('stats storage unavailable');
+  }
+
+  function armStatsRetry() {
+    if (persistTimer) return;
+    const retryDelay = Math.max(1000, statsDelay);
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      writeStatsNow();
+    }, retryDelay);
+    if (persistTimer && typeof persistTimer.unref === 'function') persistTimer.unref();
+  }
+
+  function writeStatsNow(options = {}) {
     if (persistTimer) {
       clearTimeout(persistTimer);
       persistTimer = null;
     }
-    const state = collectStatsState();
-    const hasEntries = Object.keys(state.sources).length > 0;
-    const fp = filesApi();
-    if (!hasEntries) {
-      let existing = '';
-      if (fp) { try { existing = fp.readText(BACKEND_STATS_FILE) || ''; } catch (_) { existing = ''; } }
-      else if (store && typeof store.get === 'function') { try { existing = store.get('backendStats'); } catch (_) { existing = null; } }
-      if (!existing) { statsDirty = false; return state; }
-    }
-    const text = JSON.stringify(state, null, 2);
-    try {
-      if (fp) {
-        fp.write(BACKEND_STATS_FILE, text);
-      } else if (store && typeof store.set === 'function') {
-        store.set('backendStats', state);
+    const disk = readStatsFile();
+    const local = collectStatsState();
+    let baseDisk = disk;
+    const deleteSource = options && typeof options.deleteSource === 'string' ? options.deleteSource.trim() : '';
+    const deleteBackend = options && options.deleteBackend && typeof options.deleteBackend === 'object' ? options.deleteBackend : null;
+    if (deleteSource) {
+      if (baseDisk.sources && Object.prototype.hasOwnProperty.call(baseDisk.sources, deleteSource)) {
+        const nextSources = nullDict();
+        for (const [source, table] of Object.entries(baseDisk.sources)) {
+          if (source !== deleteSource) nextSources[source] = table;
+        }
+        baseDisk = { ...baseDisk, sources: nextSources };
       }
-    } catch (_) { /* 统计落盘失败不得影响请求/播放 */ }
-    statsDirty = false;
-    return state;
+      if (local.sources && Object.prototype.hasOwnProperty.call(local.sources, deleteSource)) {
+        const nextLocal = nullDict();
+        for (const [source, table] of Object.entries(local.sources)) {
+          if (source !== deleteSource) nextLocal[source] = table;
+        }
+        local.sources = nextLocal;
+      }
+    }
+    if (deleteBackend) {
+      const source = String(deleteBackend.source || '').trim();
+      const key = String(deleteBackend.key || '').trim();
+      if (source && key && !isForbiddenKey(source) && !isForbiddenKey(key)) {
+        if (baseDisk.sources && baseDisk.sources[source] && baseDisk.sources[source][key]) {
+          delete baseDisk.sources[source][key];
+          if (!Object.keys(baseDisk.sources[source]).length) delete baseDisk.sources[source];
+        }
+      }
+    }
+    const replaceAll = Boolean(options && options.replaceAll);
+    const merged = replaceAll ? normalizeStatsState(local) : mergeStatsStates(baseDisk, local);
+    const diskSourcesJson = JSON.stringify(disk.sources || {});
+    const mergedSourcesJson = JSON.stringify(merged.sources || {});
+    const hasEntries = Object.keys(merged.sources || {}).length > 0;
+    const changed = replaceAll || Boolean(deleteSource) || Boolean(deleteBackend) || mergedSourcesJson !== diskSourcesJson;
+    const hasStorage = Boolean(filesApi()) || Boolean(store && typeof store.set === 'function' && typeof store.get === 'function');
+    if (!hasStorage) {
+      statsDirty = false;
+      return merged;
+    }
+    if (!hasEntries && !changed) {
+      statsDirty = false;
+      return merged;
+    }
+    if (!changed) {
+      statsDirty = false;
+      return merged;
+    }
+    if (changed) merged.updatedAt = now();
+    try {
+      writeStatsPayload(merged);
+      statsDirty = false;
+    } catch (_) {
+      // 统计落盘失败不得影响请求/播放：保留 dirty 并延后重试。
+      statsDirty = true;
+      armStatsRetry();
+    }
+    return merged;
   }
 
   function schedulePersistStats() {
@@ -1195,8 +1402,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
   }
 
   function flushStats() {
-    if (persistTimer || statsDirty) return writeStatsNow();
-    return collectStatsState();
+    return writeStatsNow();
   }
 
   function runtimeSource(source) {
@@ -1392,7 +1598,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return count;
   }
 
-  function setPolicy(source, backendKey, patch = {}) {
+  function setPolicy(source, backendKey, patch = {}, options = {}) {
     ensureHydrated();
     const name = String(source || '').trim();
     const keyInput = String(backendKey || '').trim();
@@ -1470,24 +1676,24 @@ export function createBackendManager({ files = () => null, store = null, now = (
           b.cooldownUntil = 0;
           b.halfOpenInFlight = false;
           clearAutoSkip(b);
-        } else if (persistent.enabled === true || disableAutoSkip) {
+        } else if ((persistent.enabled === true || disableAutoSkip) && !(options && options.preserveAutoSkip === true)) {
           // 手动启用 / 关闭自动跳过：清除软隔离与退避阶段（下一次请求可立即试探）
           clearAutoSkip(b);
         }
       }
     }
-    if (resetStatsFlag) writeStatsNow();
+    if (resetStatsFlag) writeStatsNow({ deleteBackend: { source: name, key } });
     else if (changed || resetCooldown || remove || disableAutoSkip) schedulePersistStats();
     const listed = listSource(name);
     return listed.backends.find((b) => b.key === key) || null;
   }
 
-  function reenableBackend(source, backendKey) {
+  function reenableBackend(source, backendKey, options = {}) {
     const name = String(source || '').trim();
     const keyInput = String(backendKey || '').trim();
     if (!name || !keyInput) throw new Error('缺少音源名称或后端 key');
     const key = /^https?:\/\//i.test(keyInput) ? normalizeBackendKey('GET', keyInput) : keyInput;
-    const updated = setPolicy(name, key, { enabled: true });
+    const updated = setPolicy(name, key, { enabled: true }, { preserveAutoSkip: true });
     ensureHydrated();
     const rt = peekRuntime(name);
     const b = rt && rt.backends.get(key);
@@ -1500,14 +1706,29 @@ export function createBackendManager({ files = () => null, store = null, now = (
       b.lastError = '';
       b.lastAutoReenabledAt = now();
       b.autoReenabled = true;
-      for (const table of Object.values(b.routes || {})) {
-        for (const cell of Object.values(table || {})) {
-          if (!cell || typeof cell !== 'object') continue;
-          resetCellAutoSkip(cell);
-          if ((Number(cell.ok) || 0) === 0 && cell.lastResultOk !== true) {
-            cell.fail = 0;
-            cell.lastResultOk = true;
+      const targetPlatform = String(options && (options.platform || options.source) || '').trim();
+      const targetQuality = String(options && options.quality || '').trim();
+      const cellsToReset = [];
+      if (targetPlatform) {
+        const table = b.routes && b.routes[targetPlatform];
+        if (table && typeof table === 'object') {
+          if (targetQuality) {
+            if (table[targetQuality] && typeof table[targetQuality] === 'object') cellsToReset.push(table[targetQuality]);
+          } else {
+            for (const cell of Object.values(table)) cellsToReset.push(cell);
           }
+        }
+      } else {
+        for (const table of Object.values(b.routes || {})) {
+          for (const cell of Object.values(table || {})) cellsToReset.push(cell);
+        }
+      }
+      for (const cell of cellsToReset) {
+        if (!cell || typeof cell !== 'object') continue;
+        resetCellAutoSkip(cell);
+        if ((Number(cell.ok) || 0) === 0 && cell.lastResultOk !== true) {
+          cell.fail = 0;
+          cell.lastResultOk = true;
         }
       }
       schedulePersistStats();
@@ -1556,11 +1777,14 @@ export function createBackendManager({ files = () => null, store = null, now = (
     if (backendKey) {
       const key = String(backendKey).trim();
       if (rt && rt.backends.has(key)) resetRuntimeStats(rt.backends.get(key));
-    } else if (rt) {
-      for (const b of rt.backends.values()) resetRuntimeStats(b);
-      rt.traces = [];
+      writeStatsNow({ deleteBackend: { source: name, key } });
+    } else {
+      if (rt) {
+        for (const b of rt.backends.values()) resetRuntimeStats(b);
+        rt.traces = [];
+      }
+      writeStatsNow({ deleteSource: name });
     }
-    writeStatsNow();
     return listSource(name);
   }
 
@@ -1610,23 +1834,41 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return set;
   }
 
-  /** 跨平台兜底阶段：仅放行该 fallback 平台相关且未禁用的后端；未知未记录路由的后端按启用放行。 */
+  function backendPlatformHint(key) {
+    const text = String(key || '').toLowerCase();
+    if (!text) return '';
+    const hints = [
+      ['kw', /(?:^|[^a-z0-9])(?:kuwo|kw)(?:[^a-z0-9]|$)/],
+      ['wy', /(?:^|[^a-z0-9])(?:netease|163|wy)(?:[^a-z0-9]|$)/],
+      ['tx', /(?:^|[^a-z0-9])(?:qqmusic|tencent|tx)(?:[^a-z0-9]|$)/],
+      ['kg', /(?:^|[^a-z0-9])(?:kugou|kg)(?:[^a-z0-9]|$)/],
+      ['mg', /(?:^|[^a-z0-9])(?:migu|mg)(?:[^a-z0-9]|$)/],
+      ['qs', /(?:^|[^a-z0-9])(?:qishui|soda|qs)(?:[^a-z0-9]|$)/],
+    ];
+    for (const [platform, re] of hints) {
+      if (re.test(text)) return platform;
+    }
+    return '';
+  }
+
+  /** 跨平台兜底阶段：仅放行该 fallback 平台相关且未禁用的后端；未知无足迹后端必须有明确平台归属，默认拦截。 */
   function allowlistFallbackAllows(rt, key, platform, source) {
     const policy = policyFor(source, key, readPolicies());
     if (policy.enabled === false) return false;
     const b = rt && rt.backends ? rt.backends.get(key) : null;
-    if (!b || !b.routes || typeof b.routes !== 'object') return true;
     const statsPlatforms = [];
-    for (const [name, table] of Object.entries(b.routes)) {
-      if (!table || typeof table !== 'object') continue;
-      const hasStats = Object.values(table).some((cell) => cell && typeof cell === 'object' && (
-        (Number(cell.calls) || 0) > 0 || (Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) > 0 || (Number(cell.lastSeen) || 0) > 0
-      ));
-      if (hasStats) statsPlatforms.push(String(name).toLowerCase());
+    if (b && b.routes && typeof b.routes === 'object') {
+      for (const [name, table] of Object.entries(b.routes)) {
+        if (!table || typeof table !== 'object') continue;
+        const hasStats = Object.values(table).some((cell) => cell && typeof cell === 'object' && (
+          (Number(cell.calls) || 0) > 0 || (Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) > 0 || (Number(cell.lastSeen) || 0) > 0
+        ));
+        if (hasStats) statsPlatforms.push(String(name).toLowerCase());
+      }
     }
-    if (statsPlatforms.includes(platform)) return true;
-    if (statsPlatforms.length === 0) return true;
-    return false;
+    if (statsPlatforms.length) return statsPlatforms.includes(platform);
+    const hint = backendPlatformHint(key);
+    return Boolean(hint) && hint === platform;
   }
 
   function setSourceBackendAllowlist(source, keys, options = {}) {
@@ -1649,9 +1891,12 @@ export function createBackendManager({ files = () => null, store = null, now = (
     const name = String(source || '').trim();
     if (!name) throw new Error('缺少音源名称');
     if (sourceAllowlists.has(name)) {
-      const err = new Error('该音源正在使用临时 allowlist，拒绝重叠调用');
-      err.code = 'BACKEND_ALLOWLIST_BUSY';
-      throw err;
+      const existing = sourceAllowlists.get(name);
+      if (!existing || !existing.retiring) {
+        const err = new Error('该音源正在使用临时 allowlist，拒绝重叠调用');
+        err.code = 'BACKEND_ALLOWLIST_BUSY';
+        throw err;
+      }
     }
     const set = allowlistKeySet(keys);
     const token = 'acq-' + (++allowSeq);
@@ -1668,6 +1913,15 @@ export function createBackendManager({ files = () => null, store = null, now = (
     const current = sourceAllowlists.get(name);
     if (!current || !token || current.token !== token) return false;
     sourceAllowlists.delete(name);
+    return true;
+  }
+
+  /** 标记当前 token 为待释放（调用已返回但底层 handler 仍在收尾）：继续约束旧 handler，但允许下一格申请新 token。 */
+  function retireSourceBackendAllowlist(source, token) {
+    const name = String(source || '').trim();
+    const current = sourceAllowlists.get(name);
+    if (!current || !token || current.token !== token) return false;
+    current.retiring = true;
     return true;
   }
 
@@ -1700,7 +1954,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
       }
       writePolicies(next);
     }
-    writeStatsNow();
+    writeStatsNow({ deleteSource: name });
   }
 
   function clearAll() {
@@ -1712,7 +1966,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     sourceAllowlists.clear();
     statsHydrated = true;
     writePolicies(emptyPolicyState());
-    writeStatsNow();
+    writeStatsNow({ replaceAll: true });
   }
 
   function clearRuntime() {
@@ -2487,6 +2741,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     getSourceBackendAllowlist,
     acquireSourceBackendAllowlist,
     releaseSourceBackendAllowlist,
+    retireSourceBackendAllowlist,
     // 运行时
     currentTrace,
     withTrace,

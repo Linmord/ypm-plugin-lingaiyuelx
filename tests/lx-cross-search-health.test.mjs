@@ -261,14 +261,18 @@ test('空结果/严格匹配不通过/abort 不误熔断，且不消耗半开试
   assert.equal(preAbort.failures[0].reason, 'aborted');
   assert.equal(kwCalls, 4);
 
-  // 执行中 abort（模拟预算取消）
-  const abortAdapters = makeAdapters({
-    kw: async (_m, opts) => {
-      if (opts.signal && opts.signal.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
-      throw Object.assign(new Error('search timeout'), { name: 'AbortError' });
-    },
-  });
-  for (let i = 0; i < 3; i++) await searchOnce(abortAdapters, ['tx', 'kw']);
+  // 调用方主动 abort（执行中）不计平台故障
+  for (let i = 0; i < 3; i++) {
+    const caller = new AbortController();
+    const abortAdapters = makeAdapters({
+      kw: async (_m, opts) => {
+        caller.abort(new Error('cancel'));
+        if (opts.signal && opts.signal.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+        throw Object.assign(new Error('search timeout'), { name: 'AbortError' });
+      },
+    });
+    await searchOnce(abortAdapters, ['tx', 'kw'], { signal: caller.signal });
+  }
   snap = cross.crossSearchHealthSnapshot().kw;
   assert.equal(snap.coolingDown, false);
   assert.equal(snap.fail, 0);
@@ -276,16 +280,20 @@ test('空结果/严格匹配不通过/abort 不误熔断，且不消耗半开试
   assert.equal(snap.aborted, 3);
   assert.equal(snap.consecutiveFailures, 0);
 
-  // 半开期间 abort 不消耗试探名额，下一次仍可试探
+  // 半开期间调用方 abort 不消耗试探名额，下一次仍可试探
   let failCalls = 0;
   const failAdapters = makeAdapters({ kw: async () => { failCalls += 1; throw new Error('kw 429'); } });
   await tripCooldown(failAdapters, 'kw');
   assert.equal(failCalls, 2);
   clockNow += cross.CROSS_SEARCH_COOLDOWN_MS + 1;
+  const probeCaller = new AbortController();
   const abortDuringProbe = makeAdapters({
-    kw: async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); },
+    kw: async () => {
+      probeCaller.abort(new Error('cancel'));
+      throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+    },
   });
-  const abortedProbe = await searchOnce(abortDuringProbe, ['tx', 'kw']);
+  const abortedProbe = await searchOnce(abortDuringProbe, ['tx', 'kw'], { signal: probeCaller.signal });
   assert.equal(abortedProbe.failures[0].reason, 'aborted');
   snap = cross.crossSearchHealthSnapshot().kw;
   assert.equal(snap.halfOpen, true);

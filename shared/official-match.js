@@ -5,18 +5,18 @@ const VERSION_PATTERNS = [
   ['demo', /(?:^|[^a-z0-9])demo(?:[^a-z0-9]|$)/iu],
   ['cover', /(?:^|[^a-z0-9])cover(?:[^a-z0-9]|$)|翻唱版?|翻自|原唱/iu],
   ['instrumental', /(?:^|[^a-z0-9])(?:instrumental|inst\.?|karaoke|off\s*vocal)(?:[^a-z0-9]|$)|伴奏版?|纯音乐版?|純音樂版?/iu],
-  ['dj', /dj版/iu],
+  ['dj', /(?:^|[^a-z0-9])dj(?:[^a-z0-9]|$)/iu],
 ];
 
 const QUALIFIER_HINT = /(?:\b(?:feat|ft|featuring|remaster|remastered|version|ver|edition|mix|edit|live|acoustic|unplugged|demo|cover|karaoke|instrumental|inst|off\s*vocal|dj|english|mandarin|cantonese|japanese|korean)\b|现场|現場|演唱會|演唱会|混音|不插电|不插電|伴奏|纯音乐|純音樂|翻唱|翻自|原唱|电影|電影|电视|電視|剧|劇|国语|國語|粤语|粵語|英语|英語|日语|日語|韩语|韓語|原声|原聲|钢琴|鋼琴|吉他|女声|女聲|男声|男聲|女生|男生|加速|降调|降調|升调|升調|版)/iu;
 
 const STRUCTURAL_HINT = /[\d０-９]|第.{1,4}[部集章篇季期]|\b(?:part|pt|vol|volume|chapter|episode|disc)\b/iu;
 
-const TRAILING_VERSION = /(?:^|[\s\-–—]+)((?:live|remix|acoustic|unplugged|demo|cover|instrumental|inst\.?|karaoke|off\s*vocal)(?:\s+(?:version|ver|mix|edit))?|现场版?|演唱會|演唱会|混音版?|不插电版?|不插電版?|伴奏版?|纯音乐版?|純音樂版?|翻唱版?|dj版)\s*$/iu;
+const TRAILING_VERSION = /(?:^|[\s\-–—]+)((?:live|remix|acoustic|unplugged|demo|cover|instrumental|inst\.?|karaoke|off\s*vocal|dj)(?:\s+(?:version|ver|mix|edit))?|现场版?|演唱會|演唱会|混音版?|不插电版?|不插電版?|伴奏版?|纯音乐版?|純音樂版?|翻唱版?|dj(?:版|混音)?)\s*$/iu;
 
 const TRAILING_GENERIC = /[\s\-–—]+([^\s\-–—]{1,16}(?:版|version|ver|edition|mix|edit))\s*$/iu;
 
-const TRAILING_CHINESE = /(现场版?|演唱會|演唱会|混音版?|不插电版?|不插電版?|伴奏版?|纯音乐版?|純音樂版?|翻唱版?|dj版)\s*$/iu;
+const TRAILING_CHINESE = /(现场版?|演唱會|演唱会|混音版?|不插电版?|不插電版?|伴奏版?|纯音乐版?|純音樂版?|翻唱版?|dj(?:版|混音)?)\s*$/iu;
 
 // 影视/作品说明尾缀：只在 canonical 标题层移除，不当作版本标签，更不改变展示标题。
 // 必须同时含歌曲类型词（主题曲/片尾曲/插曲…）与作品名《…》或影视/剧集等上下文，
@@ -110,7 +110,8 @@ function compactText(value) {
 }
 
 function versionKinds(text) {
-  const raw = basicText(text);
+  // DJ混音统一归类为 dj，避免同时被 remix 的「混音」规则命中导致与 DJ版 版本集合不一致。
+  const raw = basicText(text).replace(/dj\s*混音/gu, 'dj');
   const kinds = new Set();
   if (!raw) return kinds;
   for (const [kind, pattern] of VERSION_PATTERNS) {
@@ -245,6 +246,18 @@ function romanizedKanaMatches(fromNames, toNames) {
   return false;
 }
 
+function firstPositiveNumber(...values) {
+  for (const value of values) {
+    const num = Number(value);
+    if (Number.isFinite(num) && num > 0) return num;
+  }
+  return 0;
+}
+
+function containsCjk(value) {
+  return /[\u3400-\u9fff\uf900-\ufaff]/u.test(String(value || ''));
+}
+
 function artistMatchScore(artist, track) {
   const source = splitArtistNames(artist);
   if (!source.length) return -1;
@@ -271,8 +284,8 @@ export function scoreOfficialCandidate(detail, track) {
   if (artistScore < 0) return -1;
 
   let score = 50 + artistScore;
-  const duration = Number(detail?.duration) || 0;
-  const candidateDuration = (Number(track.duration) || 0) / 1000;
+  const duration = firstPositiveNumber(detail?.duration, detail?.interval);
+  const candidateDuration = firstPositiveNumber(track.duration, track.interval) / 1000;
   if (artistScore < 30) {
     if (!(duration > 10 && candidateDuration > 10)) return -1;
     const gap = Math.abs(duration - candidateDuration);
@@ -347,13 +360,15 @@ export function scoreCrossSourceCandidate(meta, candidate) {
   for (const a of target) {
     for (const b of found) {
       if (a === b) { artistScore = Math.max(artistScore, 50); continue; }
+      // CJK 艺人名不做子串模糊匹配，避免「张杰」误配「张杰伦/小张杰」；仅接受精确或括号别名命中。
+      if (containsCjk(a) || containsCjk(b)) continue;
       const minLen = Math.min(a.length, b.length);
       if (minLen >= 2 && (a.includes(b) || b.includes(a))) artistScore = Math.max(artistScore, 35);
     }
   }
   if (artistScore < 0) return -1;
-  const duration = Number(meta?.duration ?? meta?.interval ?? 0);
-  const candidateDuration = Number(candidate.duration ?? candidate.interval ?? 0);
+  const duration = firstPositiveNumber(meta?.duration, meta?.interval);
+  const candidateDuration = firstPositiveNumber(candidate.duration, candidate.interval);
   if (!(duration > 0 && candidateDuration > 0)) return -1;
   const gap = Math.abs(duration - candidateDuration);
   if (gap > 3) return -1;

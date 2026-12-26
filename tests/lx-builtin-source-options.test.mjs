@@ -327,3 +327,45 @@ test('控制台接入方式 UI：正确展示/提交内置模式，禁用指定�
   assert.match(html, /lxSourceModeOptionsHtml\(sourceMode\)/);
   assert.match(html, /data-set="sourceMode"/);
 });
+
+test('P2 未知形状 subscription 回退 origin/url 识别内置仓库；显式自定义仓库仍排除', () => {
+  assert.equal(
+    luoxue.builtinRepoIdOfScript({
+      subscription: { shape: 'unknown-shape' },
+      origin: 'https://github.com/liuyunss/LX-source/raw/master/scripts/a.js',
+    }),
+    'liuyunss/LX-source',
+  );
+  assert.equal(
+    luoxue.builtinRepoIdOfScript({
+      subscription: { meta: { note: 'no repo key' } },
+      url: 'https://raw.githubusercontent.com/pdone/lx-music-source/main/a.js',
+    }),
+    'pdone/lx-music-source',
+  );
+  assert.equal(
+    luoxue.builtinRepoIdOfScript({
+      subscription: { id: 'custom/user-repo' },
+      origin: 'https://github.com/hebijunge/musicfree-plugins/raw/master/a.js',
+    }),
+    '',
+    '显式自定义订阅标识仍应排除内置归属',
+  );
+});
+
+test('P2 内置筛选不因 routeTableScriptNames 交集误丢同组未测新脚本', async () => {
+  await setupFreshFixture();
+  globalThis.host.__console = false;
+  settings.sourceMode = 'builtin:liuyunss/LX-source';
+  settings.sourceName = '';
+  files.set('luoxue/health.json', JSON.stringify({
+    version: 3,
+    updatedAt: Date.now(),
+    sources: {},
+    routeTable: { tx: { flac: [{ name: '柳韵源A' }] } },
+  }));
+  const listed = luoxue.listScripts().map((item) => item.name).sort();
+  const loaded = (await luoxue.getLoadedSources()).map((item) => item.name).sort();
+  assert.deepEqual(listed, ['柳韵源A', '柳韵源B']);
+  assert.deepEqual(loaded, ['柳韵源A', '柳韵源B'], '同组未进路由表的新脚本不得被静默丢弃');
+});

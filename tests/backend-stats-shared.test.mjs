@@ -405,7 +405,8 @@ test('跨源批量管理：按 keys 启用/禁用/自动跳过/重置冷却/清�
   calls.length = 0;
   const toggled = bulkSharedBackendsAction(api, { action: 'toggle-auto-skip', keys: [key] });
   assert.equal(toggled.changed, 2);
-  assert.deepEqual(calls.map((c) => [c.name, c.patch.autoSkip]), [['批量源A', false], ['批量源B', true]]);
+  // 混合状态（A 开启 / B 关闭）跨源切换必须收敛到同一目标值：统一关闭自动跳过。
+  assert.deepEqual(calls.map((c) => [c.name, c.patch.autoSkip]), [['批量源A', false], ['批量源B', false]]);
 
   const cooldown = bulkSharedBackendsAction(api, { action: 'reset-cooldown', keys: [key] });
   assert.equal(cooldown.changed, 2);

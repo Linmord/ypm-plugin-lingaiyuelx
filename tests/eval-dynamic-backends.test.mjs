@@ -201,6 +201,9 @@ test('重试总预算封顶：pending 长期不收尾时在预算内结束、不
     assert.equal(cell.ok, false);
     assert.equal(cell.state, 'timeout');
     assert.notEqual(cell.retried, true);
+    // P1-1：底层 request 仍在运行，allowlist 不能随单格返回提前清空；待 pending 真正 settle 后才释放。
+    assert.deepEqual(allowLog, [['set', ['api.sel.only']]]);
+    await new Promise((resolve) => setTimeout(resolve, 260));
     assert.deepEqual(allowLog, [['set', ['api.sel.only']], ['clear']]);
   } finally {
     setSourceTimeoutForTest();
