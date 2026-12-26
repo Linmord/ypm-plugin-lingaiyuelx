@@ -56,3 +56,56 @@ test('UI：关键功能按钮仍在且后端表格可横向滚动、字号可读
   assert.match(html, /\.lx-backend-acts \{[^}]*flex-wrap: wrap/);
   assert.doesNotMatch(html, /\.lx-backend-table \{[^}]*font-size: (9|10)px/);
 });
+
+test('UI：跨平台搜索适配器面板默认折叠、可渲染快照并容忍缺失', () => {
+  assert.match(html, /function crossSearchAdaptersHtml\(lx\)/);
+  assert.match(html, /data-details-key="lx-cross-search-adapters"' \+ \(lxDetailsOpen\('lx-cross-search-adapters', false\) \? ' open' : ''\)/);
+  assert.match(html, /crossSearchAdaptersHtml\(lx\) \+ sharedBackendsHtml\(lx\)/);
+  assert.match(html, /crossSearchAdapters: lx\.crossSearchAdapters \|\| 0/);
+  assert.match(html, /\.lx-search-panel \{[^}]*overflow: hidden/);
+
+  const start = html.indexOf('function lxSearchAdapterStatus');
+  const end = html.indexOf('function sharedBackendsHtml', start);
+  assert.ok(start > 0 && end > start, '应能提取跨平台搜索适配器渲染函数');
+  const code = html.slice(start, end);
+  const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+  const fmtTime = (ts) => (ts ? new Date(Number(ts)).toISOString() : '尚未');
+  const truncate = (text, max) => { const value = String(text || ''); return value.length > max ? value.slice(0, max - 1) + '…' : value; };
+  const labels = { kw: '酷我', wy: '网易云', tx: 'QQ', kg: '酷狗', mg: '咪咕', qs: '汽水' };
+  const lxCrossPlatformLabel = (platform) => labels[String(platform || '').toLowerCase()] || String(platform || '');
+  let openValue = false;
+  const lxDetailsOpen = () => openValue;
+  const api = new Function('esc', 'fmtTime', 'truncate', 'lxCrossPlatformLabel', 'lxDetailsOpen',
+    code + '\nreturn { lxSearchAdapterStatus, crossSearchAdaptersHtml };')(
+    esc, fmtTime, truncate, lxCrossPlatformLabel, lxDetailsOpen);
+
+  assert.equal(api.crossSearchAdaptersHtml({}), '', '旧 API 缺失时安全隐藏');
+  assert.equal(api.crossSearchAdaptersHtml({ crossSearchAdapters: null }), '', 'null 安全隐藏');
+  assert.equal(api.crossSearchAdaptersHtml({ crossSearchAdapters: [] }), '', '数组形态安全隐藏');
+
+  const now = Date.now();
+  const out = api.crossSearchAdaptersHtml({ crossSearchAdapters: {
+    kw: { platform: 'kw', calls: 12, ok: 10, fail: 2, skipped: 1, aborted: 0, consecutiveFailures: 0, lastError: '', lastSuccessAt: now - 1000, lastFailureAt: now - 5000 },
+    wy: { platform: 'wy', calls: 8, ok: 0, fail: 8, skipped: 2, consecutiveFailures: 3, lastError: 'search returned empty result boom', lastFailureAt: now - 2000, coolingDown: true, cooldownUntil: now + 300000, breakerTier: 2, remainingCooldownMs: 300000 },
+    tx: { platform: 'tx', calls: 3, ok: 2, fail: 1, skipped: 0, halfOpen: true, probeInFlight: true, breakerTier: 1 },
+    kg: { platform: 'kg', calls: 0, ok: 0, fail: 0, skipped: 0 },
+  } });
+  assert.doesNotMatch(out, /<details[^>]*\bopen\b/, '默认不含 open 属性');
+  assert.match(out, /跨平台搜索适配器/);
+  assert.match(out, /4 个平台/);
+  assert.match(out, /有调用 3/);
+  assert.match(out, /冷却中 2/);
+  assert.match(out, /异常 2/);
+  assert.match(out, /酷我/);
+  assert.match(out, /正常/);
+  assert.match(out, /冷却中至/);
+  assert.match(out, /半开试探中/);
+  assert.match(out, /暂无调用/);
+  assert.match(out, /title="[^"]*search returned empty result boom/);
+  assert.match(out, /title="[^"]*熔断档位 2/);
+  assert.match(out, /12 \/ <b style="color:var\(--ok\)">10<\/b> \/ <b style="color:var\(--err\)">2<\/b> \/ 1/);
+
+  openValue = true;
+  const opened = api.crossSearchAdaptersHtml({ crossSearchAdapters: { kw: { platform: 'kw' } } });
+  assert.match(opened, /<details[^>]*\bopen\b/, '显式展开状态生效');
+});
