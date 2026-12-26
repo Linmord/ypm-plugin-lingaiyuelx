@@ -127,6 +127,7 @@ function resetAll() {
   globalThis.__r6NewRes = null;
   globalThis.__r6Run = null;
   globalThis.__r6FailRequest = null;
+  globalThis.__r6Obs = { failRequest: null };
   globalThis.__r6FailRes = null;
   globalThis.__r6ProxyOut = null;
   globalThis.__r6Ring = null;
@@ -322,7 +323,7 @@ test('P2-2 重建初始化失败清理：连续失败不累积 pending，失败 
   if (run === 1) {
     lx.send('inited', { status: true, sources: { tx: { name: 'tx', qualitys: ['flac'] } } });
   } else {
-    globalThis.__r6FailRequest = function () {
+    globalThis.__r6Obs.failRequest = function () {
       lx.request(${JSON.stringify(FAIL_URL)}, { method: 'GET', timeout: 1000 }, function (err) {
         globalThis.__r6FailRes = { code: err ? (err.code || err.name || '') : '' };
       });
@@ -357,8 +358,8 @@ test('P2-2 重建初始化失败清理：连续失败不累积 pending，失败 
       assert.ok(err instanceof Error, '第 ' + (i + 1) + ' 次重建失败应 reject');
     }
     assert.equal(globalThis.__r6Run, 6, '初始执行 1 次 + 5 次重建失败执行');
-    assert.equal(typeof globalThis.__r6FailRequest, 'function', '失败 setup 的引用应存在用于验证退役');
-    globalThis.__r6FailRequest();
+    assert.equal(typeof globalThis.__r6Obs.failRequest, 'function', '失败 setup 的引用应存在用于验证退役');
+    globalThis.__r6Obs.failRequest();
     assert.ok(await waitFor(() => globalThis.__r6FailRes), '失败 setup lx 的迟到请求应到达拒绝回调');
     assert.equal(globalThis.__r6FailRes.code, 'REQUEST_ABANDONED', '失败 setup lx 应已退役，迟到请求被拒');
     assert.equal(fetchLog.filter((u) => u === FAIL_URL).length, 0, '失败 setup 迟到请求不得真实 fetch');

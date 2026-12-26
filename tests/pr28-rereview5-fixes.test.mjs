@@ -129,6 +129,7 @@ function resetAll() {
   globalThis.__r5NewRes = null;
   globalThis.__r5Runs = null;
   globalThis.__r5ReleaseOld = null;
+  globalThis.__r5Obs = { releaseOld: null, lateInit: null };
   globalThis.__r5InitResult = null;
   globalThis.__r5Ticks = 0;
   globalThis.__r5ReloadRun = null;
@@ -304,7 +305,7 @@ test('P2-1 重执行初始化与全局态隔离：新代 init 请求成功、top
   }
   lx.on('request', async function (payload) {
     if (globalThis.__r5Phase === 'old') {
-      await new Promise(function (resolve) { globalThis.__r5ReleaseOld = resolve; });
+      await new Promise(function (resolve) { globalThis.__r5Obs.releaseOld = resolve; });
       var seenRuns = globalThis.__r5Runs;
       return await new Promise(function (resolve) {
         lx.request(${JSON.stringify(OLD_URL)}, { method: 'GET', timeout: 1000 }, function (err) {
@@ -359,7 +360,7 @@ test('P2-1 重执行初始化与全局态隔离：新代 init 请求成功、top
     assert.equal(globalThis.__r5InitResult.run, 2, '新代 init 应运行在第 2 次 top-level');
     assert.equal(fetchLog.filter((u) => u === INIT_URL).length, 1, '新代 init 请求应真实发出一次');
 
-    globalThis.__r5ReleaseOld();
+    globalThis.__r5Obs.releaseOld();
     assert.ok(await waitFor(() => globalThis.__r5OldRes), '旧 handler 释放后应执行到拒绝回调');
     assert.equal(globalThis.__r5OldRes.code, 'REQUEST_ABANDONED');
     assert.equal(globalThis.__r5OldRes.runsSeen, 1, '旧 handler 读到的 globalThis.__r5Runs 应保持旧代快照值 1');
@@ -434,7 +435,7 @@ test('P2-3 同名 remove+reimport 竞态：旧异步重建晚到回调不得覆�
   if (runNo === 1) {
     lx.send('inited', { status: true, sources: { tx: { name: 'tx', qualitys: ['flac'] } } });
   } else {
-    globalThis.__r5LateInit = function () {
+    globalThis.__r5Obs.lateInit = function () {
       if (typeof setTimeout === 'function') setTimeout(function () {
         lx.request(${JSON.stringify(OLD_RELOAD_URL)}, { method: 'GET', timeout: 1000 }, function () {});
       }, 10);
@@ -476,7 +477,7 @@ test('P2-3 同名 remove+reimport 竞态：旧异步重建晚到回调不得覆�
 
     const rebuilding = oldEntry.request('tx', 'flac', info, { deadline: Date.now() + 2000 }).catch((e) => e);
     await sleep(5);
-    assert.equal(typeof globalThis.__r5LateInit, 'function', '旧源第二次执行应已挂起异步初始化');
+    assert.equal(typeof globalThis.__r5Obs.lateInit, 'function', '旧源第二次执行应已挂起异步初始化');
     luoxue.removeScript(name);
     const oldRebuildErr = await rebuilding;
     assert.ok(oldRebuildErr && (oldRebuildErr.code === 'SOURCE_UNLOADED' || oldRebuildErr.code === 'REQUEST_ABORTED'), '卸载应取消进行中的重建等待');
@@ -489,7 +490,7 @@ test('P2-3 同名 remove+reimport 竞态：旧异步重建晚到回调不得覆�
     assert.ok(newEntry && newEntry !== oldEntry, '同名新 entry 应已加载');
 
     // 旧重建晚到回调（模拟异步 send inited / 定时 init 请求）不得覆盖新 entry
-    globalThis.__r5LateInit();
+    globalThis.__r5Obs.lateInit();
     await sleep(80);
     assert.equal(globalThis.__r5NewReload, 1, '新 entry 顶层状态应保持独立');
     const newHit = await newEntry.request('tx', 'flac', info, { deadline: Date.now() + 3000 });

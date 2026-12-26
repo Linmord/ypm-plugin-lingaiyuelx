@@ -126,6 +126,7 @@ function resetAll() {
   globalThis.__r3SecondResult = null;
   globalThis.__r3Nested = null;
   globalThis.__r3ReleaseOld = null;
+  globalThis.__r3Obs = { releaseOld: null };
   globalThis.__r3ReleaseFire = null;
   fetchImpl = async (url) => jsonRes({ error: 'unexpected ' + url }, 500);
 }
@@ -183,7 +184,7 @@ test('P1-1 无 ALS：旧 job 永不 settle 时，新 job await/Promise.resolve.t
     if (payload.action !== 'musicUrl') throw new Error('unsupported');
     var phase = globalThis.__r3Phase;
     if (phase === 'old') {
-      await new Promise(function (resolve) { globalThis.__r3ReleaseOld = resolve; });
+      await new Promise(function (resolve) { globalThis.__r3Obs.releaseOld = resolve; });
       return await new Promise(function (resolve) { requestCall(${JSON.stringify(OLD_URL)}, '__r3LateResult', resolve); });
     }
     await Promise.resolve();
@@ -233,7 +234,7 @@ test('P1-1 无 ALS：旧 job 永不 settle 时，新 job await/Promise.resolve.t
     entry.releaseBackendAllowlist(token2);
 
     // 释放旧 handler：其 await 续体中的 lx.request 必须被旧 job abandoned 状态拒绝
-    globalThis.__r3ReleaseOld();
+    globalThis.__r3Obs.releaseOld();
     const waitStart = Date.now();
     while (!globalThis.__r3LateResult && Date.now() - waitStart < 800) await sleep(10);
     assert.ok(globalThis.__r3LateResult, '旧 handler 迟到请求应被处理');

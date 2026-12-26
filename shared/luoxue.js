@@ -502,6 +502,7 @@ function createScriptTimerRuntime(sandbox) {
     timers: new Set(),
     blocked: 0,
     retired: false,
+    callbackThis: null,
   };
   runtime.setTimeout = (fn, delay = 0, ...args) => {
     if (!nativeSetTimeout || typeof fn !== 'function') return 0;
@@ -519,7 +520,7 @@ function createScriptTimerRuntime(sandbox) {
       runtime.timers.delete(id);
       const fire = () => {
         try {
-          const result = fn(...args);
+          const result = runtime.callbackThis ? fn.apply(runtime.callbackThis, args) : fn(...args);
           if (result && typeof result.catch === 'function') {
             result.catch((e) => console.warn('[luoxue] 音源定时回调异常: ' + (e && e.message ? e.message : e)));
           }
@@ -944,14 +945,17 @@ function createHost(name, sandbox, sourceText, options = {}) {
   const trackBackends = Boolean(options && options.trackBackends === true);
   let generationRetired = false;
   let generationGlobalState = null;
+  let generationGlobalProxy = null;
   let requestAuthorizer = null;
   const rejectRetiredRequest = (callback) => {
     const abandonedErr = new Error('音源请求已放弃');
     abandonedErr.code = 'REQUEST_ABANDONED';
     const fireAbandoned = () => {
       if (typeof callback !== 'function') return;
-      try { callback(abandonedErr, null, null); }
-      catch (e) { console.warn('[luoxue] 脚本 request 回调异常: ' + (e && e.message ? e.message : String(e))); }
+      try {
+        if (generationGlobalProxy) callback.call(generationGlobalProxy, abandonedErr, null, null);
+        else callback(abandonedErr, null, null);
+      } catch (e) { console.warn('[luoxue] 脚本 request 回调异常: ' + (e && e.message ? e.message : String(e))); }
     };
     if (typeof setTimeout === 'function') setTimeout(fireAbandoned, 0);
     else Promise.resolve().then(fireAbandoned);
@@ -1001,8 +1005,10 @@ function createHost(name, sandbox, sourceText, options = {}) {
         abandonedErr.code = 'REQUEST_ABANDONED';
         const fireAbandoned = () => {
           runWithJobInvocation(requestJob, () => {
-            try { callback(abandonedErr, null, null); }
-            catch (e) { console.warn('[luoxue] 脚本 request 回调异常: ' + (e && e.message ? e.message : String(e))); }
+            try {
+              if (generationGlobalProxy) callback.call(generationGlobalProxy, abandonedErr, null, null);
+              else callback(abandonedErr, null, null);
+            } catch (e) { console.warn('[luoxue] 脚本 request 回调异常: ' + (e && e.message ? e.message : String(e))); }
           });
         };
         if (typeof setTimeout === 'function') setTimeout(fireAbandoned, 0);
@@ -1016,8 +1022,10 @@ function createHost(name, sandbox, sourceText, options = {}) {
       const done = (err, resp, body) => {
         if (typeof callback !== 'function') return;
         const invoke = () => {
-          try { callback(err, resp, body); }
-          catch (e) { console.warn('[luoxue] 脚本 request 回调异常: ' + (e && e.message ? e.message : String(e))); }
+          try {
+            if (generationGlobalProxy) callback.call(generationGlobalProxy, err, resp, body);
+            else callback(err, resp, body);
+          } catch (e) { console.warn('[luoxue] 脚本 request 回调异常: ' + (e && e.message ? e.message : String(e))); }
         };
         const runInvoke = () => runWithJobInvocation(requestJob, invoke);
         if (activeTrace) backendManager.withTrace(activeTrace, runInvoke);
@@ -1125,6 +1133,8 @@ function createHost(name, sandbox, sourceText, options = {}) {
     __handlers: handlers,
     __jobInvocationState: invocationState,
     __setGenerationGlobalState(state) { generationGlobalState = state || null; },
+    __setGenerationGlobalProxy(proxy) { generationGlobalProxy = proxy || null; },
+    __getGenerationGlobalProxy() { return generationGlobalProxy; },
     __setRequestAuthorizer(fn) { requestAuthorizer = typeof fn === 'function' ? fn : null; },
     __retireGeneration() {
       generationRetired = true;
@@ -1141,38 +1151,118 @@ function createHost(name, sandbox, sourceText, options = {}) {
  * @param {string} source 脚本全文
  * @returns {{ name: string, sources: string[], actions: string[] }}
  */
-/** 每代脚本独立全局视图：本代写入保存在局部快照（旧 handler 读取不被新代覆盖），
- *  同时按写者代次写回真实 globalThis 供宿主/测试观察（lx/代理值不落真实全局），
- *  退役旧代不能覆盖更新代已写的键；支持 defineProperty/ownKeys 等完整 Proxy 语义。 */
+// 首次加载时捕获的只读宿主全局基底（脚本环境只读内置白名单，不随后续真实全局变化）。
+const HOST_GLOBAL_BASE = (() => {
+  const base = new Map();
+  const real = globalThis;
+  let keys = [];
+  try { keys = Reflect.ownKeys(real); } catch (_) { keys = []; }
+  for (const key of keys) {
+    if (typeof key === 'string' && (key === 'globalThis' || key === 'global' || key === 'window' || key === 'self' || key === 'top' || key === 'parent')) continue;
+    try {
+      const desc = Object.getOwnPropertyDescriptor(real, key);
+      if (!desc) continue;
+      let value;
+      if ('value' in desc) value = desc.value;
+      else if (typeof desc.get === 'function') value = desc.get.call(real);
+      else continue;
+      base.set(key, { value, enumerable: Boolean(desc.enumerable) });
+    } catch (_) { /* 忽略不可读取的宿主键 */ }
+  }
+  return base;
+})();
+const SCRIPT_GLOBAL_KEYS = new Set();
+const GENERATION_ALIAS_KEYS = ['globalThis', 'global', 'window', 'self', 'top', 'parent'];
+const GENERATION_PROTECTED_KEYS = new Set(['globalThis', 'global', 'window', 'self', 'top', 'parent', 'eval', 'Function']);
+
+function isPlainObservationValue(value, seen = new Set(), depth = 0) {
+  if (value === null) return true;
+  const type = typeof value;
+  if (type === 'string' || type === 'number' || type === 'boolean' || type === 'undefined') return true;
+  if (type !== 'object') return false;
+  if (depth > 4 || seen.has(value)) return false;
+  if (Array.isArray(value)) {
+    seen.add(value);
+    for (const item of value) {
+      if (!isPlainObservationValue(item, seen, depth + 1)) { seen.delete(value); return false; }
+    }
+    seen.delete(value);
+    return true;
+  }
+  let proto;
+  try { proto = Object.getPrototypeOf(value); } catch (_) { return false; }
+  if (proto !== Object.prototype && proto !== null) return false;
+  seen.add(value);
+  let keys = [];
+  try { keys = Object.keys(value); } catch (_) { seen.delete(value); return false; }
+  for (const key of keys) {
+    let item;
+    try { item = value[key]; } catch (_) { seen.delete(value); return false; }
+    if (!isPlainObservationValue(item, seen, depth + 1)) { seen.delete(value); return false; }
+  }
+  seen.delete(value);
+  return true;
+}
+
+/** 每代脚本独立全局视图：只读宿主快照基底 + 本代 overlay；绝不读写活的真实全局对象。
+ *  仅将不含 lx/代理/函数的纯数据观察值镜像到真实 globalThis 供宿主测试读取，
+ *  旧代 overlay/快照中绝不出现新代 lx/载体；宿主内置键受保护不可删改。 */
 function createGenerationGlobal(lx, sharedState, timerRuntime = null) {
-  const local = new Map();
   const target = Object.create(null);
   const state = { id: ++sharedState.nextId, retired: false };
   const real = globalThis;
-  const ALIAS_KEYS = ['globalThis', 'global', 'window', 'self', 'top', 'parent'];
+  let extensible = true;
   let proxy;
-  const publishGlobal = (prop, value) => {
-    if (typeof prop === 'string') sharedState.ownedKeys.add(prop);
-    if (value === lx || value === proxy) return; // 不把 lx/代理写入真实全局
-    const owner = sharedState.writeOwners.get(prop) || 0;
-    if (!state.retired) {
-      sharedState.writeOwners.set(prop, state.id);
-      try { Reflect.set(real, prop, value); } catch (_) { /* ignore */ }
-    } else if (owner === 0 || owner <= state.id) {
-      sharedState.writeOwners.set(prop, Math.max(owner, state.id));
-      try { Reflect.set(real, prop, value); } catch (_) { /* ignore */ }
-    }
+  let bindings = null;
+  let dynamicDepth = 0;
+  const hasOwn = (prop) => Object.prototype.hasOwnProperty.call(target, prop);
+  const isAlias = (prop) => typeof prop === 'string' && GENERATION_ALIAS_KEYS.includes(prop);
+  const isHostKey = (prop) => (typeof prop === 'string' && (HOST_GLOBAL_BASE.has(prop) || GENERATION_PROTECTED_KEYS.has(prop)));
+  const scriptOwned = (prop) => (typeof prop === 'string' && (sharedState.ownedKeys.has(prop) || SCRIPT_GLOBAL_KEYS.has(prop)));
+  const mirrorObservation = (prop, value) => {
+    if (dynamicDepth > 0) return;
+    if (typeof prop !== 'string' || isAlias(prop) || isHostKey(prop) || prop === 'lx') return;
+    if (!isPlainObservationValue(value)) return;
+    // 仅纯数据观察值：plain object/array 可供宿主测试读取；新原始值仅在真实全局
+    // 已有同名宿主观察位（reset 预置）时写入，Function/eval 动态写入另由 dynamicDepth 拦截。
+    if (typeof value !== 'object' && !Object.prototype.hasOwnProperty.call(real, prop)) return;
+    const owner = sharedState.writeOwners ? (sharedState.writeOwners.get(prop) || 0) : 0;
+    if (state.retired && owner > state.id) return; // 退役旧代不得覆盖新代已写结果
+    if (sharedState.writeOwners) sharedState.writeOwners.set(prop, Math.max(owner, state.id));
+    try { Reflect.set(real, prop, value); } catch (_) { /* ignore */ }
   };
-  const isAlias = (prop) => typeof prop === 'string' && ALIAS_KEYS.includes(prop);
+  const publishObservation = (prop, value) => {
+    if (typeof prop === 'string') {
+      sharedState.ownedKeys.add(prop);
+      SCRIPT_GLOBAL_KEYS.add(prop);
+    }
+    if (dynamicDepth > 0) return;
+    if (!state.retired && isPlainObservationValue(value)) {
+      try { sharedState.lastValues.set(prop, value); } catch (_) { /* ignore */ }
+    }
+    mirrorObservation(prop, value);
+  };
   const readValue = (prop) => {
-    if (isAlias(prop)) return local.has(prop) ? local.get(prop) : proxy;
-    if (prop === 'lx') return local.has('lx') ? local.get('lx') : lx;
-    if (local.has(prop)) {
-      const td = Object.getOwnPropertyDescriptor(target, prop);
-      if (td && (td.get || td.set)) {
-        try { return td.get ? td.get.call(proxy) : undefined; } catch (_) { return undefined; }
+    if (!extensible && !hasOwn(prop)) return undefined;
+    if (isAlias(prop)) return proxy;
+    if (prop === 'Function' && bindings && bindings.Function) return bindings.Function;
+    if (prop === 'eval' && bindings && bindings.eval) return bindings.eval;
+    if (prop === 'lx') {
+      if (hasOwn('lx')) {
+        const d = Object.getOwnPropertyDescriptor(target, 'lx');
+        if (d && !('value' in d) && typeof d.get === 'function') return d.get.call(proxy);
+        return d ? d.value : lx;
       }
-      return local.get(prop);
+      return lx;
+    }
+    if (hasOwn(prop)) {
+      const d = Object.getOwnPropertyDescriptor(target, prop);
+      if (!d) return undefined;
+      if (!('value' in d)) {
+        if (typeof d.get !== 'function') return undefined;
+        return d.get.call(proxy); // getter 异常正常外抛，不吞
+      }
+      return d.value;
     }
     if (timerRuntime) {
       if (prop === 'setTimeout') return timerRuntime.setTimeout;
@@ -1180,89 +1270,223 @@ function createGenerationGlobal(lx, sharedState, timerRuntime = null) {
       if (prop === 'clearTimeout') return timerRuntime.clearTimeout;
       if (prop === 'clearInterval') return timerRuntime.clearInterval;
     }
+    if (prop === 'console' && bindings && bindings.console) return bindings.console;
+    if (scriptOwned(prop)) return undefined; // 旧/新代脚本键不得读取真实全局或其他代状态
+    // __ 前缀宿主观察位（测试/宿主显式注入的容器）允许读取当前宿主对象；内置基底保持首次快照。
+    if (typeof prop === 'string' && prop.startsWith('__')) {
+      try {
+        const live = Reflect.get(real, prop, real);
+        if (live !== undefined || !HOST_GLOBAL_BASE.has(prop)) return live;
+      } catch (_) { /* fallthrough snapshot */ }
+    }
+    if (HOST_GLOBAL_BASE.has(prop)) return HOST_GLOBAL_BASE.get(prop).value;
     try { return Reflect.get(real, prop, real); } catch (_) { return undefined; }
   };
   const readDescriptor = (prop) => {
-    if (local.has(prop)) {
-      const td = Object.getOwnPropertyDescriptor(target, prop);
-      if (td) return { ...td };
-      return { configurable: true, enumerable: true, writable: true, value: local.get(prop) };
+    if (!extensible && !hasOwn(prop)) return undefined;
+    if (hasOwn(prop)) {
+      const d = Object.getOwnPropertyDescriptor(target, prop);
+      return d ? { ...d } : undefined;
     }
-    if (isAlias(prop) || prop === 'lx') {
-      return { configurable: true, enumerable: isAlias(prop) ? false : true, writable: true, value: readValue(prop) };
+    if (isAlias(prop) || prop === 'lx' || prop === 'Function' || prop === 'eval') {
+      return { configurable: true, enumerable: prop === 'lx', writable: true, value: readValue(prop) };
     }
+    if (typeof prop === 'string' && prop.startsWith('__') && !scriptOwned(prop)) {
+      try {
+        const desc = Object.getOwnPropertyDescriptor(real, prop);
+        if (desc) return { configurable: true, enumerable: Boolean(desc.enumerable), writable: false, value: readValue(prop) };
+      } catch (_) { /* ignore */ }
+    }
+    if (HOST_GLOBAL_BASE.has(prop)) {
+      const b = HOST_GLOBAL_BASE.get(prop);
+      return { configurable: true, enumerable: b.enumerable, writable: false, value: b.value };
+    }
+    if (timerRuntime && (prop === 'setTimeout' || prop === 'setInterval' || prop === 'clearTimeout' || prop === 'clearInterval')) {
+      return { configurable: true, enumerable: true, writable: true, value: readValue(prop) };
+    }
+    if (scriptOwned(prop)) return undefined;
     try {
       const desc = Object.getOwnPropertyDescriptor(real, prop);
       if (!desc) return undefined;
-      if (Object.prototype.hasOwnProperty.call(target, prop)) return desc;
-      return { ...desc, configurable: true };
+      return { configurable: true, enumerable: Boolean(desc.enumerable), writable: false, value: readValue(prop) };
     } catch (_) { return undefined; }
   };
+  const ensureOverlayProperty = (prop, value) => {
+    if (!extensible && !hasOwn(prop)) return false;
+    return Reflect.defineProperty(target, prop, { value, writable: true, enumerable: true, configurable: true });
+  };
+  // 新代只继承前代纯数据观察值（如运行计数/结果对象），不继承 lx/代理/函数等载体
+  try {
+    for (const [key, value] of sharedState.lastValues.entries()) {
+      if (typeof key === 'string' && isPlainObservationValue(value)) {
+        Reflect.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
+      }
+    }
+  } catch (_) { /* ignore */ }
   proxy = new Proxy(target, {
     get(_target, prop) { return readValue(prop); },
     set(_target, prop, value) {
-      if (isAlias(prop) && !Object.prototype.hasOwnProperty.call(target, prop)) {
-        local.set(prop, value);
-        publishGlobal(prop, value);
+      if (!extensible && !hasOwn(prop)) return false;
+      if (isAlias(prop)) return false;
+      if (isHostKey(prop)) return false;
+      if (hasOwn(prop)) {
+        const d = Object.getOwnPropertyDescriptor(target, prop);
+        if (!d) return false;
+        if (!('value' in d)) {
+          if (typeof d.set !== 'function') return false;
+          try { d.set.call(proxy, value); } catch (_) { return false; }
+          return true;
+        }
+        if (d.configurable === false && d.writable === false) return false;
+        if (!Reflect.set(target, prop, value)) return false;
+        publishObservation(prop, value);
         return true;
       }
-      const td = Object.getOwnPropertyDescriptor(target, prop);
-      if (td && td.configurable === false) {
-        if ('value' in td) {
-          if (!td.writable) return false;
-          if (!Reflect.set(target, prop, value)) return false;
-        } else if (td.set) {
-          try { td.set.call(proxy, value); } catch (_) { return false; }
-        } else {
-          return false;
-        }
-      } else if (td && !('value' in td)) {
-        if (!td.set) return false;
-        try { td.set.call(proxy, value); } catch (_) { return false; }
-      } else if (td) {
-        if (!Reflect.set(target, prop, value)) return false;
-      }
-      local.set(prop, value);
-      publishGlobal(prop, value);
+      if (!ensureOverlayProperty(prop, value)) return false;
+      publishObservation(prop, value);
       return true;
     },
     defineProperty(_target, prop, desc) {
+      if (!extensible && !hasOwn(prop)) return false;
+      if (isHostKey(prop)) return false;
       if (!Reflect.defineProperty(target, prop, desc)) return false;
       const actual = Object.getOwnPropertyDescriptor(target, prop);
-      if (actual && 'value' in actual) {
-        local.set(prop, actual.value);
-        publishGlobal(prop, actual.value);
-      } else if (actual && actual.get) {
-        try { local.set(prop, actual.get.call(proxy)); } catch (_) { local.set(prop, undefined); }
-      } else {
-        local.set(prop, undefined);
+      if (actual && 'value' in actual) publishObservation(prop, actual.value);
+      else if (typeof prop === 'string') {
+        sharedState.ownedKeys.add(prop);
+        SCRIPT_GLOBAL_KEYS.add(prop);
       }
-      return true;
+      return true; // accessor 只保存 descriptor，不调用 getter
     },
     deleteProperty(_target, prop) {
-      const td = Object.getOwnPropertyDescriptor(target, prop);
-      if (td && td.configurable === false) return false;
-      if (!Reflect.deleteProperty(target, prop)) return false;
-      local.delete(prop);
-      try { Reflect.deleteProperty(real, prop); } catch (_) { /* ignore */ }
-      return true;
+      if (isAlias(prop) || prop === 'lx' || isHostKey(prop)) return false;
+      if (hasOwn(prop)) {
+        const d = Object.getOwnPropertyDescriptor(target, prop);
+        if (d && d.configurable === false) return false;
+      }
+      return Reflect.deleteProperty(target, prop); // 只操作 overlay，不删真实全局
     },
     has(_target, prop) {
-      if (isAlias(prop) || prop === 'lx' || local.has(prop) || prop in target) return true;
+      if (!extensible && !hasOwn(prop)) return false;
+      if (isAlias(prop) || prop === 'lx' || hasOwn(prop)) return true;
+      if (prop === 'Function' || prop === 'eval') return true;
+      if (HOST_GLOBAL_BASE.has(prop)) return true;
+      if (scriptOwned(prop)) return false;
       try { return prop in real; } catch (_) { return false; }
     },
     ownKeys() {
+      if (!extensible) return Reflect.ownKeys(target);
       const keys = new Set();
-      for (const key of ALIAS_KEYS) keys.add(key);
-      keys.add('lx');
       for (const key of Reflect.ownKeys(target)) keys.add(key);
-      for (const key of local.keys()) keys.add(key);
-      try { for (const key of Object.keys(real)) keys.add(key); } catch (_) { /* ignore */ }
+      for (const key of GENERATION_ALIAS_KEYS) keys.add(key);
+      keys.add('lx');
+      keys.add('Function');
+      keys.add('eval');
+      for (const key of HOST_GLOBAL_BASE.keys()) {
+        if (!scriptOwned(key) || sharedState.ownedKeys.has(key)) keys.add(key);
+      }
+      try {
+        for (const key of Object.keys(real)) {
+          if (!isAlias(key) && (isHostKey(key) || !scriptOwned(key))) keys.add(key);
+        }
+      } catch (_) { /* ignore */ }
       return [...keys];
     },
     getOwnPropertyDescriptor(_target, prop) { return readDescriptor(prop); },
+    preventExtensions() {
+      // 将当前可见虚拟键实体化到 target，再真正 preventExtensions，保证 ownKeys 不变量
+      const virtualKeys = new Set();
+      for (const key of Reflect.ownKeys(target)) virtualKeys.add(key);
+      for (const key of GENERATION_ALIAS_KEYS) virtualKeys.add(key);
+      virtualKeys.add('lx');
+      virtualKeys.add('Function');
+      virtualKeys.add('eval');
+      for (const key of HOST_GLOBAL_BASE.keys()) virtualKeys.add(key);
+      try { for (const key of Object.keys(real)) if (!scriptOwned(key) || isHostKey(key)) virtualKeys.add(key); } catch (_) { /* ignore */ }
+      for (const key of virtualKeys) {
+        if (hasOwn(key)) continue;
+        try {
+          const value = readValue(key);
+          Reflect.defineProperty(target, key, {
+            value,
+            writable: !(isHostKey(key) && !hasOwn(key)),
+            enumerable: HOST_GLOBAL_BASE.has(key) ? HOST_GLOBAL_BASE.get(key).enumerable : !isAlias(key),
+            configurable: true,
+          });
+        } catch (_) { /* ignore unreadable */ }
+      }
+      extensible = false;
+      return Reflect.preventExtensions(target);
+    },
+    isExtensible() {
+      return extensible && Reflect.isExtensible(target);
+    },
   });
-  return { proxy, state };
+  return {
+    proxy,
+    state,
+    setBindings(map) { bindings = map || null; },
+    enterDynamic() { dynamicDepth++; },
+    exitDynamic() { dynamicDepth = Math.max(0, dynamicDepth - 1); },
+  };
+}
+
+/** 无 ALS / 防逃逸：脚本作用域内的 Function 构造器与 eval 也在每代 proxy 上下文中运行。 */
+function createDynamicWrappers(lx, globalScope, timerRuntime, scriptConsole) {
+  const NativeFunction = typeof Function === 'function' ? Function : null;
+  const real = globalThis;
+  const globalProxy = globalScope.proxy;
+  const enterDynamic = () => { if (typeof globalScope.enterDynamic === 'function') globalScope.enterDynamic(); };
+  const exitDynamic = () => { if (typeof globalScope.exitDynamic === 'function') globalScope.exitDynamic(); };
+  let wrappedFunction;
+  let wrappedEval;
+  const shadowNames = [
+    'lx', 'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval',
+    'globalThis', 'global', 'window', 'self', 'top', 'parent', 'eval', 'Function',
+  ];
+  const shadowValues = () => [
+    lx, scriptConsole, timerRuntime.setTimeout, timerRuntime.setInterval, timerRuntime.clearTimeout, timerRuntime.clearInterval,
+    globalProxy, globalProxy, globalProxy, globalProxy, globalProxy, globalProxy,
+    wrappedEval, wrappedFunction,
+  ];
+  const compile = (params, body) => {
+    const factory = new NativeFunction(
+      ...shadowNames,
+      'return function(' + params.join(',') + '){\n' + body + '\n};',
+    );
+    return factory(...shadowValues());
+  };
+  wrappedFunction = function Function(...args) {
+    if (!NativeFunction) throw new TypeError('Function 不可用');
+    const body = args.length ? String(args[args.length - 1]) : '';
+    const params = args.slice(0, -1).map(String);
+    const compiled = compile(params, body);
+    return function dynamicFunction(...callArgs) {
+      let thisArg = this;
+      if (thisArg === undefined || thisArg === null || thisArg === real) thisArg = globalProxy;
+      enterDynamic();
+      try { return compiled.apply(thisArg, callArgs); }
+      finally { exitDynamic(); }
+    };
+  };
+  try {
+    wrappedFunction.prototype = NativeFunction ? NativeFunction.prototype : {};
+    if (NativeFunction && typeof Object.setPrototypeOf === 'function') Object.setPrototypeOf(wrappedFunction, NativeFunction);
+  } catch (_) { /* ignore */ }
+  wrappedEval = function wrappedEvalFn(code) {
+    if (typeof code !== 'string') return code;
+    const src = String(code);
+    let compiled;
+    try {
+      compiled = compile([], 'return (' + src + '\n);');
+    } catch (_) {
+      compiled = compile([], src);
+    }
+    enterDynamic();
+    try { return compiled.call(globalProxy); }
+    finally { exitDynamic(); }
+  };
+  return { Function: wrappedFunction, eval: wrappedEval };
 }
 
 /** 真正把脚本跑起来，返回 { handler, sources }。导入和恢复共用这一段 */
@@ -1270,30 +1494,34 @@ function executeScriptGeneration(key, executionText, fullText, scriptState, gene
   const sandbox = { inited: null, updateAlert: null };
   const lx = createHost(key, sandbox, fullText, { trackBackends: true });
   const timerRuntime = createScriptTimerRuntime(sandbox);
-  const sharedGlobal = generationShared || { nextId: 0, writeOwners: new Map(), ownedKeys: new Set() };
+  const sharedGlobal = generationShared || { nextId: 0, writeOwners: new Map(), ownedKeys: new Set(), lastValues: new Map() };
+  if (!sharedGlobal.lastValues) sharedGlobal.lastValues = new Map();
   const globalScope = createGenerationGlobal(lx, sharedGlobal, timerRuntime);
+  timerRuntime.callbackThis = globalScope.proxy;
   if (typeof lx.__setGenerationGlobalState === 'function') lx.__setGenerationGlobalState(globalScope.state);
-  // 脚本初始化阶段的 lx.request 允许执行；register 后替换为带代令牌+当前 job 校验的授权器。
+  if (typeof lx.__setGenerationGlobalProxy === 'function') lx.__setGenerationGlobalProxy(globalScope.proxy);
   if (typeof lx.__setRequestAuthorizer === 'function') {
     lx.__setRequestAuthorizer(() => ({ source: key, abandoned: false, initializing: true }));
   }
+  const scriptConsole = createScriptConsole(Boolean(scriptState.muted), scriptState.consoleLogs);
+  const wrappers = createDynamicWrappers(lx, globalScope, timerRuntime, scriptConsole);
+  globalScope.setBindings({ Function: wrappers.Function, eval: wrappers.eval, console: scriptConsole });
   const previous = globalThis.lx;
   try {
     globalThis.lx = lx;
-    const fn = new Function(
+    const factory = new Function(
       'lx', 'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval',
-      'globalThis', 'global', 'window', 'self', 'top', 'parent', executionText,
+      'globalThis', 'global', 'window', 'self', 'top', 'parent', 'eval', 'Function',
+      'return function(){\n' + executionText + '\n};',
     );
-    fn.call(
+    const runner = factory.call(
       globalScope.proxy,
-      lx,
-      createScriptConsole(Boolean(scriptState.muted), scriptState.consoleLogs),
-      timerRuntime.setTimeout,
-      timerRuntime.setInterval,
-      timerRuntime.clearTimeout,
-      timerRuntime.clearInterval,
+      lx, scriptConsole,
+      timerRuntime.setTimeout, timerRuntime.setInterval, timerRuntime.clearTimeout, timerRuntime.clearInterval,
       globalScope.proxy, globalScope.proxy, globalScope.proxy, globalScope.proxy, globalScope.proxy, globalScope.proxy,
+      wrappers.eval, wrappers.Function,
     );
+    runner.call(globalScope.proxy);
   } catch (e) {
     clearTimerRuntime(timerRuntime);
     fail('failed', t('音源脚本执行失败：{msg}', { msg: e && e.message ? e.message : String(e) }));
@@ -1304,7 +1532,12 @@ function executeScriptGeneration(key, executionText, fullText, scriptState, gene
   return { sandbox, lx, timerRuntime, globalState: globalScope.state };
 }
 
-/** 重新执行脚本构建新一代隔离宿主；仅在上代因 handler 被放弃/超时而退役后调用。 */
+/**
+ * 重新执行脚本构建新一代隔离宿主；仅在上代因 handler 被放弃/超时而退役后调用。
+ * 已知限制（详见 docs/luoxue-generation-isolation.md）：无 ALS 回退下，旧代被放弃/超时后的
+ * 下一个请求会重新执行一次脚本顶层代码，顶层初始化/缓存/闭包状态会重跑或重置；这是为了
+ * 保证旧 handler 任何异步续体都无法命中新代 lx 的安全代价，不引入 P1 回归。
+ */
 function createGenerationRuntime(key, executionText, fullText, scriptState, generationShared, hooks = {}) {
   const setup = executeScriptGeneration(key, executionText, fullText, scriptState, generationShared);
   if (typeof hooks.onSetup === 'function') hooks.onSetup(setup);
@@ -1384,7 +1617,7 @@ function loadInto(name, source, importedAt, extra = {}) {
 
   // 初始代：脚本里 const {EVENT_NAMES...} = globalThis.lx；通过注入的 per-generation globalThis
   // 代理隔离脚本全局写入，同时在执行期间临时设置真实 globalThis.lx 兼容宿主内部检测。
-  const generationShared = { nextId: 0, writeOwners: new Map(), ownedKeys: new Set() };
+  const generationShared = { nextId: 0, writeOwners: new Map(), ownedKeys: new Set(), lastValues: new Map() };
   const createGeneration = (hooks) => createGenerationRuntime(key, executionText, fullText, scriptState, generationShared, hooks);
   const setup = executeScriptGeneration(key, executionText, fullText, scriptState, generationShared);
   const lx = setup.lx;
@@ -1968,7 +2201,10 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     let result;
     if (invocationState) invocationState.active = job;
     try {
-      result = backendManager.withTrace(trace, () => runWithJobInvocation(job, () => genRawHandler(payload)));
+      const handlerThis = genLx && typeof genLx.__getGenerationGlobalProxy === 'function'
+        ? genLx.__getGenerationGlobalProxy()
+        : undefined;
+      result = backendManager.withTrace(trace, () => runWithJobInvocation(job, () => genRawHandler.call(handlerThis, payload)));
     } catch (e) {
       job.finished = true;
       if (invocationState && invocationState.active === job) invocationState.active = null;

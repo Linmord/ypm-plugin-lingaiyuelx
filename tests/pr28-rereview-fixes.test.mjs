@@ -130,6 +130,7 @@ function resetAll() {
   globalThis.__rrThirdResult = null;
   globalThis.__releaseOld = null;
   globalThis.__releaseThird = null;
+  globalThis.__rrObs = { releaseOld: null, releaseThird: null };
 }
 
 async function importSource(name, source) {
@@ -211,13 +212,13 @@ test('P1-1 无 ALS 回退：格1超时后格2启动，格1迟到 lx.request 被�
     if (payload.action !== 'musicUrl') throw new Error('unsupported');
     var phase = globalThis.__rrPhase;
     if (phase === 'old') {
-      await new Promise(function (resolve) { globalThis.__releaseOld = resolve; });
+      await new Promise(function (resolve) { globalThis.__rrObs.releaseOld = resolve; });
       return await new Promise(function (resolve) {
         requestCall(${JSON.stringify(aliases.old)}, '__rrLateResult', resolve);
       });
     }
     if (phase === 'third') {
-      await new Promise(function (resolve) { globalThis.__releaseThird = resolve; });
+      await new Promise(function (resolve) { globalThis.__rrObs.releaseThird = resolve; });
       return await new Promise(function (resolve) {
         requestCall(${JSON.stringify(aliases.third)}, '__rrThirdResult', resolve);
       });
@@ -275,7 +276,7 @@ test('P1-1 无 ALS 回退：格1超时后格2启动，格1迟到 lx.request 被�
 
     // 释放旧 job：其 await 之后迟到的 lx.request 必须被拒且不发 fetch
     const oldFetchBefore = fetchLog.filter((u) => u === OLD_URL).length;
-    globalThis.__releaseOld();
+    globalThis.__rrObs.releaseOld();
     const waitStart = Date.now();
     while (!globalThis.__rrLateResult && Date.now() - waitStart < 800) await sleep(10);
     assert.ok(globalThis.__rrLateResult, '旧 handler 迟到请求应被处理');
@@ -288,7 +289,7 @@ test('P1-1 无 ALS 回退：格1超时后格2启动，格1迟到 lx.request 被�
     globalThis.__rrPhase = 'third';
     const thirdPromise = entry.request('tx', 'flac', info, { deadline: Date.now() + 3000 });
     await sleep(20);
-    globalThis.__releaseThird();
+    globalThis.__rrObs.releaseThird();
     const thirdHit = await thirdPromise;
     assert.equal(thirdHit.url, GOOD_URL);
     assert.equal(globalThis.__rrThirdResult.code, '', '旧 job settle 后新 job 异步请求不应再被拒：' + JSON.stringify(globalThis.__rrThirdResult));
