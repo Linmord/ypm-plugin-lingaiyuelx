@@ -234,17 +234,26 @@ export async function artist({ id }) {
       console.warn('[qq] 读取歌手关注状态失败：' + cleanErrorText(e));
     }
   }
-  const rawAlbums = [...model.list(firstAlbums.albumList || firstAlbums.list)];
+  const firstPageItems = model.list(firstAlbums.albumList || firstAlbums.list);
+  const rawAlbums = [];
   const totalAlbums = Number(firstAlbums.total ?? firstAlbums.totalNum ?? 0) || 0;
   const albumKey = (item) => String(item?.albumMid || item?.albumMID || item?.mid || item?.albumID || item?.id || '');
-  const seenAlbums = new Set(rawAlbums.map(albumKey));
+  const seenAlbums = new Set();
+  for (const item of firstPageItems) {
+    if (rawAlbums.length >= ARTIST_ALBUM_MAX) break;
+    const aid = albumKey(item);
+    if (aid && seenAlbums.has(aid)) continue;
+    if (aid) seenAlbums.add(aid);
+    rawAlbums.push(item);
+  }
   const hasMoreAlbums = (page, offset, count) => {
     if (page?.hasMore != null) return Boolean(page.hasMore);
     if (totalAlbums > 0) return offset + count < totalAlbums;
     return count >= ARTIST_ALBUM_PAGE;
   };
-  let moreAlbums = rawAlbums.length > 0 && hasMoreAlbums(firstAlbums, 0, rawAlbums.length);
-  let begin = rawAlbums.length;
+  // begin 必须按服务端首页原始返回条数推进（去重只影响展示/追加），避免重复 key 导致下一页重取/漏取。
+  let moreAlbums = firstPageItems.length > 0 && hasMoreAlbums(firstAlbums, 0, firstPageItems.length);
+  let begin = firstPageItems.length;
   for (let page = 1; moreAlbums && rawAlbums.length < ARTIST_ALBUM_MAX && page < ARTIST_ALBUM_MAX_PAGES; page++) {
     if (totalAlbums > 0 && begin >= totalAlbums) break;
     let next;
@@ -1355,6 +1364,7 @@ async function fetchQQComments(bizType, bizId, { sort = 'hot', offset = 0, curso
     }, { session: credential });
   };
   let seqNo = decoded.seqNo;
+  let walkedTotal = 0;
   const cacheKey = `${bizType}:${mode}:${bizId}`;
   let cache = commentCursors.get(cacheKey);
   if (!cache || page === 0 || Date.now() - cache.at > COMMENT_CURSOR_TTL) {
@@ -1370,6 +1380,7 @@ async function fetchQQComments(bizType, bizId, { sort = 'hot', offset = 0, curso
       while (p < page) {
         const walked = await fetchPage(p, walk);
         const rows = model.list(walked?.CommentList?.Comments);
+        walkedTotal = Math.max(walkedTotal, Number(walked?.TotalCmNum ?? walked?.CommentList?.Total ?? 0) || 0);
         const last = rows[rows.length - 1];
         walk = last ? String(last.SeqNo || last.CmId || '') : '';
         if (!walk) break;
@@ -1378,6 +1389,10 @@ async function fetchQQComments(bizType, bizId, { sort = 'hot', offset = 0, curso
       }
       seqNo = cache.cursors.get(page) ?? '';
     }
+  }
+  if (page > 0 && !seqNo) {
+    // 越界/失效 offset 无法取到上一页 SeqNo 时直接返回空页，禁止用空游标重取第一页冒充第 N 页。
+    return { comments: [], total: walkedTotal, more: false, cursor: '', sorts: ['hot', 'new'] };
   }
   const data = await fetchPage(page, seqNo || '');
   const rows = model.list(data?.CommentList?.Comments);

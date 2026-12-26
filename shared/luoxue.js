@@ -29,27 +29,37 @@ import {
   normalizeCoreQuality, normalizeQualityMode, qualityModeFloor, CORE_QUALITIES,
 } from './audio-probe.js';
 
+import { getAsyncLocalStorage, setAsyncLocalStorageForTest } from './async-context.js';
+
 // 异步调用上下文：用于识别某个脚本 handler 实例是否已被放弃/超时，
 // 使其 await 之后迟到的 lx.request 在进入 trace/allowlist/网络前直接拒绝。
-let jobInvocationStorage = null;
-try {
-  const getBuiltinModule = typeof process !== 'undefined' && process && typeof process.getBuiltinModule === 'function'
-    ? process.getBuiltinModule.bind(process)
-    : null;
-  const hooks = getBuiltinModule ? getBuiltinModule('node:async_hooks') : null;
-  if (hooks && typeof hooks.AsyncLocalStorage === 'function') {
-    jobInvocationStorage = new hooks.AsyncLocalStorage();
-  }
-} catch (_) {
-  jobInvocationStorage = null;
-}
+// Node 控制台通过 shared/async-context.js 静态注入 AsyncLocalStorage（Node 18+ 可用）；
+// QuickJS/无 ALS 环境使用 runWithJobInvocation 维护的同步栈 + per-host 未收尾 abandoned job 集合回退。
+const fallbackInvocationStack = [];
 function runWithJobInvocation(job, fn) {
-  if (!jobInvocationStorage) return fn();
-  return jobInvocationStorage.run(job, fn);
+  const storage = getAsyncLocalStorage();
+  if (storage) return storage.run(job, fn);
+  if (!job) return fn();
+  fallbackInvocationStack.push(job);
+  try { return fn(); } finally { fallbackInvocationStack.pop(); }
 }
 function currentJobInvocation() {
-  if (!jobInvocationStorage) return null;
-  try { return jobInvocationStorage.getStore() || null; } catch (_) { return null; }
+  const storage = getAsyncLocalStorage();
+  if (storage) {
+    try { return storage.getStore() || null; } catch (_) { return null; }
+  }
+  return fallbackInvocationStack.length ? fallbackInvocationStack[fallbackInvocationStack.length - 1] : null;
+}
+function captureJobInvocation() {
+  const storage = getAsyncLocalStorage();
+  if (storage) {
+    try { return storage.getStore() || (fallbackInvocationStack.length ? fallbackInvocationStack[fallbackInvocationStack.length - 1] : null); } catch (_) { return null; }
+  }
+  return fallbackInvocationStack.length ? fallbackInvocationStack[fallbackInvocationStack.length - 1] : null;
+}
+/** 仅用于测试模拟无 ALS 环境（Node 18/QuickJS 回退路径）。 */
+export function setJobInvocationStorageForTest(storage) {
+  setAsyncLocalStorageForTest(storage);
 }
 
 /** 同时运行的音源上限，避免用户导入太多把内存吃满 */
@@ -495,6 +505,7 @@ function createScriptTimerRuntime(sandbox) {
   };
   runtime.setTimeout = (fn, delay = 0, ...args) => {
     if (!nativeSetTimeout || typeof fn !== 'function') return 0;
+    const boundInvocation = captureJobInvocation();
     const ms = Math.max(0, Number(delay) || 0);
     const initPending = runtime.loading && !(sandbox && sandbox.inited);
     const allowed = runtime.activeRequests > 0 || (initPending && ms <= INITED_WAIT);
@@ -504,14 +515,18 @@ function createScriptTimerRuntime(sandbox) {
     }
     const id = nativeSetTimeout(() => {
       runtime.timers.delete(id);
-      try {
-        const result = fn(...args);
-        if (result && typeof result.catch === 'function') {
-          result.catch((e) => console.warn('[luoxue] 音源定时回调异常: ' + (e && e.message ? e.message : e)));
+      const fire = () => {
+        try {
+          const result = fn(...args);
+          if (result && typeof result.catch === 'function') {
+            result.catch((e) => console.warn('[luoxue] 音源定时回调异常: ' + (e && e.message ? e.message : e)));
+          }
+        } catch (e) {
+          console.warn('[luoxue] 音源定时回调异常: ' + (e && e.message ? e.message : e));
         }
-      } catch (e) {
-        console.warn('[luoxue] 音源定时回调异常: ' + (e && e.message ? e.message : e));
-      }
+      };
+      if (boundInvocation) runWithJobInvocation(boundInvocation, fire);
+      else fire();
     }, ms);
     runtime.timers.add(id);
     return id;
@@ -925,7 +940,7 @@ const LX_MOBILE_DEFAULT_HEADERS = Object.freeze({
 
 function createHost(name, sandbox, sourceText, options = {}) {
   const trackBackends = Boolean(options && options.trackBackends === true);
-  const invocationState = { active: null };
+  const invocationState = { active: null, abandonedPending: new Set() };
   const handlers = {};
   const hostCrypto = typeof host !== 'undefined' && host.crypto ? host.crypto : null;
   const scriptInfo = parseScriptInfo(sourceText, name);
@@ -946,9 +961,15 @@ function createHost(name, sandbox, sourceText, options = {}) {
     },
     request(url, options, callback) {
       // 洛雪脚本用的是回调风格：request(url, opts, (err, resp, body) => {})
-      // Node/有 async_hooks 时用 AsyncLocalStorage 精确识别异步调用链；
-      // QuickJS 无 ALS 时退化为按脚本 host 记录最近活跃 job，仍可阻断已放弃 handler 的迟到请求。
-      const invocation = currentJobInvocation() || invocationState.active;
+      // Node/控制台有 ALS 时精确识别异步调用链；无 ALS 时按同步调用栈 + 未收尾 abandoned job 集合回退。
+      let invocation = currentJobInvocation();
+      if (!invocation && !getAsyncLocalStorage()) {
+        const active = invocationState.active;
+        const pendingAbandoned = invocationState.abandonedPending;
+        if (active && active.abandoned === true) invocation = active;
+        else if (pendingAbandoned && pendingAbandoned.size > 0) invocation = { source: name, abandoned: true };
+        else invocation = active || null;
+      }
       if (invocation && invocation.source === name && invocation.abandoned === true) {
         const abandonedErr = new Error('音源请求已放弃');
         abandonedErr.code = 'REQUEST_ABANDONED';
@@ -1525,12 +1546,14 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       prefetch: Boolean(options && (options.prefetch === true || options.live === false)),
       retryBypass: Boolean(options && options.retryBypass === true),
     });
+    const invocationState = lx && lx.__jobInvocationState;
     const job = {
       trace,
       source: key,
       finished: false,
       abandoned: false,
       abandonRequestsOnAbort: Boolean(options && options.abandonRequestsOnAbort === true),
+      invocationState,
       timer: null,
       promise: null,
       resolve: null,
@@ -1539,6 +1562,12 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       signalListener: null,
       emitTrace: null,
     };
+    const markJobAbandoned = () => {
+      if (job.abandoned) return;
+      job.abandoned = true;
+      if (invocationState && invocationState.abandonedPending) invocationState.abandonedPending.add(job);
+    };
+    job.markJobAbandoned = markJobAbandoned;
     let traceEmitted = false;
     const emitTrace = () => {
       if (traceEmitted) return;
@@ -1549,7 +1578,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     };
     job.emitTrace = emitTrace;
     const abandonTrace = (reason) => {
-      if (job.abandonRequestsOnAbort === true) job.abandoned = true;
+      if (job.abandonRequestsOnAbort === true) markJobAbandoned();
       if (trace.finalized) return false;
       let err = reason;
       if (!(err instanceof Error)) err = new Error(typeof reason === 'string' && reason ? reason : 'request abandoned');
@@ -1587,12 +1616,15 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       }
     }
     let result;
-    const invocationState = lx && lx.__jobInvocationState;
     if (invocationState) invocationState.active = job;
     try {
       result = backendManager.withTrace(trace, () => runWithJobInvocation(job, () => rawHandler(payload)));
     } catch (e) {
       job.finished = true;
+      if (invocationState) {
+        if (invocationState.abandonedPending) invocationState.abandonedPending.delete(job);
+        if (invocationState.active === job) invocationState.active = null;
+      }
       if (signal && job.signalListener && typeof signal.removeEventListener === 'function') {
         signal.removeEventListener('abort', job.signalListener);
       }
@@ -1603,6 +1635,10 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     }
     if (!thenable(result)) {
       job.finished = true;
+      if (invocationState) {
+        if (invocationState.abandonedPending) invocationState.abandonedPending.delete(job);
+        if (invocationState.active === job) invocationState.active = null;
+      }
       if (signal && job.signalListener && typeof signal.removeEventListener === 'function') {
         signal.removeEventListener('abort', job.signalListener);
       }
@@ -1651,17 +1687,22 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
       if (job.finished) return;
       const timeoutErr = new Error('script handler timeout');
       timeoutErr.code = 'HANDLER_TIMEOUT';
-      job.abandoned = true;
+      markJobAbandoned();
       settle(false, timeoutErr);
     }, handlerWatchdogMs);
+    const cleanupJobInvocation = () => {
+      if (!invocationState) return;
+      if (invocationState.abandonedPending) invocationState.abandonedPending.delete(job);
+      if (invocationState.active === job) invocationState.active = null;
+    };
     Promise.resolve(result).then(
       (value) => {
         settle(true, value);
-        if (invocationState && invocationState.active === job) invocationState.active = null;
+        cleanupJobInvocation();
       },
       (err) => {
         settle(false, err);
-        if (invocationState && invocationState.active === job) invocationState.active = null;
+        cleanupJobInvocation();
       },
     );
     return { sync: false, promise, job };
@@ -1743,7 +1784,8 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     activeJob = null;
     handlerActive = false;
     if (job) {
-      job.abandoned = true;
+      if (typeof job.markJobAbandoned === 'function') job.markJobAbandoned();
+      else job.abandoned = true;
       if (job.timer) {
         clearTimeout(job.timer);
         job.timer = null;
@@ -4578,7 +4620,7 @@ function buildResolveFlightKey({ scripts, source, quality, mode, musicInfo, retr
 
 async function deliverResolveOutcome(flight, outcome) {
   if (!outcome || typeof outcome !== 'object') return;
-  const active = flight.waiters.filter((caller) => caller && !caller.timedOut);
+  const active = flight.waiters.filter((caller) => caller && !caller.timedOut && !caller.cancelled);
   if (!active.length) return;
   if (outcome.hit) {
     const hit = outcome.hit;
@@ -4603,23 +4645,40 @@ async function deliverResolveOutcome(flight, outcome) {
 }
 
 async function deliverResolveFailure(flight, err) {
-  const active = flight.waiters.filter((caller) => caller && !caller.timedOut);
+  const active = flight.waiters.filter((caller) => caller && !caller.timedOut && !caller.cancelled);
   const chosen = active.find((caller) => !caller.suppressFailureNotice && caller.liveContext) || null;
   if (!chosen) return;
   try { await notifyResolutionFailure(chosen.notice, cleanErrorText(err)); } catch (_) { /* 忽略 */ }
 }
 
+function maybeAbortResolveFlight(flight) {
+  if (!flight || flight.settled) return;
+  const controller = flight.controller;
+  if (!controller || !controller.signal || controller.signal.aborted) return;
+  const waiters = Array.isArray(flight.waiters) ? flight.waiters : [];
+  const hasActiveWaiter = waiters.some((caller) => caller && !caller.cancelled && !caller.timedOut);
+  if (waiters.length > 0 && !hasActiveWaiter) {
+    try { controller.abort(new Error('all callers cancelled')); } catch (_) { /* ignore */ }
+    if (inFlightResolves.get(flight.key) === flight) inFlightResolves.delete(flight.key);
+  }
+}
+
 function startResolveFlight(key, caller, runner) {
-  const flight = { key, waiters: [caller], promise: null, startedAt: Date.now(), deadline: 0 };
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const flight = {
+    key, waiters: [caller], promise: null, startedAt: Date.now(), deadline: 0,
+    controller, signal: controller ? controller.signal : null, settled: false,
+  };
   flight.promise = (async () => {
     try {
-      const outcome = await runner();
+      const outcome = await runner(flight);
       await deliverResolveOutcome(flight, outcome);
       return outcome;
     } catch (err) {
       await deliverResolveFailure(flight, err);
       throw err;
     } finally {
+      flight.settled = true;
       if (inFlightResolves.get(key) === flight) inFlightResolves.delete(key);
     }
   })();
@@ -4633,24 +4692,47 @@ function startResolveFlight(key, caller, runner) {
 }
 
 function awaitResolveFlight(flight, deadline, caller, options = {}) {
+  const signal = caller && caller.signal;
+  if (signal && signal.aborted) {
+    if (caller) { caller.cancelled = true; caller.timedOut = true; }
+    maybeAbortResolveFlight(flight);
+    return Promise.resolve({ timedOut: true, cancelled: true });
+  }
   const hasDeadline = Number.isFinite(deadline);
   const waitMs = hasDeadline ? Math.max(0, deadline - Date.now()) : null;
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
-    const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
+    let onAbort = null;
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+        try { signal.removeEventListener('abort', onAbort); } catch (_) { /* ignore */ }
+      }
+    };
     const onValue = (value) => {
       if (settled) return;
       settled = true;
-      clearTimer();
+      cleanup();
       resolve({ timedOut: false, value });
     };
     const onError = (err) => {
       if (settled) return;
       settled = true;
-      clearTimer();
+      cleanup();
       reject(err);
     };
+    if (signal && typeof signal.addEventListener === 'function') {
+      onAbort = () => {
+        if (settled) return;
+        settled = true;
+        if (caller) { caller.cancelled = true; caller.timedOut = true; }
+        cleanup();
+        maybeAbortResolveFlight(flight);
+        resolve({ timedOut: true, cancelled: true });
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     flight.promise.then(onValue, onError);
     if (hasDeadline) {
       timer = setTimeout(() => {
@@ -4658,6 +4740,8 @@ function awaitResolveFlight(flight, deadline, caller, options = {}) {
         settled = true;
         timer = null;
         if (caller && options.markTimedOut !== false) caller.timedOut = true;
+        cleanup();
+        maybeAbortResolveFlight(flight);
         resolve({ timedOut: true });
       }, waitMs);
     }
@@ -4675,13 +4759,20 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
     clearPendingNotice(notice.trackId);
   }
   const key = buildResolveFlightKey({ scripts, source, quality, mode, musicInfo, retryBypass, crossPlatformFallback });
+  if (signal && signal.aborted) return null;
   const caller = {
     notice,
     liveContext,
     suppressFailureNotice: Boolean(suppressFailureNotice),
     timedOut: false,
+    cancelled: false,
+    signal,
   };
   let flight = inFlightResolves.get(key);
+  if (flight && flight.signal && flight.signal.aborted) {
+    inFlightResolves.delete(key);
+    flight = null;
+  }
   const sharedDeadline = Math.max(
     Number.isFinite(deadline) ? deadline : 0,
     Date.now() + Math.max(RESOLVE_BUDGET, PLAYER_RESOLVE_BUDGET),
@@ -4689,10 +4780,10 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
   if (flight) {
     flight.waiters.push(caller);
   } else {
-    flight = startResolveFlight(key, caller, async () => {
+    flight = startResolveFlight(key, caller, async (sharedFlight) => {
       let failureReason = '';
-      // 共享底层请求不受某一个等待者的短 deadline 取消：最短也按完整取址预算运行，
-      // 每个调用者仍由 awaitResolveFlight 按自己的 deadline 决定何时返回。
+      // 共享底层请求不绑定首个 caller 的 signal：只有全部 waiters 取消才 abort 底层；
+      // 每个调用者仍由 awaitResolveFlight 按自己的 deadline/signal 独立返回。
       const hit = await resolveFromScripts({
         scripts, source, quality, mode, musicInfo,
         notice: null,
@@ -4704,7 +4795,7 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
         retryBypass,
         crossPlatformFallback: crossPlatformFallback === true,
         suppressHitNotice: true,
-        signal,
+        signal: sharedFlight && sharedFlight.signal ? sharedFlight.signal : null,
         onFailure: (reason) => { failureReason = reason || failureReason; },
       });
       return { hit: hit || null, reason: failureReason || officialError || '', notifyFailure: true };
@@ -4716,6 +4807,7 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
   // 无 notice 的直调/测试与预取 caller 维持原有到点返回 null 语义。
   const liveWaitEligible = liveContext && live !== false && Boolean(notice) && !notice.silent;
   const waited = await awaitResolveFlight(flight, deadline, caller, { markTimedOut: !liveWaitEligible });
+  if (waited.cancelled) return null;
   if (waited.timedOut) {
     console.warn('[luoxue] 同曲取址等待超时（共享请求继续）: ' + source + ' ' + quality);
     if (!liveWaitEligible) return null;
@@ -4725,12 +4817,15 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
     const lateCapAt = Math.min(baseStartedAt + liveSharedWaitMaxMs, baseStartedAt + HOST_STREAM_SAFE_MAX_MS);
     if (lateCapAt <= Date.now()) {
       caller.timedOut = true;
+      maybeAbortResolveFlight(flight);
       console.warn('[luoxue] 同曲取址等待超时（达到上限，已放弃）: ' + source + ' ' + quality);
       return null;
     }
     const late = await awaitResolveFlight(flight, lateCapAt, caller, { markTimedOut: false });
+    if (late.cancelled) return null;
     if (late.timedOut) {
       caller.timedOut = true;
+      maybeAbortResolveFlight(flight);
       console.warn('[luoxue] 同曲取址等待超时（达到上限，已放弃）: ' + source + ' ' + quality);
       return null;
     }
@@ -4751,15 +4846,23 @@ export async function resolveUrl({ title, artist, duration, quality = '320k', si
     sourceSelectionSignature(),
     resolveScriptSignature(scripts),
   ].join('|');
-  const caller = { notice: null, liveContext: true, suppressFailureNotice: false, timedOut: false };
+  if (signal && signal.aborted) return null;
+  const caller = { notice: null, liveContext: true, suppressFailureNotice: false, timedOut: false, cancelled: false, signal };
   let flight = inFlightResolves.get(key);
+  if (flight && flight.signal && flight.signal.aborted) {
+    inFlightResolves.delete(key);
+    flight = null;
+  }
   if (flight) {
     flight.waiters.push(caller);
   } else {
-    flight = startResolveFlight(key, caller, async () => {
+    flight = startResolveFlight(key, caller, async (sharedFlight) => {
       // 脚本的 musicUrl 要的是平台自己的歌曲 ID，不是歌名。
       // 所以先按歌名去各平台搜出最匹配的 ID，再按「脚本支持哪个平台」逐个试。
-      const found = await findId({ title, artist, duration, sources: ['kw', 'kg', 'tx'] }).catch((e) => {
+      const found = await findId({
+        title, artist, duration, sources: ['kw', 'kg', 'tx'],
+        signal: sharedFlight && sharedFlight.signal ? sharedFlight.signal : null,
+      }).catch((e) => {
         console.warn('[luoxue] 按歌名搜索歌曲 ID 失败：' + cleanErrorText(e));
         return null;
       });
@@ -4790,13 +4893,14 @@ export async function resolveUrl({ title, artist, duration, quality = '320k', si
         scripts, source, quality, musicInfo,
         suppressFailureNotice: true,
         suppressHitNotice: true,
-        signal,
+        signal: sharedFlight && sharedFlight.signal ? sharedFlight.signal : null,
         onFailure: (reason) => { failureReason = reason || failureReason; },
       });
       return { hit: hit || null, reason: failureReason, notifyFailure: true };
     });
   }
   const waited = await awaitResolveFlight(flight, null, caller);
+  if (waited.cancelled) return null;
   return waited.value && waited.value.hit ? waited.value.hit : null;
 }
 

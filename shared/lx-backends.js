@@ -420,8 +420,56 @@ function normalizeBackendSnapshot(raw) {
   };
 }
 
+function emptyTombstones() {
+  return { sources: nullDict(), backends: nullDict() };
+}
+
+function normalizeTombstones(raw) {
+  const out = emptyTombstones();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const sources = raw.sources && typeof raw.sources === 'object' && !Array.isArray(raw.sources) ? raw.sources : null;
+  if (sources) {
+    for (const [source, at] of Object.entries(sources)) {
+      if (!source || isForbiddenKey(source)) continue;
+      const value = statsInt(at, Number.MAX_SAFE_INTEGER);
+      if (value) out.sources[source] = value;
+    }
+  }
+  const backends = raw.backends && typeof raw.backends === 'object' && !Array.isArray(raw.backends) ? raw.backends : null;
+  if (backends) {
+    for (const [source, table] of Object.entries(backends)) {
+      if (!source || isForbiddenKey(source) || !table || typeof table !== 'object' || Array.isArray(table)) continue;
+      const qs = nullDict();
+      for (const [key, at] of Object.entries(table)) {
+        if (!key || isForbiddenKey(key)) continue;
+        const value = statsInt(at, Number.MAX_SAFE_INTEGER);
+        if (value) qs[key] = value;
+      }
+      if (Object.keys(qs).length) out.backends[source] = qs;
+    }
+  }
+  return out;
+}
+
+function mergeTombstones(left, right) {
+  const out = emptyTombstones();
+  const add = (raw) => {
+    const t = normalizeTombstones(raw);
+    for (const [source, at] of Object.entries(t.sources)) out.sources[source] = Math.max(Number(out.sources[source]) || 0, at);
+    for (const [source, table] of Object.entries(t.backends)) {
+      if (!out.backends[source]) out.backends[source] = nullDict();
+      for (const [key, at] of Object.entries(table)) {
+        out.backends[source][key] = Math.max(Number(out.backends[source][key]) || 0, at);
+      }
+    }
+  };
+  add(left);
+  add(right);
+  return out;
+}
+
 function emptyStatsState() {
-  return { version: BACKEND_STATS_VERSION, updatedAt: 0, sources: nullDict() };
+  return { version: BACKEND_STATS_VERSION, updatedAt: 0, sources: nullDict(), tombstones: emptyTombstones() };
 }
 
 function normalizeStatsState(raw) {
@@ -429,6 +477,7 @@ function normalizeStatsState(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return state;
   if (Number(raw.version) !== BACKEND_STATS_VERSION) return state;
   if (Number.isFinite(Number(raw.updatedAt))) state.updatedAt = Number(raw.updatedAt);
+  state.tombstones = normalizeTombstones(raw.tombstones);
   const sources = raw.sources && typeof raw.sources === 'object' && !Array.isArray(raw.sources) ? raw.sources : null;
   if (!sources) return state;
   for (const [source, table] of Object.entries(sources)) {
@@ -570,6 +619,177 @@ function mergeStatsStates(diskRaw, localRaw) {
     if (Object.keys(table).length) out.sources[source] = table;
   }
   return normalizeStatsState(out);
+}
+
+const ADDITIVE_STATS_FIELDS = [
+  'calls', 'ok', 'fail', 'timeouts', 'blocked', 'unattributed',
+  'httpOk', 'httpFail', 'totalMs', 'completed', 'autoSkipped',
+  'lateCompletions', 'abandonedFailures',
+];
+
+function stableStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
+  const keys = Object.keys(value).sort();
+  return '{' + keys.map((key) => JSON.stringify(key) + ':' + stableStringify(value[key])).join(',') + '}';
+}
+
+function cloneSnapshot(value) {
+  if (!value || typeof value !== 'object') return null;
+  try { return JSON.parse(JSON.stringify(value)); } catch (_) { return null; }
+}
+
+function snapshotActivity(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object') return 0;
+  let max = Math.max(
+    Number(snapshot.lastSeen) || 0,
+    Number(snapshot.firstSeen) || 0,
+    Number(snapshot.lastOkAt) || 0,
+    Number(snapshot.lastAutoReenabledAt) || 0,
+  );
+  for (const table of Object.values(snapshot.routes || {})) {
+    for (const cell of Object.values(table || {})) {
+      if (!cell || typeof cell !== 'object') continue;
+      max = Math.max(
+        max,
+        Number(cell.lastSeen) || 0,
+        Number(cell.lastSuccessAt) || 0,
+        Number(cell.autoSkipLastFailureAt) || 0,
+      );
+    }
+  }
+  return max;
+}
+
+function tombstoneAtFor(tombstones, source, key) {
+  if (!tombstones) return 0;
+  const sourceAt = Number(tombstones.sources && tombstones.sources[source]) || 0;
+  const backendAt = Number(tombstones.backends && tombstones.backends[source] && tombstones.backends[source][key]) || 0;
+  return Math.max(sourceAt, backendAt);
+}
+
+function isTombstoned(tombstones, source, key, snapshot) {
+  const at = tombstoneAtFor(tombstones, source, key);
+  if (!at) return false;
+  return at >= snapshotActivity(snapshot);
+}
+
+function snapshotCountersDelta(localSnap, baseSnap) {
+  const fields = {};
+  let any = false;
+  for (const field of ADDITIVE_STATS_FIELDS) {
+    const delta = Math.max(0, (Number(localSnap && localSnap[field]) || 0) - (Number(baseSnap && baseSnap[field]) || 0));
+    fields[field] = delta;
+    if (delta > 0) any = true;
+  }
+  const abandonedByPlatform = nullDict();
+  const localAbandoned = normalizeAbandonedByPlatform(localSnap && localSnap.abandonedByPlatform);
+  const baseAbandoned = normalizeAbandonedByPlatform(baseSnap && baseSnap.abandonedByPlatform);
+  for (const [platform, count] of Object.entries(localAbandoned)) {
+    const delta = Math.max(0, count - (Number(baseAbandoned[platform]) || 0));
+    if (delta > 0) { abandonedByPlatform[platform] = delta; any = true; }
+  }
+  const routes = nullDict();
+  for (const [platform, table] of Object.entries((localSnap && localSnap.routes) || {})) {
+    if (isForbiddenKey(platform) || !table || typeof table !== 'object') continue;
+    const baseTable = baseSnap && baseSnap.routes && baseSnap.routes[platform] ? baseSnap.routes[platform] : {};
+    for (const [quality, cell] of Object.entries(table)) {
+      if (isForbiddenKey(quality) || !cell || typeof cell !== 'object') continue;
+      const baseCell = baseTable[quality] || {};
+      const dCalls = Math.max(0, (Number(cell.calls) || 0) - (Number(baseCell.calls) || 0));
+      const dOk = Math.max(0, (Number(cell.ok) || 0) - (Number(baseCell.ok) || 0));
+      const dFail = Math.max(0, (Number(cell.fail) || 0) - (Number(baseCell.fail) || 0));
+      if (!dCalls && !dOk && !dFail) continue;
+      if (!routes[platform]) routes[platform] = nullDict();
+      routes[platform][quality] = { calls: dCalls, ok: dOk, fail: dFail };
+      any = true;
+    }
+  }
+  return { fields, abandonedByPlatform, routes, any };
+}
+
+function bumpLocalTombstoneActivity(snapshot, localSourceTombstoneAt, localBackendTombstoneAt) {
+  const at = Math.max(Number(localSourceTombstoneAt) || 0, Number(localBackendTombstoneAt) || 0);
+  if (!at || !snapshot) return;
+  const bump = at + 1;
+  if (snapshotActivity(snapshot) <= at) {
+    snapshot.lastSeen = Math.max(Number(snapshot.lastSeen) || 0, bump);
+    if ((Number(snapshot.calls) || 0) > 0 || (Number(snapshot.ok) || 0) > 0 || (Number(snapshot.fail) || 0) > 0) {
+      if ((Number(snapshot.lastOkAt) || 0) > 0) snapshot.lastOkAt = Math.max(snapshot.lastOkAt, bump);
+    }
+    for (const table of Object.values(snapshot.routes || {})) {
+      for (const cell of Object.values(table || {})) {
+        if (!cell || typeof cell !== 'object') continue;
+        if ((Number(cell.calls) || 0) > 0 || (Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) > 0) {
+          cell.lastSeen = Math.max(Number(cell.lastSeen) || 0, bump);
+          if ((Number(cell.lastSuccessAt) || 0) > 0) cell.lastSuccessAt = Math.max(cell.lastSuccessAt, bump);
+        }
+      }
+    }
+  }
+}
+
+function applyLocalDeltaToDiskEntry(diskEntry, localSnap, delta) {
+  if (diskEntry) {
+    const merged = mergeBackendSnapshots(diskEntry, localSnap);
+    for (const field of ADDITIVE_STATS_FIELDS) {
+      merged[field] = (Number(diskEntry[field]) || 0) + (Number(delta.fields[field]) || 0);
+    }
+    const abandoned = nullDict();
+    for (const [platform, count] of Object.entries(normalizeAbandonedByPlatform(diskEntry.abandonedByPlatform))) abandoned[platform] = count;
+    for (const [platform, count] of Object.entries(delta.abandonedByPlatform)) {
+      abandoned[platform] = (Number(abandoned[platform]) || 0) + (Number(count) || 0);
+    }
+    merged.abandonedByPlatform = abandoned;
+    const routes = nullDict();
+    const platforms = new Set([
+      ...Object.keys(merged.routes || {}),
+      ...Object.keys(diskEntry.routes || {}),
+      ...Object.keys(localSnap.routes || {}),
+    ]);
+    for (const platform of platforms) {
+      if (isForbiddenKey(platform)) continue;
+      const qualities = new Set([
+        ...Object.keys((merged.routes && merged.routes[platform]) || {}),
+        ...Object.keys((diskEntry.routes && diskEntry.routes[platform]) || {}),
+        ...Object.keys((localSnap.routes && localSnap.routes[platform]) || {}),
+      ]);
+      const qs = nullDict();
+      for (const quality of qualities) {
+        if (isForbiddenKey(quality)) continue;
+        const baseCell = diskEntry.routes && diskEntry.routes[platform] ? diskEntry.routes[platform][quality] : null;
+        const mergedCell = merged.routes && merged.routes[platform] ? merged.routes[platform][quality] : null;
+        const dCell = delta.routes[platform] ? delta.routes[platform][quality] : null;
+        if (!baseCell && !mergedCell && !dCell) continue;
+        const cell = mergedCell ? { ...mergedCell } : {};
+        cell.calls = (Number(baseCell && baseCell.calls) || 0) + (Number(dCell && dCell.calls) || 0);
+        cell.ok = (Number(baseCell && baseCell.ok) || 0) + (Number(dCell && dCell.ok) || 0);
+        cell.fail = (Number(baseCell && baseCell.fail) || 0) + (Number(dCell && dCell.fail) || 0);
+        qs[quality] = cell;
+      }
+      if (Object.keys(qs).length) routes[platform] = qs;
+    }
+    merged.routes = routes;
+    return normalizeBackendSnapshot(merged);
+  }
+  const out = cloneSnapshot(localSnap) || {};
+  for (const field of ADDITIVE_STATS_FIELDS) out[field] = Number(delta.fields[field]) || 0;
+  out.abandonedByPlatform = delta.abandonedByPlatform;
+  const routes = nullDict();
+  for (const [platform, table] of Object.entries(localSnap.routes || {})) {
+    if (isForbiddenKey(platform) || !table || typeof table !== 'object') continue;
+    const qs = nullDict();
+    for (const [quality, cell] of Object.entries(table)) {
+      if (isForbiddenKey(quality) || !cell || typeof cell !== 'object') continue;
+      const dCell = delta.routes[platform] ? delta.routes[platform][quality] : null;
+      if (!dCell) continue;
+      const next = { ...cell, calls: dCell.calls || 0, ok: dCell.ok || 0, fail: dCell.fail || 0 };
+      qs[quality] = next;
+    }
+    if (Object.keys(qs).length) routes[platform] = qs;
+  }
+  out.routes = routes;
+  return normalizeBackendSnapshot(out);
 }
 
 /**
@@ -1038,6 +1258,18 @@ export function createBackendManager({ files = () => null, store = null, now = (
   let statsHydrated = false;
   let persistTimer = null;
   let statsDirty = false;
+  const statsBaseline = new Map();
+  const localSourceTombstones = new Map();
+  const localBackendTombstones = new Map();
+  const statsKey = (source, key) => String(source || '') + '\u0000' + String(key || '');
+  const clearBaselineForBackend = (source, key) => { statsBaseline.delete(statsKey(source, key)); };
+  const clearBaselineForSource = (source) => {
+    const prefix = String(source || '') + '\u0000';
+    for (const key of [...statsBaseline.keys()]) {
+      if (key.startsWith(prefix)) statsBaseline.delete(key);
+    }
+    localBackendTombstones.delete(String(source || ''));
+  };
   const statsDelay = Number.isFinite(Number(persistDebounceMs)) ? Math.max(0, Number(persistDebounceMs)) : STATS_DEBOUNCE_MS;
 
   function filesApi() {
@@ -1178,12 +1410,14 @@ export function createBackendManager({ files = () => null, store = null, now = (
       }
       for (const [key, snapshot] of Object.entries(table || {})) {
         if (isForbiddenKey(key) || rt.backends.has(key)) continue;
+        if (isTombstoned(state.tombstones, source, key, snapshot)) continue;
         const b = emptyRuntime();
         b.key = key;
         b.restored = true;
         b.liveCalls = 0;
         applySnapshotToRuntime(b, snapshot);
         rt.backends.set(key, b);
+        statsBaseline.set(statsKey(source, key), cloneSnapshot(snapshotBackend(b)));
       }
     }
   }
@@ -1325,43 +1559,113 @@ export function createBackendManager({ files = () => null, store = null, now = (
       clearTimeout(persistTimer);
       persistTimer = null;
     }
+    const nowAt = now();
     const disk = readStatsFile();
-    const local = collectStatsState();
-    let baseDisk = disk;
+    const tombstones = mergeTombstones(disk.tombstones, null);
     const deleteSource = options && typeof options.deleteSource === 'string' ? options.deleteSource.trim() : '';
     const deleteBackend = options && options.deleteBackend && typeof options.deleteBackend === 'object' ? options.deleteBackend : null;
-    if (deleteSource) {
-      if (baseDisk.sources && Object.prototype.hasOwnProperty.call(baseDisk.sources, deleteSource)) {
-        const nextSources = nullDict();
-        for (const [source, table] of Object.entries(baseDisk.sources)) {
-          if (source !== deleteSource) nextSources[source] = table;
-        }
-        baseDisk = { ...baseDisk, sources: nextSources };
-      }
-      if (local.sources && Object.prototype.hasOwnProperty.call(local.sources, deleteSource)) {
-        const nextLocal = nullDict();
-        for (const [source, table] of Object.entries(local.sources)) {
-          if (source !== deleteSource) nextLocal[source] = table;
-        }
-        local.sources = nextLocal;
+    const replaceAll = Boolean(options && options.replaceAll);
+
+    const localEntries = [];
+    for (const [source, rt] of runtimes.entries()) {
+      if (!source || isForbiddenKey(source) || !rt || !rt.backends) continue;
+      for (const [key, b] of rt.backends.entries()) {
+        if (!key || isForbiddenKey(key) || !shouldPersistBackend(b)) continue;
+        const rawSnap = snapshotBackend(b);
+        const snap = cloneSnapshot(rawSnap);
+        const localBackendAt = localBackendTombstones.get(source) ? localBackendTombstones.get(source).get(key) : 0;
+        bumpLocalTombstoneActivity(snap, localSourceTombstones.get(source), localBackendAt);
+        const base = statsBaseline.get(statsKey(source, key)) || null;
+        const changed = !base || stableStringify(rawSnap) !== stableStringify(base);
+        localEntries.push({ source, key, snap, rawSnap, base, changed });
       }
     }
-    if (deleteBackend) {
+    const maxActivityFor = (source, key) => {
+      let max = 0;
+      const diskTable = disk.sources && disk.sources[source];
+      if (diskTable) {
+        if (key) {
+          if (diskTable[key]) max = Math.max(max, snapshotActivity(diskTable[key]));
+        } else {
+          for (const snap of Object.values(diskTable)) max = Math.max(max, snapshotActivity(snap));
+        }
+      }
+      for (const entry of localEntries) {
+        if (entry.source !== source) continue;
+        if (key && entry.key !== key) continue;
+        max = Math.max(max, snapshotActivity(entry.snap));
+      }
+      return max;
+    };
+
+    if (replaceAll) {
+      let maxActivity = maxActivityFor('', '');
+      const sourcesToTombstone = new Set(Object.keys(disk.sources || {}));
+      for (const entry of localEntries) sourcesToTombstone.add(entry.source);
+      for (const source of sourcesToTombstone) {
+        if (!source || isForbiddenKey(source)) continue;
+        maxActivity = Math.max(maxActivity, maxActivityFor(source, ''));
+      }
+      const at = Math.max(nowAt, maxActivity, ...Object.values(tombstones.sources).map((v) => Number(v) || 0).map((v) => v + 1), 1);
+      for (const source of sourcesToTombstone) {
+        if (!source || isForbiddenKey(source)) continue;
+        tombstones.sources[source] = Math.max(Number(tombstones.sources[source]) || 0, at);
+        localSourceTombstones.set(source, tombstones.sources[source]);
+      }
+    } else if (deleteSource) {
+      const existingAt = Number(tombstones.sources[deleteSource]) || 0;
+      const at = Math.max(nowAt, existingAt + 1, maxActivityFor(deleteSource, ''));
+      tombstones.sources[deleteSource] = at;
+      localSourceTombstones.set(deleteSource, at);
+    } else if (deleteBackend) {
       const source = String(deleteBackend.source || '').trim();
       const key = String(deleteBackend.key || '').trim();
       if (source && key && !isForbiddenKey(source) && !isForbiddenKey(key)) {
-        if (baseDisk.sources && baseDisk.sources[source] && baseDisk.sources[source][key]) {
-          delete baseDisk.sources[source][key];
-          if (!Object.keys(baseDisk.sources[source]).length) delete baseDisk.sources[source];
-        }
+        if (!tombstones.backends[source]) tombstones.backends[source] = nullDict();
+        const existingAt = Number(tombstones.backends[source][key]) || 0;
+        const at = Math.max(nowAt, existingAt + 1, maxActivityFor(source, key));
+        tombstones.backends[source][key] = at;
+        if (!localBackendTombstones.has(source)) localBackendTombstones.set(source, new Map());
+        localBackendTombstones.get(source).set(key, at);
       }
     }
-    const replaceAll = Boolean(options && options.replaceAll);
-    const merged = replaceAll ? normalizeStatsState(local) : mergeStatsStates(baseDisk, local);
-    const diskSourcesJson = JSON.stringify(disk.sources || {});
-    const mergedSourcesJson = JSON.stringify(merged.sources || {});
+
+    const mergedSources = nullDict();
+    for (const [source, table] of Object.entries(disk.sources || {})) {
+      if (isForbiddenKey(source) || !table || typeof table !== 'object') continue;
+      for (const [key, snapshot] of Object.entries(table)) {
+        if (isForbiddenKey(key) || !snapshot) continue;
+        if (isTombstoned(tombstones, source, key, snapshot)) continue;
+        if (!mergedSources[source]) mergedSources[source] = nullDict();
+        mergedSources[source][key] = cloneSnapshot(snapshot);
+      }
+    }
+    for (const entry of localEntries) {
+      if (!entry.changed) continue;
+      if (isTombstoned(tombstones, entry.source, entry.key, entry.snap)) continue;
+      const existing = mergedSources[entry.source] && mergedSources[entry.source][entry.key]
+        ? mergedSources[entry.source][entry.key]
+        : null;
+      const delta = snapshotCountersDelta(entry.snap, entry.base);
+      const next = applyLocalDeltaToDiskEntry(existing, entry.snap, delta);
+      if (!next) continue;
+      if (!mergedSources[entry.source]) mergedSources[entry.source] = nullDict();
+      mergedSources[entry.source][entry.key] = next;
+    }
+
+    const merged = normalizeStatsState({
+      version: BACKEND_STATS_VERSION,
+      updatedAt: nowAt,
+      sources: mergedSources,
+      tombstones,
+    });
+    const diskSourcesJson = stableStringify(disk.sources || {});
+    const mergedSourcesJson = stableStringify(merged.sources || {});
+    const diskTombstonesJson = stableStringify(disk.tombstones || emptyTombstones());
+    const mergedTombstonesJson = stableStringify(merged.tombstones || emptyTombstones());
     const hasEntries = Object.keys(merged.sources || {}).length > 0;
-    const changed = replaceAll || Boolean(deleteSource) || Boolean(deleteBackend) || mergedSourcesJson !== diskSourcesJson;
+    const changed = replaceAll || Boolean(deleteSource) || Boolean(deleteBackend)
+      || mergedSourcesJson !== diskSourcesJson || mergedTombstonesJson !== diskTombstonesJson;
     const hasStorage = Boolean(filesApi()) || Boolean(store && typeof store.set === 'function' && typeof store.get === 'function');
     if (!hasStorage) {
       statsDirty = false;
@@ -1375,12 +1679,15 @@ export function createBackendManager({ files = () => null, store = null, now = (
       statsDirty = false;
       return merged;
     }
-    if (changed) merged.updatedAt = now();
+    merged.updatedAt = nowAt;
     try {
       writeStatsPayload(merged);
       statsDirty = false;
+      for (const entry of localEntries) {
+        statsBaseline.set(statsKey(entry.source, entry.key), cloneSnapshot(entry.rawSnap));
+      }
     } catch (_) {
-      // 统计落盘失败不得影响请求/播放：保留 dirty 并延后重试。
+      // 统计落盘失败不得影响请求/播放：保留 dirty（不推进基线）并延后重试。
       statsDirty = true;
       armStatsRetry();
     }
@@ -1682,7 +1989,10 @@ export function createBackendManager({ files = () => null, store = null, now = (
         }
       }
     }
-    if (resetStatsFlag) writeStatsNow({ deleteBackend: { source: name, key } });
+    if (resetStatsFlag) {
+      clearBaselineForBackend(name, key);
+      writeStatsNow({ deleteBackend: { source: name, key } });
+    }
     else if (changed || resetCooldown || remove || disableAutoSkip) schedulePersistStats();
     const listed = listSource(name);
     return listed.backends.find((b) => b.key === key) || null;
@@ -1773,16 +2083,19 @@ export function createBackendManager({ files = () => null, store = null, now = (
   function resetStats(source, backendKey) {
     const name = String(source || '').trim();
     if (!name) throw new Error('缺少音源名称');
+    ensureHydrated();
     const rt = peekRuntime(name);
     if (backendKey) {
       const key = String(backendKey).trim();
       if (rt && rt.backends.has(key)) resetRuntimeStats(rt.backends.get(key));
+      clearBaselineForBackend(name, key);
       writeStatsNow({ deleteBackend: { source: name, key } });
     } else {
       if (rt) {
         for (const b of rt.backends.values()) resetRuntimeStats(b);
         rt.traces = [];
       }
+      clearBaselineForSource(name);
       writeStatsNow({ deleteSource: name });
     }
     return listSource(name);
@@ -1935,6 +2248,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     if (!name) return;
     ensureHydrated();
     sourceAllowlists.delete(name);
+    clearBaselineForSource(name);
     const rt = runtimes.get(name);
     if (rt) {
       if (rt.timer) clearTimeout(rt.timer);
@@ -1964,6 +2278,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     }
     runtimes.clear();
     sourceAllowlists.clear();
+    statsBaseline.clear();
     statsHydrated = true;
     writePolicies(emptyPolicyState());
     writeStatsNow({ replaceAll: true });
@@ -1976,6 +2291,7 @@ export function createBackendManager({ files = () => null, store = null, now = (
     }
     runtimes.clear();
     sourceAllowlists.clear();
+    statsBaseline.clear();
     statsHydrated = true;
   }
 

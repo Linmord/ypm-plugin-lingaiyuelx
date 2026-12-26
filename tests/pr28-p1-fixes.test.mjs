@@ -272,8 +272,8 @@ test('P1-2：双 manager 共享统计文件单调合并，A 写后 B flush 不�
   d.flushStats();
   for (let i = 0; i < 4; i++) { c.flushStats(); d.flushStats(); }
   const shared = JSON.parse(map.get(BACKEND_STATS_FILE)).sources['共享源']['api.pr28-shared.test/music/url'];
-  assert.equal(shared.ok, 1, '并发双方各记 1 次取 max，不因重复 flush 变成 2/4/8');
-  assert.equal(shared.routes.tx.flac.ok, 1);
+  assert.equal(shared.ok, 2, '并发双方各记 1 次应按增量合并为 2，不因重复 flush 变成 4/8');
+  assert.equal(shared.routes.tx.flac.ok, 2);
 });
 
 test('P2：统计写失败保留 dirty 并在下次 flush 重试；支持 tmp+rename 原子写', () => {

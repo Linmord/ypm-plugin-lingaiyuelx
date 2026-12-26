@@ -553,6 +553,58 @@ runCase('评论/歌手/专辑 model 向后兼容字段；未支持扩展不再�
   }
 });
 
+runCase('QQ 歌手专辑：首页重复 key 去重展示但仍按服务端原始条数推进 begin', async () => {
+  reset(async (call) => {
+    if (call.method === 'GetSingerDetail') return cgiOk({ singer_list: [{ basic_info: { mid: 'artDup', name: '歌手Dup' }, ex_info: { desc: '简介' } }] });
+    if (call.method === 'GetSingerSongList') return cgiOk({ songList: [] });
+    if (call.method === 'GetAlbumList') {
+      const { begin, number } = call.param;
+      assert.equal(number, 100);
+      if (begin === 0) {
+        const items = range(1, 100).map(qqAlbum);
+        // 首页原始返回 100 条，其中尾部 4 条与前面重复（唯一 96 个 key）
+        return cgiOk({ albumList: items.slice(0, 96).concat(items.slice(0, 4)), total: 250 });
+      }
+      if (begin === 100) return cgiOk({ albumList: range(101, 100).map(qqAlbum), total: 250 });
+      return cgiOk({ albumList: [], total: 250 });
+    }
+    return cgiOk({});
+  });
+  const result = await qq.artist({ id: 'artDup' });
+  const begins = qqCalls('GetAlbumList').map((c) => c.param.begin);
+  assert.deepEqual(begins.slice(0, 2), [0, 100], '下一页 begin 必须按首页服务端原始返回 100 条推进，而非去重后的 96');
+  const ids = result.albums.map((a) => a.id);
+  assert.equal(new Set(ids).size, ids.length, '展示列表不应包含重复专辑');
+  assert.equal(ids.length, 196, '首页去重后 96 + 第二页 100');
+});
+
+runCase('QQ 评论：offset/cursor 取不到 SeqNo 时返回空页，不重复第一页', async () => {
+  reset(async (call) => {
+    if (call.method === 'GetHotCommentList') {
+      return cgiOk({ CommentList: { Comments: [], HasMore: 1, Total: 45 }, TotalCmNum: 45 });
+    }
+    return cgiOk({});
+  });
+  const res = await qq.comments({ id: '555666', sort: 'hot', offset: 20 });
+  assert.equal(res.comments.length, 0);
+  assert.equal(res.more, false);
+  assert.equal(res.cursor, '');
+  assert.equal(res.total, 45);
+  let hotCalls = qqCalls('GetHotCommentList');
+  assert.equal(hotCalls.length, 1, '只应请求 page0 尝试取 SeqNo，不得再用空 SeqNo 请求 page1');
+  assert.equal(hotCalls[0].param.PageNum, 0);
+  assert.equal(hotCalls[0].param.LastCommentSeqNo, '');
+
+  calls.length = 0;
+  const stale = await qq.comments({ id: '555666', sort: 'hot', cursor: '2:' });
+  assert.equal(stale.comments.length, 0);
+  assert.equal(stale.more, false);
+  assert.equal(stale.cursor, '');
+  hotCalls = qqCalls('GetHotCommentList');
+  assert.equal(hotCalls.length, 1, 'stale cursor 缺 SeqNo 同样只走 walk，不得请求 page2');
+  assert.equal(hotCalls[0].param.PageNum, 0);
+});
+
 after(() => {
   setImmediate(() => process.exit(failed ? 1 : 0));
 });

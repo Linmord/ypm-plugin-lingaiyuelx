@@ -12,6 +12,21 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/
 const DURATION_TOLERANCE = 5;
 const VARIANT = /cover|翻自|翻唱|DJ|片段|伴奏|纯音乐|Live|现场|remix|混音|抖音|铃声|钢琴|小提琴|吉他|古筝|二胡|长笛|萨克斯|八音盒|口琴|手风琴|乐器|演奏|翻奏|纯享|和声|降调|升调|加速|慢速|男声|女声|童声|群星|合辑|串烧|medley|instrumental|piano|violin|guitar|karaoke|acoustic/i;
 
+function combinedSearchSignal(signal, timeoutMs = 12000) {
+  const timeoutSignal = AbortSignal.timeout(cappedTimeoutMs(Number(timeoutMs) || 12000));
+  if (!signal) return timeoutSignal;
+  if (typeof AbortSignal.any === 'function') {
+    try { return AbortSignal.any([signal, timeoutSignal]); } catch (_) { /* fall through */ }
+  }
+  const controller = new AbortController();
+  const abortWith = (reason) => { try { controller.abort(reason); } catch (_) { try { controller.abort(); } catch (_) { /* ignore */ } } };
+  if (signal.aborted) abortWith(signal.reason);
+  else if (typeof signal.addEventListener === 'function') signal.addEventListener('abort', () => abortWith(signal.reason), { once: true });
+  if (timeoutSignal.aborted) abortWith(timeoutSignal.reason);
+  else if (typeof timeoutSignal.addEventListener === 'function') timeoutSignal.addEventListener('abort', () => abortWith(timeoutSignal.reason), { once: true });
+  return controller.signal;
+}
+
 const decode = (value) => String(value ?? '')
   .replace(/&nbsp;/g, ' ').replace(/&apos;/g, "'").replace(/&quot;/g, '"')
   .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
@@ -72,7 +87,7 @@ async function searchKuwo(title, artist, options = {}) {
     '&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1';
   const r = await fetch(url, {
     headers: { 'User-Agent': UA, Referer: 'https://www.kuwo.cn/' },
-    signal: options.signal || AbortSignal.timeout(cappedTimeoutMs(Number(options.timeoutMs) || 12000)),
+    signal: combinedSearchSignal(options.signal, options.timeoutMs),
   });
   if (!r.ok) throw new Error('kuwo ' + r.status);
   const body = looseJson(await r.text());
@@ -91,7 +106,7 @@ async function searchKugou(title, artist, options = {}) {
     + '&page=1&pagesize=30&platform=WebFilter&userid=-1&clientver=2000';
   const r = await fetch(url, {
     headers: { 'User-Agent': UA, Referer: 'https://www.kugou.com/' },
-    signal: options.signal || AbortSignal.timeout(cappedTimeoutMs(Number(options.timeoutMs) || 12000)),
+    signal: combinedSearchSignal(options.signal, options.timeoutMs),
   });
   if (!r.ok) throw new Error('kugou ' + r.status);
   const j = await r.json();
@@ -114,7 +129,7 @@ async function searchQq(title, artist, options = {}) {
     + '&format=json&n=30&p=1';
   const r = await fetch(url, {
     headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' },
-    signal: options.signal || AbortSignal.timeout(cappedTimeoutMs(Number(options.timeoutMs) || 12000)),
+    signal: combinedSearchSignal(options.signal, options.timeoutMs),
   });
   if (!r.ok) throw new Error('qq ' + r.status);
   const j = await r.json();
@@ -134,13 +149,14 @@ const SEARCHERS = { kw: searchKuwo, kg: searchKugou, tx: searchQq };
  * 搜出最匹配的候选，返回 { source, musicInfo } 供洛雪脚本使用。
  * @returns {Promise<{source: string, item: object} | null>}
  */
-export async function findId({ title, artist, duration, sources = ['kw', 'kg', 'tx'] }) {
+export async function findId({ title, artist, duration, sources = ['kw', 'kg', 'tx'], signal = null }) {
   if (!title) return null;
   for (const source of sources) {
+    if (signal && signal.aborted) return null;
     const searcher = SEARCHERS[source];
     if (!searcher) continue;
     try {
-      const list = await searcher(title, artist);
+      const list = await searcher(title, artist, signal ? { signal } : {});
       const best = rank(list, { title, artist, duration })[0];
       if (best) return { source, item: best };
     } catch (e) {
