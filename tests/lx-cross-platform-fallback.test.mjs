@@ -39,9 +39,25 @@ globalThis.host = {
   spawn: () => ({ pid: 1, kill() {} }),
 };
 
-function jsonRes(body) {
+function jsonRes(body, status = 200) {
   const text = typeof body === 'string' ? body : JSON.stringify(body);
-  return { ok: true, status: 200, headers: { forEach() {}, get() { return 'application/json'; } }, async text() { return text; } };
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { forEach() {}, get() { return 'application/json'; } },
+    async text() { return text; },
+  };
+}
+
+function backendJsonRes(body, status = 200) {
+  const text = typeof body === 'string' ? body : JSON.stringify(body);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Map([['content-type', 'application/json']]),
+    async text() { return text; },
+    async arrayBuffer() { return new TextEncoder().encode(text).buffer; },
+  };
 }
 
 function makeFlacBytes(sampleRate = 44100, bits = 16, seconds = 210) {
@@ -88,6 +104,11 @@ function audioRes(status = 206, seconds = 210) {
 
 const GOOD_URL = 'https://kw-lv.kuwo.cn/test.flac';
 const GOOD_URL_352 = GOOD_URL + '?duration=352';
+const ALLOW_TX_SELECTED = 'https://api.eval-allowlist.test/tx-selected';
+const ALLOW_TX_UNSELECTED = 'https://api.eval-allowlist.test/tx-unselected';
+const ALLOW_KW_DISABLED = 'https://api.eval-allowlist.test/kw-disabled';
+const ALLOW_KW_MOBI = 'https://mobi.kuwo.cn/mobi.s?f=kuwo&q=285030';
+const ALLOW_KW_API = 'https://musicapi.haitangw.net/music/kw.php?id=285030&level=lossless';
 globalThis.fetch = async (url, init = {}) => {
   const text = String(url);
   if (text.includes('search.kuwo.cn/r.s')) {
@@ -124,6 +145,12 @@ globalThis.fetch = async (url, init = {}) => {
       },
     });
   }
+  if (text.startsWith(ALLOW_TX_SELECTED)) return backendJsonRes({ error: 'tx native backend failed' }, 500);
+  if (text.startsWith(ALLOW_TX_UNSELECTED) || text.startsWith(ALLOW_KW_DISABLED)) {
+    throw new Error('被 allowlist 拦截的后端不应发真实请求：' + text);
+  }
+  if (text.startsWith(ALLOW_KW_MOBI)) return backendJsonRes({ error: 'kw mobi backend failed' }, 500);
+  if (text.startsWith(ALLOW_KW_API)) return backendJsonRes({ url: GOOD_URL_352 }, 200);
   if (text.startsWith(GOOD_URL)) return audioRes(206, text.includes('duration=352') ? 352 : 210);
   throw new Error('未预期的 fetch：' + text + ' method=' + (init.method || 'GET'));
 };
@@ -919,6 +946,92 @@ test('控制台评测：非跨平台兜底源保持 sourceTimeout 预算，不�
   } finally {
     setSourceTimeoutForTest();
     setRetryBudgetForTest();
+  }
+});
+
+test('控制台评测：fallback allowlist 放行 kw 已启用后端，原生未选/禁用后端仍被拦且 finally 恢复', { timeout: 15000 }, async () => {
+  resetState();
+  globalThis.host.__console = true;
+  setSourceTimeoutForTest();
+  const name = '六源合一允许列表评测源';
+  const script = `/* @name ${name} */
+(function () {
+  var lx = globalThis.lx;
+  function callList(list, done) {
+    var idx = 0;
+    function next(lastErr) {
+      if (idx >= list.length) { done(lastErr || new Error('all backends failed')); return; }
+      var url = list[idx++];
+      lx.request(url, { method: 'GET', timeout: 1500 }, function (err, resp, body) {
+        if (!err && resp && resp.statusCode >= 200 && resp.statusCode < 300) {
+          var parsed = null;
+          try { parsed = JSON.parse(body || ''); } catch (_) { parsed = null; }
+          if (parsed && parsed.url) { done(null, parsed.url); return; }
+        }
+        next(err || new Error('backend ' + (resp && resp.statusCode)));
+      });
+    }
+    next(null);
+  }
+  lx.on('request', function (payload) {
+    if (payload.action !== 'musicUrl') return Promise.reject(new Error('unsupported'));
+    var urls = payload.source === 'tx'
+      ? [${JSON.stringify(ALLOW_TX_UNSELECTED)}, ${JSON.stringify(ALLOW_TX_SELECTED)}]
+      : [${JSON.stringify(ALLOW_KW_DISABLED)}, ${JSON.stringify(ALLOW_KW_MOBI)}, ${JSON.stringify(ALLOW_KW_API)}];
+    return new Promise(function (resolve, reject) {
+      callList(urls, function (err, url) { if (err) reject(err); else resolve(url); });
+    });
+  });
+  lx.send('inited', { status: true, sources: {
+    tx: { name: 'tx', qualitys: ['flac'] },
+    kw: { name: 'kw', qualitys: ['flac'] },
+  } });
+})();`;
+  try {
+    await loadSource(script, name);
+    const entry = (await luoxue.getLoadedSources()).find((item) => item.name === name);
+    luoxue.setSourceBackendPolicy(name, 'api.eval-allowlist.test/kw-disabled', { enabled: false });
+    const manager = makeManager(entry);
+    const enoughInfo = {
+      name: '够爱', title: '够爱', singer: '东城卫', artist: '东城卫',
+      duration: 352, interval: 352, songmid: '001TXQwj2Aoz3n', id: '001TXQwj2Aoz3n', source: 'tx',
+    };
+    const sample = { title: enoughInfo.name, info: enoughInfo };
+    const selected = ['api.eval-allowlist.test/tx-selected'];
+    const cell = await manager.testCapability(entry, 'tx', 'flac', [sample], true, { backends: selected });
+    assert.equal(cell.ok, true, 'kw 兜底后端放行后应成功：' + (cell.reason || cell.error || cell.state));
+    assert.equal(cell.via, 'kw');
+    assert.equal(cell.crossSource, true);
+    assert.equal(cell.nativeFailed, true);
+    assert.equal(cell.matchedPlatformId, '285030');
+    assert.equal(cell.actualType, 'flac');
+    const backends = cell.attempts.flatMap((attempt) => Array.isArray(attempt.backends) ? attempt.backends : []);
+    const byKey = new Map(backends.map((item) => [String(item.backendKey || item.key || ''), item]));
+    const txUnselected = byKey.get('api.eval-allowlist.test/tx-unselected');
+    const txSelected = byKey.get('api.eval-allowlist.test/tx-selected');
+    const kwDisabled = byKey.get('api.eval-allowlist.test/kw-disabled');
+    const kwMobi = byKey.get('mobi.kuwo.cn/mobi.s');
+    const kwApi = byKey.get('musicapi.haitangw.net/music/kw.php');
+    assert.equal(txUnselected && txUnselected.status, 'not-selected', '原生阶段未选中的 tx 后端仍必须被拦');
+    assert.ok(txSelected && txSelected.status !== 'not-selected' && txSelected.statusCode === 500, '原生已选后端应真实请求' + JSON.stringify(txSelected));
+    assert.equal(kwDisabled && kwDisabled.status, 'not-selected', '未选且禁用的 kw 后端不得被兜底放行');
+    assert.ok(kwMobi && kwMobi.status !== 'not-selected' && kwMobi.statusCode === 500, 'kw mobi 已启用后端应真实请求' + JSON.stringify(kwMobi));
+    assert.ok(kwApi && ['ok', 'media-ok'].includes(kwApi.status), 'kw.php 应成功归因' + JSON.stringify(kwApi));
+    assert.equal(kwApi && kwApi.route && kwApi.route.platform, 'kw');
+    assert.equal(entry.getBackendAllowlist(), null, '评测结束后临时 allowlist 应恢复清空');
+    const token = entry.acquireBackendAllowlist(selected);
+    try {
+      await assert.rejects(
+        () => entry.request('kw', 'flac', { ...enoughInfo }, { deadline: Date.now() + 3000 }),
+        /backend not selected/i,
+        '后续不带 fallbackPlatforms 的临时 allowlist 仍应拦截未选 kw 后端',
+      );
+    } finally {
+      entry.releaseBackendAllowlist(token);
+    }
+    assert.equal(entry.getBackendAllowlist(), null);
+  } finally {
+    setSourceTimeoutForTest();
   }
 });
 

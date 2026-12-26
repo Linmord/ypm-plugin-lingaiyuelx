@@ -1600,7 +1600,36 @@ export function createBackendManager({ files = () => null, store = null, now = (
     return set;
   }
 
-  function setSourceBackendAllowlist(source, keys) {
+  function allowlistPlatformSet(platforms) {
+    const list = Array.isArray(platforms) ? platforms : (platforms === null || platforms === undefined ? [] : [platforms]);
+    const set = new Set();
+    for (const item of list) {
+      const platform = String(item == null ? '' : item).trim().toLowerCase();
+      if (platform && !isForbiddenKey(platform)) set.add(platform);
+    }
+    return set;
+  }
+
+  /** 跨平台兜底阶段：仅放行该 fallback 平台相关且未禁用的后端；未知未记录路由的后端按启用放行。 */
+  function allowlistFallbackAllows(rt, key, platform, source) {
+    const policy = policyFor(source, key, readPolicies());
+    if (policy.enabled === false) return false;
+    const b = rt && rt.backends ? rt.backends.get(key) : null;
+    if (!b || !b.routes || typeof b.routes !== 'object') return true;
+    const statsPlatforms = [];
+    for (const [name, table] of Object.entries(b.routes)) {
+      if (!table || typeof table !== 'object') continue;
+      const hasStats = Object.values(table).some((cell) => cell && typeof cell === 'object' && (
+        (Number(cell.calls) || 0) > 0 || (Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) > 0 || (Number(cell.lastSeen) || 0) > 0
+      ));
+      if (hasStats) statsPlatforms.push(String(name).toLowerCase());
+    }
+    if (statsPlatforms.includes(platform)) return true;
+    if (statsPlatforms.length === 0) return true;
+    return false;
+  }
+
+  function setSourceBackendAllowlist(source, keys, options = {}) {
     const name = String(source || '').trim();
     if (!name) throw new Error('缺少音源名称');
     if (keys === null || keys === undefined) {
@@ -1608,11 +1637,15 @@ export function createBackendManager({ files = () => null, store = null, now = (
       return null;
     }
     const set = allowlistKeySet(keys);
-    sourceAllowlists.set(name, { token: 'set-' + (++allowSeq), keys: set });
+    sourceAllowlists.set(name, {
+      token: 'set-' + (++allowSeq),
+      keys: set,
+      fallbackPlatforms: allowlistPlatformSet(options && options.fallbackPlatforms),
+    });
     return [...set];
   }
 
-  function acquireSourceBackendAllowlist(source, keys) {
+  function acquireSourceBackendAllowlist(source, keys, options = {}) {
     const name = String(source || '').trim();
     if (!name) throw new Error('缺少音源名称');
     if (sourceAllowlists.has(name)) {
@@ -1622,7 +1655,11 @@ export function createBackendManager({ files = () => null, store = null, now = (
     }
     const set = allowlistKeySet(keys);
     const token = 'acq-' + (++allowSeq);
-    sourceAllowlists.set(name, { token, keys: set });
+    sourceAllowlists.set(name, {
+      token,
+      keys: set,
+      fallbackPlatforms: allowlistPlatformSet(options && options.fallbackPlatforms),
+    });
     return token;
   }
 
@@ -1967,7 +2004,12 @@ export function createBackendManager({ files = () => null, store = null, now = (
     const allowlist = sourceAllowlists.get(name);
     if (allowlist) {
       const resolvedKey = resolveBackendKey(rt, rawKey);
-      if (!allowlist.keys.has(resolvedKey)) {
+      const allowTrace = givenTrace || traceForRequest(name) || null;
+      const tracePlatform = String(allowTrace && allowTrace.platform || '').trim().toLowerCase();
+      const fallbackAllowed = !allowlist.keys.has(resolvedKey) && tracePlatform &&
+        allowlist.fallbackPlatforms && allowlist.fallbackPlatforms.has(tracePlatform) &&
+        allowlistFallbackAllows(rt, resolvedKey, tracePlatform, name);
+      if (!allowlist.keys.has(resolvedKey) && !fallbackAllowed) {
         // 本次评测临时 allowlist 未选中的后端：快速失败、不联网、不写任何运行统计/策略/自动跳过
         const trace = givenTrace || traceForRequest(name) || null;
         const nowAt = now();

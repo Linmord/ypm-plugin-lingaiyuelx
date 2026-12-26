@@ -3405,7 +3405,7 @@ function renderEvaluationNow() {
       (itemSummary.avgOkMs != null ? ' · 均耗时 ' + fmtMs(itemSummary.avgOkMs) : '') +
       (itemSummary.best ? ' · 最佳 ' + lxQualityLabel(itemSummary.best.quality) : '') +
       (backendAttemptsN ? ' · 尝试 ' + backendAttemptsN + ' 后端 · 成功 ' + backendSuccessesN : '') +
-      (item.selectionLimited ? ' · 仅评测所选 ' + selectedN + ' 个后端' : '') +
+      (item.selectionLimited ? ' · 仅原平台所选 ' + selectedN + ' 个后端（跨平台兜底按需放行）' : '') +
       (retriedCell ? ' · 含超时自动跳过重试' : '');
     return '<div class="result-row"><div class="result-head"><span class="result-rank">' + (index + 1) + '</span>' +
       '<div class="grow"><div class="result-title">' + esc(item.name) + lxBackendTag(item) + '</div>' +

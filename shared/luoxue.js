@@ -2828,8 +2828,8 @@ export async function getLoadedSources() {
           backendCount: Math.max(Number(entry.backendCount) || 0, live.observedCount),
         };
       },
-      setBackendAllowlist(keys) {
-        backendManager.setSourceBackendAllowlist(entry.name, keys);
+      setBackendAllowlist(keys, options) {
+        backendManager.setSourceBackendAllowlist(entry.name, keys, options);
       },
       clearBackendAllowlist() {
         backendManager.setSourceBackendAllowlist(entry.name, null);
@@ -2837,8 +2837,8 @@ export async function getLoadedSources() {
       getBackendAllowlist() {
         return backendManager.getSourceBackendAllowlist(entry.name);
       },
-      acquireBackendAllowlist(keys) {
-        return backendManager.acquireSourceBackendAllowlist(entry.name, keys);
+      acquireBackendAllowlist(keys, options) {
+        return backendManager.acquireSourceBackendAllowlist(entry.name, keys, options);
       },
       releaseBackendAllowlist(token) {
         return backendManager.releaseSourceBackendAllowlist(entry.name, token);
@@ -3165,7 +3165,7 @@ export function resetSourceBackendCooldown(nameOrObj, backendKey) {
 }
 
 /** 临时设置某音源的请求 allowlist（仅内存，不写策略）；keys=null/undefined 清除，[] 表示一个也不放行。 */
-export function setSourceBackendAllowlist(nameOrObj, keys) {
+export function setSourceBackendAllowlist(nameOrObj, keys, options) {
   let name;
   let list = keys;
   if (nameOrObj && typeof nameOrObj === 'object') {
@@ -3176,7 +3176,7 @@ export function setSourceBackendAllowlist(nameOrObj, keys) {
   }
   const source = String(name || '').trim();
   if (!source) fail('setup', '缺少音源名称');
-  return backendManager.setSourceBackendAllowlist(source, list);
+  return backendManager.setSourceBackendAllowlist(source, list, options);
 }
 
 export function clearSourceBackendAllowlist(nameOrObj) {

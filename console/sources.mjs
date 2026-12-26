@@ -1608,17 +1608,21 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
  */
 async function testCapability(entry, source, quality, tracks = null, evaluation = false, options = {}) {
   const selected = options && Array.isArray(options.backends) ? options.backends.map(String) : null;
+  const fallbackPlatforms = selected && entry && CHECK_PLATFORMS.includes(source) && isCrossPlatformSupported(source)
+    ? candidatePlatformsFor(scriptPlatformsFor(entry), source)
+    : [];
+  const allowlistOptions = fallbackPlatforms.length ? { fallbackPlatforms } : undefined;
   let applied = false;
   let token = null;
   let legacyApplied = false;
   if (selected && entry) {
     if (typeof entry.acquireBackendAllowlist === 'function') {
       // 并发重叠会抛出 BACKEND_ALLOWLIST_BUSY，由上层如实报告，不覆盖其他调用正在使用的 allowlist
-      token = entry.acquireBackendAllowlist(selected);
+      token = entry.acquireBackendAllowlist(selected, allowlistOptions);
       applied = Boolean(token);
     } else if (typeof entry.setBackendAllowlist === 'function') {
       try {
-        entry.setBackendAllowlist(selected);
+        entry.setBackendAllowlist(selected, allowlistOptions);
         applied = true;
         legacyApplied = true;
       } catch (_) { applied = false; }
