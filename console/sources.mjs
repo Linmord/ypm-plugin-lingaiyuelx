@@ -13,6 +13,7 @@ import {
 } from '../shared/audio-probe.js';
 import { unmaskText, unwrapMaskedUrl } from '../shared/unmask.js';
 import { cleanErrorText } from '../shared/error-text.js';
+import { crossSearchHealthSnapshot } from '../shared/lx-cross-source.js';
 import { validateEvaluationBackends } from './backends.mjs';
 
 const SUBSCRIPTION_REPOS = [
@@ -3098,6 +3099,8 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     return {
       scripts: merged,
       sharedBackends: Array.isArray(sharedBackends) ? sharedBackends : [],
+      // 宿主侧跨平台搜索适配器健康快照（与脚本内后端管理表无关，按平台码为键）
+      crossSearchAdapters: crossSearchHealthSnapshot(),
       subscription: {
         repo: repoStates.length ? repoStates.map((item) => item.id || item.repo).join(' + ') : sub.repo,
         branch: sub.branch || SUBSCRIPTION_REPOS[0].branch,

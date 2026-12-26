@@ -18,6 +18,173 @@ export const CROSS_PLATFORM_LABELS = {
   kw: '酷我', wy: '网易云', tx: 'QQ', kg: '酷狗', mg: '咪咕', qs: '汽水',
 };
 
+// 宿主侧平台搜索适配器健康/熔断（进程内状态，与脚本内后端管理表语义完全独立）。
+// 只有搜索调用抛错/超时/HTTP 异常才计入故障；空结果、严格匹配不通过、abort/预算取消均不算平台故障。
+export const CROSS_SEARCH_FAIL_THRESHOLD = 2;
+export const CROSS_SEARCH_COOLDOWN_MS = 5 * 60 * 1000;
+export const CROSS_SEARCH_MAX_COOLDOWN_MS = 30 * 60 * 1000;
+export const CROSS_SEARCH_MAX_COOLDOWN_TIER = 4;
+
+const crossSearchHealth = new Map();
+let crossSearchHealthClock = () => Date.now();
+
+/** 仅用于测试注入时间源；传 null/undefined 恢复 Date.now。 */
+export function setCrossSearchHealthClockForTest(clockFn) {
+  crossSearchHealthClock = typeof clockFn === 'function' ? clockFn : () => Date.now();
+}
+
+/** 清空进程内跨平台搜索适配器健康状态（测试隔离用）。 */
+export function resetCrossSearchHealth() {
+  crossSearchHealth.clear();
+}
+
+function crossSearchNow() {
+  const value = Number(crossSearchHealthClock());
+  return Number.isFinite(value) ? value : Date.now();
+}
+
+function emptyCrossSearchHealth(platform) {
+  return {
+    platform,
+    failures: 0,
+    consecutiveFailures: 0,
+    lastError: '',
+    lastFailureAt: 0,
+    lastSuccessAt: 0,
+    cooldownUntil: 0,
+    coolingDown: false,
+    calls: 0,
+    ok: 0,
+    fail: 0,
+    aborted: 0,
+    skipped: 0,
+    breakerTier: 0,
+    halfOpen: false,
+    probeInFlight: false,
+  };
+}
+
+function crossSearchHealthOf(platform) {
+  const key = String(platform || '').toLowerCase();
+  let state = crossSearchHealth.get(key);
+  if (!state) {
+    state = emptyCrossSearchHealth(key);
+    crossSearchHealth.set(key, state);
+  }
+  return state;
+}
+
+function crossSearchCooldownForTier(tier) {
+  const level = Math.max(1, Math.min(CROSS_SEARCH_MAX_COOLDOWN_TIER, Number(tier) || 1));
+  return Math.min(CROSS_SEARCH_MAX_COOLDOWN_MS, CROSS_SEARCH_COOLDOWN_MS * (2 ** (level - 1)));
+}
+
+/** 只读快照：按平台码为键，字段均为可 JSON 序列化的普通值。 */
+export function crossSearchHealthSnapshot() {
+  const now = crossSearchNow();
+  const snapshot = {};
+  for (const platform of CROSS_PLATFORM_PRIORITY) {
+    const state = crossSearchHealth.get(platform);
+    const base = state || emptyCrossSearchHealth(platform);
+    snapshot[platform] = {
+      ...base,
+      coolingDown: Number(base.cooldownUntil) > now,
+      remainingCooldownMs: Math.max(0, Number(base.cooldownUntil) - now),
+      halfOpen: Boolean(base.halfOpen || (Number(base.cooldownUntil) > 0 && Number(base.breakerTier) > 0 && Number(base.cooldownUntil) <= now)),
+    };
+  }
+  return snapshot;
+}
+
+/** 检查平台是否可发起搜索（只读）；冷却中或半开试探已占用时拒绝。 */
+function crossSearchSlotStatus(platform, now = crossSearchNow()) {
+  const state = crossSearchHealthOf(platform);
+  if (Number(state.cooldownUntil) > now) {
+    return { allowed: false, reason: 'cooldown', remainingMs: Number(state.cooldownUntil) - now, halfOpen: false };
+  }
+  if (state.halfOpen || (Number(state.cooldownUntil) > 0 && Number(state.breakerTier) > 0)) {
+    state.halfOpen = true;
+    if (state.probeInFlight) return { allowed: false, reason: 'probe_in_flight', remainingMs: 0, halfOpen: true };
+    return { allowed: true, reason: 'half_open', remainingMs: 0, halfOpen: true };
+  }
+  return { allowed: true, reason: 'ok', remainingMs: 0, halfOpen: false };
+}
+
+/** 按健康状态过滤候选平台；冷却/半开占用者进入 skipped 列表，不再发起搜索。 */
+export function filterCrossSearchCandidates(platforms, now = crossSearchNow()) {
+  const candidates = [];
+  const skipped = [];
+  for (const platform of Array.isArray(platforms) ? platforms : []) {
+    const slot = crossSearchSlotStatus(platform, now);
+    if (slot.allowed) candidates.push(platform);
+    else skipped.push({ platform, reason: slot.reason, remainingMs: slot.remainingMs });
+  }
+  return { candidates, skipped };
+}
+
+function claimCrossSearchSlot(platform) {
+  const slot = crossSearchSlotStatus(platform);
+  if (!slot.allowed) return slot;
+  const state = crossSearchHealthOf(platform);
+  if (slot.halfOpen) {
+    state.halfOpen = true;
+    state.probeInFlight = true;
+  }
+  state.calls += 1;
+  return slot;
+}
+
+function recordCrossSearchSuccess(platform) {
+  const state = crossSearchHealthOf(platform);
+  state.ok += 1;
+  state.consecutiveFailures = 0;
+  state.lastError = '';
+  state.lastSuccessAt = crossSearchNow();
+  state.cooldownUntil = 0;
+  state.halfOpen = false;
+  state.probeInFlight = false;
+  state.breakerTier = 0;
+}
+
+function recordCrossSearchFailure(platform, error, halfOpen) {
+  const state = crossSearchHealthOf(platform);
+  const now = crossSearchNow();
+  state.fail += 1;
+  state.failures += 1;
+  state.consecutiveFailures += 1;
+  state.lastError = clipCrossSearchError(error);
+  state.lastFailureAt = now;
+  state.probeInFlight = false;
+  if (halfOpen) {
+    state.halfOpen = false;
+    state.breakerTier = Math.min(CROSS_SEARCH_MAX_COOLDOWN_TIER, Math.max(1, Number(state.breakerTier) || 1) + 1);
+    state.cooldownUntil = now + crossSearchCooldownForTier(state.breakerTier);
+  } else if (state.consecutiveFailures >= CROSS_SEARCH_FAIL_THRESHOLD) {
+    state.breakerTier = 1;
+    state.cooldownUntil = now + crossSearchCooldownForTier(1);
+  }
+}
+
+function recordCrossSearchAborted(platform) {
+  const state = crossSearchHealthOf(platform);
+  state.aborted += 1;
+  state.probeInFlight = false;
+  // 预算取消不算平台故障，也不消耗半开试探名额；回到待试探状态。
+  if (state.halfOpen) state.halfOpen = true;
+}
+
+function recordCrossSearchSkipped(platform) {
+  crossSearchHealthOf(platform).skipped += 1;
+}
+
+function recordCrossSearchSkips(skipped) {
+  for (const item of Array.isArray(skipped) ? skipped : []) recordCrossSearchSkipped(item.platform);
+}
+
+function clipCrossSearchError(error) {
+  return String(error && error.message || error || 'unknown').replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 function abortError(message = 'aborted') {
@@ -397,26 +564,37 @@ export async function searchCrossSourceMatches({
   adapters = DEFAULT_ADAPTERS, maxConcurrency = CROSS_MAX_CONCURRENCY,
   searchBudgetMs = CROSS_SEARCH_TOTAL_MS,
 } = {}) {
-  const platforms = candidatePlatformsFor(scriptPlatforms, originalPlatform, adapters);
+  const allPlatforms = candidatePlatformsFor(scriptPlatforms, originalPlatform, adapters);
   const now = Date.now();
   const remaining = Number.isFinite(deadline) ? Math.max(0, deadline - now) : searchBudgetMs;
   const budget = Math.max(CROSS_SEARCH_MIN_MS, Math.min(Number(searchBudgetMs) || CROSS_SEARCH_TOTAL_MS, remaining));
   const searchDeadline = now + budget;
   const { signal: searchSignal, cleanup } = makeSearchSignal(signal, budget);
+  const healthFiltered = filterCrossSearchCandidates(allPlatforms, crossSearchNow());
+  const platforms = healthFiltered.candidates;
+  const skipped = [...healthFiltered.skipped];
+  recordCrossSearchSkips(skipped);
   const results = [];
   try {
     await runPool(platforms, maxConcurrency, async (platform) => {
       const adapter = adapters[platform];
+      if (searchSignal && searchSignal.aborted) {
+        results.push({ platform, ok: false, items: [], reason: 'aborted' });
+        return;
+      }
+      const slot = claimCrossSearchSlot(platform);
+      if (!slot.allowed) {
+        recordCrossSearchSkipped(platform);
+        skipped.push({ platform, reason: slot.reason, remainingMs: slot.remainingMs });
+        return;
+      }
       try {
-        if (searchSignal && searchSignal.aborted) {
-          results.push({ platform, ok: false, items: [], reason: 'aborted' });
-          return;
-        }
         const items = await raceWithSignal(Promise.resolve().then(() => adapter.searchByMeta({
           title: meta.title || meta.name || '',
           artist: meta.artist || meta.singer || '',
           duration: Number(meta.duration ?? meta.interval ?? 0) || 0,
         }, { deadline: searchDeadline, signal: searchSignal })), searchSignal);
+        recordCrossSearchSuccess(platform);
         const list = Array.isArray(items) ? items : [];
         if (!list.length) {
           results.push({ platform, ok: false, items: [], reason: 'empty' });
@@ -430,6 +608,8 @@ export async function searchCrossSourceMatches({
         results.push({ platform, ok: true, items: list, match: picked });
       } catch (err) {
         const aborted = err && err.name === 'AbortError' || (searchSignal && searchSignal.aborted);
+        if (aborted) recordCrossSearchAborted(platform);
+        else recordCrossSearchFailure(platform, err, slot.halfOpen);
         results.push({ platform, ok: false, items: [], reason: aborted ? 'aborted' : String(err && err.message || err).slice(0, 120) });
       }
     });
@@ -452,13 +632,29 @@ export async function searchCrossSourceMatches({
   const failures = results.filter((item) => item && !item.ok).map((item) => ({
     platform: item.platform, reason: item.reason || 'failed', items: item.items || [],
   }));
-  return { matches, failures, platforms, budget };
+  return { matches, failures, platforms, skipped, budget };
 }
 
 function clipLog(value, max = 80) {
   const text = String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
   if (text.length <= max) return text;
   return text.slice(0, Math.max(1, max - 1)) + '…';
+}
+
+function logCrossSearchSkip(item, log) {
+  if (!item || typeof log !== 'function') return;
+  if (item.reason === 'cooldown') {
+    log('[luoxue] 跨平台兜底：平台搜索冷却中跳过 ' + item.platform + '（剩余 ' +
+      Math.round(Math.max(0, Number(item.remainingMs) || 0)) + 'ms）');
+  } else if (item.reason === 'probe_in_flight') {
+    log('[luoxue] 跨平台兜底：平台搜索半开试探中跳过 ' + item.platform + '（同时仅允许一个试探）');
+  }
+}
+
+function crossSearchSkipText(skipped) {
+  if (!skipped || !skipped.length) return '';
+  return '；冷却/试探跳过：' + skipped.map((item) => item.platform + '=' +
+    (item.reason === 'cooldown' ? '冷却' + Math.round(Math.max(0, Number(item.remainingMs) || 0)) + 'ms' : '半开试探中')).join(', ');
 }
 
 export async function resolveCrossSourceFallback({
@@ -468,20 +664,37 @@ export async function resolveCrossSourceFallback({
   searchBudgetMs = CROSS_SEARCH_TOTAL_MS, reason: nativeReason = '',
 } = {}) {
   const original = String(originalPlatform || '').toLowerCase();
-  const candidates = candidatePlatformsFor(scriptPlatforms, original, adapters);
+  const allCandidates = candidatePlatformsFor(scriptPlatforms, original, adapters);
+  const healthFiltered = filterCrossSearchCandidates(allCandidates, crossSearchNow());
+  const candidates = healthFiltered.candidates;
+  const initialSkipped = healthFiltered.skipped;
   if (!candidates.length) {
-    return { ok: false, skipped: true, reason: 'no_candidate_platforms', matches: [], attempted: [], failures: [] };
+    recordCrossSearchSkips(initialSkipped);
+    for (const item of initialSkipped) logCrossSearchSkip(item, log);
+    return {
+      ok: false, skipped: true, reason: initialSkipped.length ? 'all_candidates_cooling_down' : 'no_candidate_platforms',
+      matches: [], attempted: [], failures: [], skippedPlatforms: initialSkipped,
+    };
   }
   if (!hasCrossFallbackBudget(deadline)) {
     log('[luoxue] 跨平台兜底跳过：剩余预算不足（<' + CROSS_FALLBACK_MIN_REMAINING_MS + 'ms），原平台=' + original + '《' +
       clipLog(meta?.title || meta?.name || '', 30) + '》');
-    return { ok: false, skipped: true, reason: 'budget', matches: [], attempted: [], failures: [] };
+    return { ok: false, skipped: true, reason: 'budget', matches: [], attempted: [], failures: [], skippedPlatforms: [] };
   }
   const remaining = Number.isFinite(deadline) ? Math.max(0, deadline - Date.now()) : CROSS_SEARCH_TOTAL_MS;
   const budget = Math.max(CROSS_SEARCH_MIN_MS, Math.min(Number(searchBudgetMs) || CROSS_SEARCH_TOTAL_MS, remaining - CROSS_SCRIPT_MIN_MS));
   const search = await searchCrossSourceMatches({
     meta, originalPlatform: original, scriptPlatforms, deadline, signal, adapters, searchBudgetMs: budget,
   });
+  const skipped = [...initialSkipped];
+  const seenSkipped = new Set(skipped.map((item) => item.platform));
+  for (const item of Array.isArray(search.skipped) ? search.skipped : []) {
+    if (seenSkipped.has(item.platform)) continue;
+    seenSkipped.add(item.platform);
+    skipped.push(item);
+  }
+  for (const item of skipped) logCrossSearchSkip(item, log);
+  const skipText = crossSearchSkipText(skipped);
   const matchText = search.matches.length
     ? search.matches.map((item) => item.platform + '=' + item.candidate.id + '(差' + item.durationDiff.toFixed(1) + 's)').join(', ')
     : '无';
@@ -489,7 +702,7 @@ export async function resolveCrossSourceFallback({
     ? '；未命中/不可用：' + search.failures.map((item) => item.platform + '=' + item.reason).join(', ')
     : '';
   log('[luoxue] 跨平台兜底：' + platformLabel(original) + '《' + clipLog(meta?.title || meta?.name || '', 30) + '》原生失败' +
-    (nativeReason ? '（' + clipLog(nativeReason, 60) + '）' : '') + ' → 候选匹配：' + matchText + failureText);
+    (nativeReason ? '（' + clipLog(nativeReason, 60) + '）' : '') + ' → 候选匹配：' + matchText + failureText + skipText);
   const attempted = [];
   const failures = [...search.failures];
   for (const item of search.matches) {
@@ -525,6 +738,7 @@ export async function resolveCrossSourceFallback({
         matches: search.matches,
         attempted,
         failures,
+        skippedPlatforms: skipped,
       };
     }
     if (outcome && outcome.ok === false && outcome.reason) failure = String(outcome.reason).slice(0, 160);
@@ -533,8 +747,8 @@ export async function resolveCrossSourceFallback({
   }
   log('[luoxue] 跨平台兜底失败：' + platformLabel(original) + '《' + clipLog(meta?.title || meta?.name || '', 30) +
     '》尝试平台 ' + (attempted.length ? attempted.map((item) => item.platform + (item.ok ? '=ok' : '=' + (item.reason || 'failed'))).join(', ') : '无') +
-    (Number.isFinite(deadline) ? '，预算剩余 ' + Math.round(Math.max(0, deadline - Date.now())) + 'ms' : ''));
+    (Number.isFinite(deadline) ? '，预算剩余 ' + Math.round(Math.max(0, deadline - Date.now())) + 'ms' : '') + skipText);
   return {
-    ok: false, reason: 'all_failed', matches: search.matches, attempted, failures,
+    ok: false, reason: 'all_failed', matches: search.matches, attempted, failures, skippedPlatforms: skipped,
   };
 }
