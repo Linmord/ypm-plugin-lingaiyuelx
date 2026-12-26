@@ -944,6 +944,7 @@ function createHost(name, sandbox, sourceText, options = {}) {
   const trackBackends = Boolean(options && options.trackBackends === true);
   let generationRetired = false;
   let generationGlobalState = null;
+  let requestAuthorizer = null;
   const rejectRetiredRequest = (callback) => {
     const abandonedErr = new Error('音源请求已放弃');
     abandonedErr.code = 'REQUEST_ABANDONED';
@@ -983,10 +984,17 @@ function createHost(name, sandbox, sourceText, options = {}) {
         return;
       }
       let invocation = currentJobInvocation();
-      // 仅当前未退役代可走到这里；旧代 lx 已在 generationRetired 处永久拒绝，
-      // 其闭包/globalThis 引用不会命中新代 active job。
-      if (!invocation && !getAsyncLocalStorage()) invocation = invocationState.active || null;
-      const requestJob = invocation || invocationState.active || null;
+      // 无 ALS 且无同步栈上下文时，必须通过当前代令牌 + 当前 job 授权器；
+      // 不能盲回退 invocationState.active 放行无法归属的请求（旧 handler 的迟到请求安全拒绝）。
+      if (!invocation && !getAsyncLocalStorage()) {
+        const authorized = requestAuthorizer ? requestAuthorizer() : null;
+        if (!authorized) {
+          rejectRetiredRequest(callback);
+          return;
+        }
+        invocation = authorized;
+      }
+      const requestJob = invocation || null;
       if (invocation && invocation.source === name && invocation.abandoned === true) {
         if (typeof callback !== 'function') return;
         const abandonedErr = new Error('音源请求已放弃');
@@ -1117,6 +1125,7 @@ function createHost(name, sandbox, sourceText, options = {}) {
     __handlers: handlers,
     __jobInvocationState: invocationState,
     __setGenerationGlobalState(state) { generationGlobalState = state || null; },
+    __setRequestAuthorizer(fn) { requestAuthorizer = typeof fn === 'function' ? fn : null; },
     __retireGeneration() {
       generationRetired = true;
       if (generationGlobalState) generationGlobalState.retired = true;
@@ -1132,17 +1141,39 @@ function createHost(name, sandbox, sourceText, options = {}) {
  * @param {string} source 脚本全文
  * @returns {{ name: string, sources: string[], actions: string[] }}
  */
-/** 每代脚本独立 globalThis 视图：本代写入保存在局部快照（旧 handler 读取不被新代覆盖），
- *  同时按写者代次写回真实 globalThis 供宿主/测试观察，但退役旧代不能覆盖更新代已写的键。 */
+/** 每代脚本独立全局视图：本代写入保存在局部快照（旧 handler 读取不被新代覆盖），
+ *  同时按写者代次写回真实 globalThis 供宿主/测试观察（lx/代理值不落真实全局），
+ *  退役旧代不能覆盖更新代已写的键；支持 defineProperty/ownKeys 等完整 Proxy 语义。 */
 function createGenerationGlobal(lx, sharedState, timerRuntime = null) {
   const local = new Map();
+  const target = Object.create(null);
   const state = { id: ++sharedState.nextId, retired: false };
   const real = globalThis;
+  const ALIAS_KEYS = ['globalThis', 'global', 'window', 'self', 'top', 'parent'];
   let proxy;
+  const publishGlobal = (prop, value) => {
+    if (typeof prop === 'string') sharedState.ownedKeys.add(prop);
+    if (value === lx || value === proxy) return; // 不把 lx/代理写入真实全局
+    const owner = sharedState.writeOwners.get(prop) || 0;
+    if (!state.retired) {
+      sharedState.writeOwners.set(prop, state.id);
+      try { Reflect.set(real, prop, value); } catch (_) { /* ignore */ }
+    } else if (owner === 0 || owner <= state.id) {
+      sharedState.writeOwners.set(prop, Math.max(owner, state.id));
+      try { Reflect.set(real, prop, value); } catch (_) { /* ignore */ }
+    }
+  };
+  const isAlias = (prop) => typeof prop === 'string' && ALIAS_KEYS.includes(prop);
   const readValue = (prop) => {
-    if (prop === 'globalThis') return proxy;
+    if (isAlias(prop)) return local.has(prop) ? local.get(prop) : proxy;
     if (prop === 'lx') return local.has('lx') ? local.get('lx') : lx;
-    if (local.has(prop)) return local.get(prop);
+    if (local.has(prop)) {
+      const td = Object.getOwnPropertyDescriptor(target, prop);
+      if (td && (td.get || td.set)) {
+        try { return td.get ? td.get.call(proxy) : undefined; } catch (_) { return undefined; }
+      }
+      return local.get(prop);
+    }
     if (timerRuntime) {
       if (prop === 'setTimeout') return timerRuntime.setTimeout;
       if (prop === 'setInterval') return timerRuntime.setInterval;
@@ -1151,46 +1182,85 @@ function createGenerationGlobal(lx, sharedState, timerRuntime = null) {
     }
     try { return Reflect.get(real, prop, real); } catch (_) { return undefined; }
   };
-  proxy = new Proxy({}, {
-    get(_target, prop) {
-      return readValue(prop);
-    },
+  const readDescriptor = (prop) => {
+    if (local.has(prop)) {
+      const td = Object.getOwnPropertyDescriptor(target, prop);
+      if (td) return { ...td };
+      return { configurable: true, enumerable: true, writable: true, value: local.get(prop) };
+    }
+    if (isAlias(prop) || prop === 'lx') {
+      return { configurable: true, enumerable: isAlias(prop) ? false : true, writable: true, value: readValue(prop) };
+    }
+    try {
+      const desc = Object.getOwnPropertyDescriptor(real, prop);
+      if (!desc) return undefined;
+      if (Object.prototype.hasOwnProperty.call(target, prop)) return desc;
+      return { ...desc, configurable: true };
+    } catch (_) { return undefined; }
+  };
+  proxy = new Proxy(target, {
+    get(_target, prop) { return readValue(prop); },
     set(_target, prop, value) {
-      if (prop === 'globalThis') return true;
+      if (isAlias(prop) && !Object.prototype.hasOwnProperty.call(target, prop)) {
+        local.set(prop, value);
+        publishGlobal(prop, value);
+        return true;
+      }
+      const td = Object.getOwnPropertyDescriptor(target, prop);
+      if (td && td.configurable === false) {
+        if ('value' in td) {
+          if (!td.writable) return false;
+          if (!Reflect.set(target, prop, value)) return false;
+        } else if (td.set) {
+          try { td.set.call(proxy, value); } catch (_) { return false; }
+        } else {
+          return false;
+        }
+      } else if (td && !('value' in td)) {
+        if (!td.set) return false;
+        try { td.set.call(proxy, value); } catch (_) { return false; }
+      } else if (td) {
+        if (!Reflect.set(target, prop, value)) return false;
+      }
       local.set(prop, value);
-      if (typeof prop === 'string') sharedState.ownedKeys.add(prop);
-      const owner = sharedState.writeOwners.get(prop) || 0;
-      if (!state.retired) {
-        sharedState.writeOwners.set(prop, state.id);
-        try { Reflect.set(real, prop, value); } catch (_) { /* ignore */ }
-      } else if (owner === 0 || owner <= state.id) {
-        sharedState.writeOwners.set(prop, Math.max(owner, state.id));
-        try { Reflect.set(real, prop, value); } catch (_) { /* ignore */ }
+      publishGlobal(prop, value);
+      return true;
+    },
+    defineProperty(_target, prop, desc) {
+      if (!Reflect.defineProperty(target, prop, desc)) return false;
+      const actual = Object.getOwnPropertyDescriptor(target, prop);
+      if (actual && 'value' in actual) {
+        local.set(prop, actual.value);
+        publishGlobal(prop, actual.value);
+      } else if (actual && actual.get) {
+        try { local.set(prop, actual.get.call(proxy)); } catch (_) { local.set(prop, undefined); }
+      } else {
+        local.set(prop, undefined);
       }
       return true;
     },
-    has(_target, prop) {
-      return prop === 'globalThis' || prop === 'lx' || local.has(prop) || prop in real;
-    },
     deleteProperty(_target, prop) {
+      const td = Object.getOwnPropertyDescriptor(target, prop);
+      if (td && td.configurable === false) return false;
+      if (!Reflect.deleteProperty(target, prop)) return false;
       local.delete(prop);
       try { Reflect.deleteProperty(real, prop); } catch (_) { /* ignore */ }
       return true;
     },
+    has(_target, prop) {
+      if (isAlias(prop) || prop === 'lx' || local.has(prop) || prop in target) return true;
+      try { return prop in real; } catch (_) { return false; }
+    },
     ownKeys() {
-      const keys = new Set(['globalThis', 'lx', ...local.keys(), ...Object.keys(real)]);
+      const keys = new Set();
+      for (const key of ALIAS_KEYS) keys.add(key);
+      keys.add('lx');
+      for (const key of Reflect.ownKeys(target)) keys.add(key);
+      for (const key of local.keys()) keys.add(key);
+      try { for (const key of Object.keys(real)) keys.add(key); } catch (_) { /* ignore */ }
       return [...keys];
     },
-    getOwnPropertyDescriptor(_target, prop) {
-      if (prop === 'globalThis' || prop === 'lx' || local.has(prop)) {
-        return { configurable: true, enumerable: true, writable: true, value: readValue(prop) };
-      }
-      try {
-        const desc = Object.getOwnPropertyDescriptor(real, prop);
-        if (!desc) return undefined;
-        return { ...desc, configurable: true };
-      } catch (_) { return undefined; }
-    },
+    getOwnPropertyDescriptor(_target, prop) { return readDescriptor(prop); },
   });
   return { proxy, state };
 }
@@ -1203,17 +1273,26 @@ function executeScriptGeneration(key, executionText, fullText, scriptState, gene
   const sharedGlobal = generationShared || { nextId: 0, writeOwners: new Map(), ownedKeys: new Set() };
   const globalScope = createGenerationGlobal(lx, sharedGlobal, timerRuntime);
   if (typeof lx.__setGenerationGlobalState === 'function') lx.__setGenerationGlobalState(globalScope.state);
+  // 脚本初始化阶段的 lx.request 允许执行；register 后替换为带代令牌+当前 job 校验的授权器。
+  if (typeof lx.__setRequestAuthorizer === 'function') {
+    lx.__setRequestAuthorizer(() => ({ source: key, abandoned: false, initializing: true }));
+  }
   const previous = globalThis.lx;
   try {
     globalThis.lx = lx;
-    new Function('lx', 'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval', 'globalThis', executionText)(
+    const fn = new Function(
+      'lx', 'console', 'setTimeout', 'setInterval', 'clearTimeout', 'clearInterval',
+      'globalThis', 'global', 'window', 'self', 'top', 'parent', executionText,
+    );
+    fn.call(
+      globalScope.proxy,
       lx,
       createScriptConsole(Boolean(scriptState.muted), scriptState.consoleLogs),
       timerRuntime.setTimeout,
       timerRuntime.setInterval,
       timerRuntime.clearTimeout,
       timerRuntime.clearInterval,
-      globalScope.proxy,
+      globalScope.proxy, globalScope.proxy, globalScope.proxy, globalScope.proxy, globalScope.proxy, globalScope.proxy,
     );
   } catch (e) {
     clearTimerRuntime(timerRuntime);
@@ -1230,39 +1309,43 @@ function createGenerationRuntime(key, executionText, fullText, scriptState, gene
   const setup = executeScriptGeneration(key, executionText, fullText, scriptState, generationShared);
   if (typeof hooks.onSetup === 'function') hooks.onSetup(setup);
   const isCancelled = () => typeof hooks.isCancelled === 'function' && hooks.isCancelled();
-  const discard = () => {
+  const makeUnloaded = () => {
+    const err = new Error('source unloaded');
+    err.code = 'SOURCE_UNLOADED';
+    return err;
+  };
+  const cleanupFailed = () => {
     try { if (setup.sandbox && typeof setup.sandbox.onInited === 'function') setup.sandbox.onInited(null); } catch (_) { /* ignore */ }
     try { clearTimerRuntime(setup.timerRuntime); } catch (_) { /* ignore */ }
     try { if (setup.lx && typeof setup.lx.__retireGeneration === 'function') setup.lx.__retireGeneration(); } catch (_) { /* ignore */ }
-    const err = new Error('source unloaded');
-    err.code = 'SOURCE_UNLOADED';
-    throw err;
   };
   const finish = (inited) => {
-    if (isCancelled()) discard();
     try {
+      if (isCancelled()) throw makeUnloaded();
       validateRegistration(setup.lx, inited, setup.timerRuntime);
+      if (isCancelled()) throw makeUnloaded();
+      if (setup.timerRuntime) setup.timerRuntime.loading = false;
+      return {
+        lx: setup.lx,
+        timerRuntime: setup.timerRuntime,
+        rawHandler: setup.lx.__handlers.request,
+        inited,
+      };
     } catch (e) {
-      clearTimerRuntime(setup.timerRuntime);
+      cleanupFailed();
       throw e;
+    } finally {
+      if (typeof hooks.onDone === 'function') hooks.onDone(setup);
     }
-    if (isCancelled()) discard();
-    if (setup.timerRuntime) setup.timerRuntime.loading = false;
-    return {
-      lx: setup.lx,
-      timerRuntime: setup.timerRuntime,
-      rawHandler: setup.lx.__handlers.request,
-      inited,
-    };
   };
-  const complete = (gen) => {
-    if (typeof hooks.onDone === 'function') hooks.onDone(setup);
-    return gen;
-  };
-  if (setup.sandbox.inited) return complete(finish(setup.sandbox.inited));
+  if (setup.sandbox.inited) return finish(setup.sandbox.inited);
   return waitInited(setup.sandbox, INITED_WAIT).then(
-    (inited) => complete(finish(inited)),
-    (err) => { if (typeof hooks.onDone === 'function') hooks.onDone(setup); throw err; },
+    (inited) => finish(inited),
+    (err) => {
+      cleanupFailed();
+      try { if (typeof hooks.onDone === 'function') hooks.onDone(setup); } catch (_) { /* ignore */ }
+      throw err;
+    },
   );
 }
 
@@ -1676,6 +1759,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
   let generationSeq = 0;
   let currentGeneration = {
     id: ++generationSeq,
+    token: {},
     lx,
     timerRuntime,
     rawHandler,
@@ -1691,6 +1775,18 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     return err;
   };
   const entryUnavailable = () => disposed || !selfEntry || loaded.get(key) !== selfEntry;
+  const configureGenerationAuthorizer = (gen) => {
+    if (!gen || !gen.lx || typeof gen.lx.__setRequestAuthorizer !== 'function') return;
+    gen.lx.__setRequestAuthorizer(() => {
+      if (entryUnavailable() || !currentGeneration || currentGeneration.retired) return null;
+      if (!gen.token || gen.token !== currentGeneration.token) return null;
+      const state = gen.invocationState || (gen.lx && gen.lx.__jobInvocationState);
+      const active = state && state.active;
+      if (active && active.abandoned !== true && active.finished !== true) return active;
+      return null;
+    });
+  };
+  configureGenerationAuthorizer(currentGeneration);
   const cancelPendingSetup = (setup) => {
     if (!setup) return;
     try { if (setup.sandbox && typeof setup.sandbox.onInited === 'function') setup.sandbox.onInited(null); } catch (_) { /* ignore */ }
@@ -1725,6 +1821,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     }
     const gen = {
       id: ++generationSeq,
+      token: {},
       lx: fresh.lx,
       timerRuntime: fresh.timerRuntime || null,
       rawHandler: raw,
@@ -1739,6 +1836,7 @@ function register(key, text, lx, inited, importedAt, extra = {}) {
     }
     const previous = currentGeneration;
     currentGeneration = gen;
+    configureGenerationAuthorizer(gen);
     if (previous && previous !== gen) retireGeneration(previous);
     const loadedEntry = loaded.get(key);
     if (loadedEntry === selfEntry) loadedEntry.timerRuntime = gen.timerRuntime;
