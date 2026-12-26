@@ -92,6 +92,17 @@ globalThis.fetch = async (url, init = {}) => {
   if (text.includes('search.kuwo.cn/r.s')) {
     searchCount += 1;
     lastKwSearchUrl = text;
+    if (decodeURIComponent(text).includes('够爱')) {
+      return jsonRes({ abslist: [
+        { MUSICRID: 'MUSIC_285030', SONGNAME: '够爱-《终极一家》电视剧主题曲', NAME: '够爱-《终极一家》电视剧主题曲', ARTIST: '东城卫', DURATION: '352' },
+        { MUSICRID: 'MUSIC_285031', SONGNAME: '够爱 (DJ版)', ARTIST: '东城卫', DURATION: '352' },
+        { MUSICRID: 'MUSIC_285032', SONGNAME: '够爱 (TV版)', ARTIST: '东城卫', DURATION: '352' },
+        { MUSICRID: 'MUSIC_285033', SONGNAME: '够爱 (伴奏)', ARTIST: '东城卫', DURATION: '352' },
+        { MUSICRID: 'MUSIC_285034', SONGNAME: '够爱 (纯音乐)', ARTIST: '东城卫', DURATION: '352' },
+        { MUSICRID: 'MUSIC_285035', SONGNAME: '够爱 (网友改编)', ARTIST: '东城卫', DURATION: '352' },
+        { MUSICRID: 'MUSIC_285036', SONGNAME: '够爱（Cover 东城卫）', ARTIST: '东城卫', DURATION: '352' },
+      ] });
+    }
     return jsonRes({ abslist: [{ MUSICRID: 'MUSIC_152138312', SONGNAME: '陨落', NAME: '陨落', ARTIST: '不是花火呀', DURATION: '210' }] });
   }
   if (text.includes('pd.musicapp.migu.cn')) {
@@ -391,6 +402,49 @@ test('预算计算与各平台 musicInfo 字段构造', () => {
   const qs = cross.DEFAULT_ADAPTERS.qs.buildMusicInfo({ id: 'Q1', title: '陨落', artist: '不是花火呀', duration: 210 }, original);
   assert.equal(qs.meta.qs.id, 'Q1');
   assert.equal(cross.DEFAULT_ADAPTERS.qs.supportsSearch, false);
+});
+
+test('标题作品说明尾缀规范化：够爱-《终极一家》电视剧主题曲命中，版本/DJ/伴奏/Cover/改编均拒绝；kw 候选 285030 不被解析丢弃', async () => {
+  const GouAi = { title: '够爱', artist: '东城卫', duration: 352 };
+  const cand = (id, title, extra = {}) => ({ id, title, artist: '东城卫', duration: 352, ...extra });
+  for (const title of [
+    '够爱-《终极一家》电视剧主题曲',
+    '够爱 - 电视剧《终极一家》主题曲',
+    '够爱 / 《终极一家》片尾曲',
+  ]) {
+    const picked = cross.pickUniqueStrictMatch(GouAi, [cand('285030', title)]);
+    assert.equal(picked.ok, true, '作品说明尾缀不应阻断 canonical 命中：' + title);
+    assert.equal(picked.candidate.id, '285030');
+    assert.equal(picked.score, 170);
+  }
+  for (const title of [
+    '够爱 (DJ版)',
+    '够爱 (TV版)',
+    '够爱 (伴奏)',
+    '够爱 (纯音乐)',
+    '够爱 (网友改编)',
+    '够爱（Cover 东城卫）',
+    '够爱 (Live)',
+    '够爱 (Remix)',
+    '够爱 (0.8x)',
+    '够爱 (片段)',
+    '够爱 (铃声)',
+  ]) {
+    assert.equal(cross.pickUniqueStrictMatch(GouAi, [cand('bad', title)]).ok, false, '版本/DJ/伴奏/Cover/未知括号必须拒绝：' + title);
+  }
+  assert.equal(cross.pickUniqueStrictMatch({ ...GouAi, title: '像我这样的人 (Live)' }, [cand('x', '像我这样的人', { artist: '毛不易' })]).ok, false, 'Live 不误配录音室版');
+
+  // kw 搜索结果解析：MUSIC_ 前缀剥离、SONGNAME/ARTIST/DURATION 保留，候选 285030 进入严格 rank
+  const items = await cross.DEFAULT_ADAPTERS.kw.searchByMeta(GouAi, { deadline: Date.now() + 3000 });
+  assert.ok(Array.isArray(items) && items.length === 7);
+  assert.equal(items[0].id, '285030');
+  assert.equal(items[0].title, '够爱-《终极一家》电视剧主题曲');
+  assert.equal(items[0].artist, '东城卫');
+  assert.equal(items[0].duration, 352);
+  const pickedKw = cross.pickUniqueStrictMatch(GouAi, items);
+  assert.equal(pickedKw.ok, true);
+  assert.equal(pickedKw.candidate.id, '285030');
+  assert.ok(decodeURIComponent(lastKwSearchUrl).includes('够爱 东城卫'));
 });
 
 test('kw 新移动参数命中 MUSIC_152138312；mg songResultData.result 命中 1136074287', async () => {
