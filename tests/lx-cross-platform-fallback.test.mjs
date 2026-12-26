@@ -16,6 +16,8 @@ let searchCount = 0;
 let lastKwSearchUrl = '';
 let lastMgSearchUrl = '';
 const warnings = [];
+const toastMessages = [];
+let currentTrackId = '';
 const originalWarn = console.warn;
 console.warn = (...args) => { const line = args.map((x) => String(x)).join(' '); warnings.push(line); };
 
@@ -31,8 +33,8 @@ globalThis.host = {
     md5: (t) => 'md5:' + String(t).length,
     aesEcbEncrypt: (_key, text) => Buffer.from(String(text), 'utf8').toString('base64url'),
   },
-  ui: { toast: () => {} },
-  player: { current: async () => null },
+  ui: { toast: (text) => { toastMessages.push(String(text)); } },
+  player: { current: async () => (currentTrackId ? { track: { id: currentTrackId } } : null) },
   openURL: () => {},
   spawn: () => ({ pid: 1, kill() {} }),
 };
@@ -118,10 +120,23 @@ function resetState() {
   storage.clear();
   files.clear();
   searchCount = 0;
+  lastKwSearchUrl = '';
+  lastMgSearchUrl = '';
   warnings.length = 0;
+  toastMessages.length = 0;
+  currentTrackId = '';
+  settings.noticeMode = 'off';
   overrides.tx = 'fail';
   overrides.kw = 'fail';
   globalThis.__crossCalls = [];
+  globalThis.__crossDelayMs = 0;
+  globalThis.__crossKwFail = false;
+  globalThis.__crossTxDelayMs = 0;
+  globalThis.__crossTxFail = true;
+  if (typeof luoxue !== 'undefined') {
+    luoxue.setLiveSharedWaitForTest(0);
+    luoxue.setScriptTimeoutForTest(0);
+  }
 }
 
 const sourceScript = `/* @name 跨平台测试源 */
@@ -147,6 +162,56 @@ const sourceScript = `/* @name 跨平台测试源 */
   });
 })();`;
 
+const deferredSourceScript = `/* @name 延迟跨平台源 */
+(function () {
+  var lx = globalThis.lx;
+  lx.on('request', function (payload) {
+    var info = (payload && payload.info) || {};
+    var mi = info.musicInfo || {};
+    globalThis.__crossCalls.push({ source: payload.source, type: info.type, songmid: mi.songmid, rid: mi.rid });
+    if (payload.source === 'tx') {
+      var txDelay = Number(globalThis.__crossTxDelayMs) || 0;
+      return new Promise(function (resolve, reject) {
+        setTimeout(function () {
+          if (globalThis.__crossTxFail) reject(new Error('native boom'));
+          else resolve(${JSON.stringify(GOOD_URL)});
+        }, txDelay);
+      });
+    }
+    var delay = Number(globalThis.__crossDelayMs) || 0;
+    return new Promise(function (resolve, reject) {
+      setTimeout(function () {
+        if (globalThis.__crossKwFail) reject(new Error('kw boom'));
+        else resolve(${JSON.stringify(GOOD_URL)});
+      }, delay);
+    });
+  });
+  lx.send('inited', {
+    status: true,
+    sources: {
+      tx: { name: 'tx', qualitys: ['flac'] },
+      kw: { name: 'kw', qualitys: ['flac'] },
+    },
+  });
+})();`;
+
+const mgSourceScript = `/* @name MG兜底源 */
+(function () {
+  var lx = globalThis.lx;
+  lx.on('request', function (payload) {
+    globalThis.__crossCalls.push({ source: payload.source });
+    if (payload.source === 'tx') return Promise.reject(new Error('native boom'));
+    return Promise.resolve(${JSON.stringify(GOOD_URL)});
+  });
+  lx.send('inited', {
+    status: true,
+    sources: {
+      tx: { name: 'tx', qualitys: ['flac'] },
+      mg: { name: 'mg', qualitys: ['flac'] },
+    },
+  });
+})();`;
+
 const luoxue = await import('../shared/luoxue.js');
 const cross = await import('../shared/lx-cross-source.js');
 const { createSourceManager } = await import('../console/sources.mjs');
@@ -157,24 +222,25 @@ const musicInfo = {
   duration: 210, interval: 210, songmid: '001IN2SJ1U0FX9', id: '001IN2SJ1U0FX9', source: 'tx',
 };
 
-async function loadSource() {
+async function loadSource(scriptText = sourceScript, name = '跨平台测试源') {
+  settings.sourceName = name;
   const previousConsole = globalThis.host.__console;
   globalThis.host.__console = true; // 导入阶段不触发后台 auto-maintenance（避免干扰测试计数/时序）
   try {
     try { luoxue.clearScripts(); } catch (_) { /* ignore */ }
-    await luoxue.importScript('跨平台测试源', sourceScript);
+    await luoxue.importScript(name, scriptText);
   } finally {
     globalThis.host.__console = previousConsole;
   }
   // 预置刚检查过的 health，避免播放测试期间后台 auto-maintenance 另发搜索/取址请求干扰计数
-  const entry = (await luoxue.getLoadedSources()).find((item) => item.name === '跨平台测试源');
+  const entry = (await luoxue.getLoadedSources()).find((item) => item.name === name);
   if (entry) {
     const now = Date.now();
     const base = { ok: false, usable: true, state: 'unverified', checkedAt: now };
     const routes = { tx: { qualities: { flac: { ...base }, '320k': { ...base }, '128k': { ...base } } } };
     files.set('luoxue/health.json', JSON.stringify({
       version: 3, updatedAt: now,
-      sources: { '跨平台测试源': { hash: entry.hash, checkedAt: now, targetQuality: 'flac', status: 'degraded', enabled: true, routes } },
+      sources: { [name]: { hash: entry.hash, checkedAt: now, targetQuality: 'flac', status: 'degraded', enabled: true, routes } },
       routeTable: { wy: {}, tx: {} },
     }));
   }
@@ -509,4 +575,196 @@ test('检查/评测：旧 health 数据无 via 字段仍可构建路由（向后
   };
   const table2 = buildRouteTable(withVia.sources, [{ name: '新源', hash: 'h2', order: 0 }]);
   assert.equal(table2.tx.flac[0]?.name, '新源');
+});
+
+test('跨平台提示带平台中文名（kw/mg 实测 toast + 各平台前缀），不产生空括号', async () => {
+  resetState();
+  assert.equal(cross.crossPlatformNoticePrefix('kw'), '跨平台兜底（酷我）·');
+  assert.equal(cross.crossPlatformNoticePrefix('wy'), '跨平台兜底（网易云）·');
+  assert.equal(cross.crossPlatformNoticePrefix('tx'), '跨平台兜底（QQ）·');
+  assert.equal(cross.crossPlatformNoticePrefix('kg'), '跨平台兜底（酷狗）·');
+  assert.equal(cross.crossPlatformNoticePrefix('mg'), '跨平台兜底（咪咕）·');
+  assert.equal(cross.crossPlatformNoticePrefix('qs'), '跨平台兜底（汽水）·');
+  assert.equal(cross.crossPlatformNoticePrefix('', ''), '跨平台兜底·');
+  assert.ok(!cross.crossPlatformNoticePrefix('', '').includes('（）'), '缺省平台不得出现空括号');
+  assert.equal(cross.crossPlatformNoticePrefix('unknown'), '跨平台兜底（unknown）·');
+
+  globalThis.host.__console = false;
+  settings.noticeMode = 'every';
+  currentTrackId = 'tx:notice-kw';
+  globalThis.__crossMode = { tx: 'fail', kw: 'ok' };
+  await loadSource();
+  const hit = await luoxue.resolveUrlWithId({
+    musicInfo, source: 'tx', quality: 'flac', mode: 'auto_best',
+    notice: { trackId: 'tx:notice-kw' }, live: true, deadline: Date.now() + 15000,
+    crossPlatformFallback: true, suppressFailureNotice: true,
+  });
+  assert.ok(hit && hit.url === GOOD_URL);
+  assert.equal(toastMessages.length, 1);
+  assert.match(toastMessages[0], /来自跨平台测试源:跨平台兜底（酷我）·/);
+  assert.ok(!toastMessages[0].includes('跨平台兜底（）'));
+  assert.ok(warnings.some((line) => line.includes('命中提示已显示') && line.includes('跨平台兜底（酷我）')));
+
+  resetState();
+  globalThis.host.__console = false;
+  settings.noticeMode = 'every';
+  currentTrackId = 'tx:notice-mg';
+  await loadSource(mgSourceScript, 'MG兜底源');
+  const hitMg = await luoxue.resolveUrlWithId({
+    musicInfo, source: 'tx', quality: 'flac', mode: 'auto_best',
+    notice: { trackId: 'tx:notice-mg' }, live: true, deadline: Date.now() + 15000,
+    crossPlatformFallback: true, suppressFailureNotice: true,
+  });
+  assert.ok(hitMg && hitMg.url === GOOD_URL);
+  assert.equal(hitMg.via, 'mg');
+  assert.equal(toastMessages.length, 1);
+  assert.match(toastMessages[0], /来自MG兜底源:跨平台兜底（咪咕）·/);
+  assert.ok(warnings.some((line) => line.includes('命中提示已显示') && line.includes('跨平台兜底（咪咕）')));
+});
+
+test('live caller 晚到 370ms 成功仍返回 URL 且只提示一次；预取按自身 deadline 返回 null', async () => {
+  resetState();
+  globalThis.host.__console = false;
+  settings.noticeMode = 'every';
+  currentTrackId = 'tx:late';
+  globalThis.__crossDelayMs = 450;
+  globalThis.__crossTxFail = true;
+  await loadSource(deferredSourceScript, '延迟跨平台源');
+  const notice = { trackId: 'tx:late' };
+  const base = {
+    musicInfo, source: 'tx', quality: 'flac', mode: 'auto_best', notice,
+    deadline: Date.now() + 80, crossPlatformFallback: true, suppressFailureNotice: true,
+  };
+  const prefetchStart = Date.now();
+  const prefetchP = luoxue.resolveUrlWithId({ ...base, live: false });
+  const liveStart = Date.now();
+  const liveP = luoxue.resolveUrlWithId({ ...base, live: true });
+  const liveLongP = luoxue.resolveUrlWithId({ ...base, live: true, deadline: Date.now() + 2000 });
+  const prefetch = await prefetchP;
+  const prefetchElapsed = Date.now() - prefetchStart;
+  assert.equal(prefetch, null, '预取 caller 仍按自己 deadline 返回 null');
+  assert.ok(prefetchElapsed < 300, '预取不应被共享慢请求拖长，实际 ' + prefetchElapsed + 'ms');
+  const [live, liveLong] = await Promise.all([liveP, liveLongP]);
+  const liveElapsed = Date.now() - liveStart;
+  assert.ok(live && live.url === GOOD_URL, 'live caller 应拿到晚到共享成功结果');
+  assert.ok(liveLong && liveLong.url === GOOD_URL, '不同 deadline 的并发 live waiter 都应拿到同一成功结果');
+  assert.ok(liveElapsed >= 380 && liveElapsed < 1500, 'live 应等待共享成功，实际 ' + liveElapsed + 'ms');
+  assert.equal(searchCount, 1, '并发共享只搜索一次');
+  assert.equal(globalThis.__crossCalls.filter((c) => c.source === 'tx').length, 1);
+  assert.equal(globalThis.__crossCalls.filter((c) => c.source === 'kw').length, 1);
+  assert.equal(toastMessages.length, 1, 'live/prefetch 共用 flight 只提示一次');
+  assert.match(toastMessages[0], /跨平台兜底（酷我）/);
+  assert.ok(warnings.some((line) => line.includes('同曲取址等待超时（共享请求继续）')));
+  assert.ok(warnings.some((line) => line.includes('命中提示已显示') && line.includes('跨平台兜底（酷我）')));
+});
+
+test('共享请求失败时 live 晚等返回 null 不挂起，flight 清理后新请求可正常启动', async () => {
+  resetState();
+  globalThis.host.__console = false;
+  settings.noticeMode = 'off';
+  globalThis.__crossDelayMs = 120;
+  globalThis.__crossTxFail = true;
+  globalThis.__crossKwFail = true;
+  await loadSource(deferredSourceScript, '延迟跨平台源');
+  const started = Date.now();
+  const failed = await luoxue.resolveUrlWithId({
+    musicInfo, source: 'tx', quality: 'flac', mode: 'auto_best',
+    notice: { trackId: 'tx:fail' }, live: true, deadline: Date.now() + 30,
+    crossPlatformFallback: true, suppressFailureNotice: true,
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(failed, null);
+  assert.ok(elapsed >= 100 && elapsed < 800, '应等共享失败而非挂起，实际 ' + elapsed + 'ms');
+  assert.ok(warnings.some((line) => line.includes('同曲取址等待超时（共享请求继续）')));
+  assert.ok(warnings.some((line) => line.includes('跨平台兜底失败')));
+  assert.equal(searchCount, 1);
+
+  globalThis.__crossKwFail = false;
+  globalThis.__crossDelayMs = 0;
+  globalThis.__crossTxFail = true;
+  globalThis.__crossCalls = [];
+  searchCount = 0;
+  const second = await luoxue.resolveUrlWithId({
+    musicInfo, source: 'tx', quality: 'flac', mode: 'auto_best',
+    notice: { trackId: 'tx:fail2' }, live: true, deadline: Date.now() + 5000,
+    crossPlatformFallback: true, suppressFailureNotice: true,
+  });
+  assert.ok(second && second.url === GOOD_URL, 'flight 清理后新调用应可成功');
+  assert.equal(searchCount, 1);
+});
+
+test('live 晚到等待有上限：超时后放弃且不补发提示；默认上限 35s', async () => {
+  resetState();
+  globalThis.host.__console = false;
+  settings.noticeMode = 'every';
+  currentTrackId = 'tx:cap';
+  globalThis.__crossDelayMs = 300;
+  globalThis.__crossTxFail = true;
+  luoxue.setLiveSharedWaitForTest(150);
+  try {
+    await loadSource(deferredSourceScript, '延迟跨平台源');
+    const started = Date.now();
+    const res = await luoxue.resolveUrlWithId({
+      musicInfo, source: 'tx', quality: 'flac', mode: 'auto_best',
+      notice: { trackId: 'tx:cap' }, live: true, deadline: Date.now() + 40,
+      crossPlatformFallback: true, suppressFailureNotice: true,
+    });
+    const elapsed = Date.now() - started;
+    assert.equal(res, null);
+    assert.ok(elapsed >= 120 && elapsed < 330, 'cap 应限制晚到等待，实际 ' + elapsed + 'ms');
+    assert.ok(warnings.some((line) => line.includes('达到上限')));
+    await new Promise((resolve) => setTimeout(resolve, 280));
+    assert.equal(toastMessages.length, 0, '已放弃的 live caller 不应再收到延迟成功提示');
+  } finally {
+    luoxue.setLiveSharedWaitForTest(0);
+    assert.equal(luoxue.setLiveSharedWaitForTest(0), 35000);
+  }
+});
+
+test('单次取址超时默认放宽到 9s：8s 慢成功 live 直接返回不被 5s 截断', async () => {
+  resetState();
+  assert.equal(luoxue.setScriptTimeoutForTest(0), 9000);
+  globalThis.host.__console = false;
+  settings.noticeMode = 'every';
+  currentTrackId = 'tx:slow';
+  globalThis.__crossDelayMs = 8000;
+  globalThis.__crossTxFail = true;
+  await loadSource(deferredSourceScript, '延迟跨平台源');
+  const started = Date.now();
+  const hit = await luoxue.resolveUrlWithId({
+    musicInfo, source: 'tx', quality: 'flac', mode: 'auto_best',
+    notice: { trackId: 'tx:slow' }, live: true, deadline: started + 12000,
+    crossPlatformFallback: true, suppressFailureNotice: true,
+  });
+  const elapsed = Date.now() - started;
+  assert.ok(hit && hit.url === GOOD_URL, '8s 慢成功应直接命中');
+  assert.ok(elapsed >= 7800 && elapsed < 9000, '总耗时应覆盖 8s 且 <9s，实际 ' + elapsed + 'ms');
+  assert.equal(toastMessages.length, 1);
+  assert.match(toastMessages[0], /跨平台兜底（酷我）/);
+});
+
+test('单次超时后后续兜底仍能命中，失败时延受控（测试缩放超时）', async () => {
+  resetState();
+  globalThis.host.__console = false;
+  settings.noticeMode = 'off';
+  luoxue.setScriptTimeoutForTest(120);
+  try {
+    globalThis.__crossTxDelayMs = 200;
+    globalThis.__crossTxFail = false;
+    globalThis.__crossDelayMs = 0;
+    globalThis.__crossKwFail = false;
+    await loadSource(deferredSourceScript, '延迟跨平台源');
+    const started = Date.now();
+    const hit = await luoxue.resolveUrlWithId({
+      musicInfo, source: 'tx', quality: 'flac', mode: 'auto_best',
+      notice: { trackId: 'tx:timeout-chain' }, live: true, deadline: started + 5000,
+      crossPlatformFallback: true, suppressFailureNotice: true,
+    });
+    const elapsed = Date.now() - started;
+    assert.ok(hit && hit.url === GOOD_URL, '超时后兜底/后续档仍应命中');
+    assert.ok(elapsed >= 100 && elapsed < 1500, '超时后成功时延应受控，实际 ' + elapsed + 'ms');
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  } finally {
+    luoxue.setScriptTimeoutForTest(0);
+  }
 });

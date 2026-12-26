@@ -18,7 +18,7 @@ import { sourceHitQualityText } from './quality-labels.js';
 import {
   computeNativePhaseDeadline, hasCrossFallbackBudget, isCrossPlatformSupported,
   platformLabel as crossPlatformLabel, resolveCrossSourceFallback, scriptPlatformsFor,
-  CROSS_FALLBACK_RESERVE_MS,
+  CROSS_FALLBACK_RESERVE_MS, crossPlatformNoticePrefix,
 } from './lx-cross-source.js';
 import {
   currentNoticeMode, noticeSeen, clearPendingNotice, deferNotice, showLiveNotice, sameNoticeTrack,
@@ -31,8 +31,16 @@ import {
 
 /** 同时运行的音源上限，避免用户导入太多把内存吃满 */
 const MAX_SCRIPTS = 50;
-/** 单次取址超时（毫秒）；超时立即换下一个音源，不再久等慢源 */
-const TIMEOUT = 5000;
+/** 单次取址超时（毫秒）；慢但会成功的源实测需 ~8s，放宽到 9s（仍受总 deadline 限制），避免 5s 截断慢成功 */
+const TIMEOUT = 9000;
+let scriptAttemptTimeoutMs = TIMEOUT;
+/** 内部/测试可配置单次脚本尝试超时；不传/非法值恢复默认 TIMEOUT */
+export function setScriptTimeoutForTest(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value <= 0) scriptAttemptTimeoutMs = TIMEOUT;
+  else scriptAttemptTimeoutMs = Math.max(10, Math.round(value));
+  return scriptAttemptTimeoutMs;
+}
 /** 同源串行 handler 看门狗默认窗口：宿主超时 + 2s 余量，兜底脚本 handler 永不 settle */
 const DEFAULT_HANDLER_WATCHDOG_MS = TIMEOUT + 2000;
 let handlerWatchdogMs = DEFAULT_HANDLER_WATCHDOG_MS;
@@ -57,6 +65,18 @@ const RESOLVE_BUDGET = 10000;
 /** 播放器运行时无全局截止时的回落预算（毫秒）：与控制台共用 10 秒；防禁用靠懒加载逐项让出
  *  事件循环（同步片上限 5 秒），不是靠墙钟总时长。控制台评测/检查不走此限 */
 const PLAYER_RESOLVE_BUDGET = 10000;
+/** live 调用方在自身 deadline 到点后，仍愿意继续等待正在进行的共享 flight 的最大时长（自 flight 开始计） */
+const LIVE_SHARED_WAIT_MAX_MS = 35000;
+/** 宿主单次 stream 上限 60s；给共享 flight 的安全上限留 5s 余量 */
+const HOST_STREAM_SAFE_MAX_MS = 55000;
+let liveSharedWaitMaxMs = LIVE_SHARED_WAIT_MAX_MS;
+/** 内部/测试可配置 live 晚到等待上限；不传/非法值恢复默认 35s */
+export function setLiveSharedWaitForTest(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value <= 0) liveSharedWaitMaxMs = LIVE_SHARED_WAIT_MAX_MS;
+  else liveSharedWaitMaxMs = Math.max(10, Math.min(HOST_STREAM_SAFE_MAX_MS, Math.round(value)));
+  return liveSharedWaitMaxMs;
+}
 const PROBE_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36';
 /** 宿主 toast 的文本上限 */
 const NOTICE_LIMIT = 120;
@@ -2103,9 +2123,13 @@ async function notifySourceHit(name, source, notice, qualityInfo = null) {
   try {
     const mode = currentNoticeMode();
     if (mode === 'off') return;
-    const qualitySource = qualityInfo && qualityInfo.sourcePlatform ? qualityInfo.sourcePlatform : source;
+    const qualitySource = qualityInfo && (qualityInfo.via || qualityInfo.sourcePlatform)
+      ? (qualityInfo.via || qualityInfo.sourcePlatform)
+      : source;
     let qualityText = sourceHitQualityText(qualitySource, qualityInfo);
-    if (qualityInfo && qualityInfo.crossSource) qualityText = '跨平台兜底·' + qualityText;
+    if (qualityInfo && qualityInfo.crossSource) {
+      qualityText = crossPlatformNoticePrefix(qualityInfo.via, qualityInfo.sourcePlatform) + qualityText;
+    }
     let text = t('来自{name}:{quality}', {
       name: clipText(name, 24),
       quality: clipText(qualityText, 56),
@@ -2996,7 +3020,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
         sampleRate: hit.sampleRate,
         bitsPerSample: hit.bitsPerSample,
         avgKbps: hit.avgKbps,
-        ...(hit.crossSource ? { crossSource: true, sourcePlatform: hit.sourcePlatform || hit.via || '' } : {}),
+        ...(hit.crossSource ? { crossSource: true, via: hit.via || hit.sourcePlatform || '', sourcePlatform: hit.sourcePlatform || hit.via || '' } : {}),
       });
     }
     return hit;
@@ -3048,7 +3072,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
           source: effectiveSource,
           info: { type: pickedType, musicInfo: effectiveInfo },
         }, handlerOptions)),
-        Math.min(TIMEOUT, remaining),
+        Math.min(scriptAttemptTimeoutMs, remaining),
       );
     } catch (e) {
       const message = cleanErrorText(e);
@@ -4122,7 +4146,7 @@ async function deliverResolveOutcome(flight, outcome) {
         sampleRate: hit.sampleRate,
         bitsPerSample: hit.bitsPerSample,
         avgKbps: hit.avgKbps,
-        ...(hit.crossSource ? { crossSource: true, sourcePlatform: hit.sourcePlatform || hit.via || '' } : {}),
+        ...(hit.crossSource ? { crossSource: true, via: hit.via || hit.sourcePlatform || '', sourcePlatform: hit.sourcePlatform || hit.via || '' } : {}),
       });
     } catch (_) { /* 前端提示失败不影响取址 */ }
     return;
@@ -4141,7 +4165,7 @@ async function deliverResolveFailure(flight, err) {
 }
 
 function startResolveFlight(key, caller, runner) {
-  const flight = { key, waiters: [caller], promise: null };
+  const flight = { key, waiters: [caller], promise: null, startedAt: Date.now(), deadline: 0 };
   flight.promise = (async () => {
     try {
       const outcome = await runner();
@@ -4163,7 +4187,7 @@ function startResolveFlight(key, caller, runner) {
   return flight;
 }
 
-function awaitResolveFlight(flight, deadline, caller) {
+function awaitResolveFlight(flight, deadline, caller, options = {}) {
   const hasDeadline = Number.isFinite(deadline);
   const waitMs = hasDeadline ? Math.max(0, deadline - Date.now()) : null;
   return new Promise((resolve, reject) => {
@@ -4188,7 +4212,7 @@ function awaitResolveFlight(flight, deadline, caller) {
         if (settled) return;
         settled = true;
         timer = null;
-        if (caller) caller.timedOut = true;
+        if (caller && options.markTimedOut !== false) caller.timedOut = true;
         resolve({ timedOut: true });
       }, waitMs);
     }
@@ -4213,6 +4237,10 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
     timedOut: false,
   };
   let flight = inFlightResolves.get(key);
+  const sharedDeadline = Math.max(
+    Number.isFinite(deadline) ? deadline : 0,
+    Date.now() + Math.max(RESOLVE_BUDGET, PLAYER_RESOLVE_BUDGET),
+  );
   if (flight) {
     flight.waiters.push(caller);
   } else {
@@ -4220,10 +4248,6 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
       let failureReason = '';
       // 共享底层请求不受某一个等待者的短 deadline 取消：最短也按完整取址预算运行，
       // 每个调用者仍由 awaitResolveFlight 按自己的 deadline 决定何时返回。
-      const sharedDeadline = Math.max(
-        Number.isFinite(deadline) ? deadline : 0,
-        Date.now() + Math.max(RESOLVE_BUDGET, PLAYER_RESOLVE_BUDGET),
-      );
       const hit = await resolveFromScripts({
         scripts, source, quality, mode, musicInfo,
         notice: null,
@@ -4239,11 +4263,32 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
       });
       return { hit: hit || null, reason: failureReason || officialError || '', notifyFailure: true };
     });
+    flight.deadline = sharedDeadline;
   }
-  const waited = await awaitResolveFlight(flight, deadline, caller);
+  // 真实现场播放（带 notice 的 live caller）在自身 deadline 到点时若共享请求仍在途，
+  // 继续等待共享 flight 完成（有上限），避免共享请求 391ms 后成功、前台却提前报失败/跳歌。
+  // 无 notice 的直调/测试与预取 caller 维持原有到点返回 null 语义。
+  const liveWaitEligible = liveContext && live !== false && Boolean(notice) && !notice.silent;
+  const waited = await awaitResolveFlight(flight, deadline, caller, { markTimedOut: !liveWaitEligible });
   if (waited.timedOut) {
     console.warn('[luoxue] 同曲取址等待超时（共享请求继续）: ' + source + ' ' + quality);
-    return null;
+    if (!liveWaitEligible) return null;
+    const baseStartedAt = Number.isFinite(flight.startedAt)
+      ? flight.startedAt
+      : (Number.isFinite(startedAt) ? startedAt : Date.now());
+    const lateCapAt = Math.min(baseStartedAt + liveSharedWaitMaxMs, baseStartedAt + HOST_STREAM_SAFE_MAX_MS);
+    if (lateCapAt <= Date.now()) {
+      caller.timedOut = true;
+      console.warn('[luoxue] 同曲取址等待超时（达到上限，已放弃）: ' + source + ' ' + quality);
+      return null;
+    }
+    const late = await awaitResolveFlight(flight, lateCapAt, caller, { markTimedOut: false });
+    if (late.timedOut) {
+      caller.timedOut = true;
+      console.warn('[luoxue] 同曲取址等待超时（达到上限，已放弃）: ' + source + ' ' + quality);
+      return null;
+    }
+    return late.value && late.value.hit ? late.value.hit : null;
   }
   return waited.value && waited.value.hit ? waited.value.hit : null;
 }
