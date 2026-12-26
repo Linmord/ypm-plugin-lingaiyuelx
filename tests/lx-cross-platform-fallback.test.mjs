@@ -577,17 +577,19 @@ test('检查/评测：旧 health 数据无 via 字段仍可构建路由（向后
   assert.equal(table2.tx.flac[0]?.name, '新源');
 });
 
-test('跨平台提示带平台中文名（kw/mg 实测 toast + 各平台前缀），不产生空括号', async () => {
+test('跨平台提示直接显示平台中文名（kw/mg 实测 toast + 各平台前缀），不产生空括号', async () => {
   resetState();
-  assert.equal(cross.crossPlatformNoticePrefix('kw'), '跨平台兜底（酷我）·');
-  assert.equal(cross.crossPlatformNoticePrefix('wy'), '跨平台兜底（网易云）·');
-  assert.equal(cross.crossPlatformNoticePrefix('tx'), '跨平台兜底（QQ）·');
-  assert.equal(cross.crossPlatformNoticePrefix('kg'), '跨平台兜底（酷狗）·');
-  assert.equal(cross.crossPlatformNoticePrefix('mg'), '跨平台兜底（咪咕）·');
-  assert.equal(cross.crossPlatformNoticePrefix('qs'), '跨平台兜底（汽水）·');
-  assert.equal(cross.crossPlatformNoticePrefix('', ''), '跨平台兜底·');
+  assert.equal(cross.crossPlatformNoticePrefix('kw'), '酷我·');
+  assert.equal(cross.crossPlatformNoticePrefix('wy'), '网易云·');
+  assert.equal(cross.crossPlatformNoticePrefix('tx'), 'QQ·');
+  assert.equal(cross.crossPlatformNoticePrefix('kg'), '酷狗·');
+  assert.equal(cross.crossPlatformNoticePrefix('mg'), '咪咕·');
+  assert.equal(cross.crossPlatformNoticePrefix('qs'), '汽水·');
+  assert.equal(cross.crossPlatformNoticePrefix('', ''), '跨平台·');
   assert.ok(!cross.crossPlatformNoticePrefix('', '').includes('（）'), '缺省平台不得出现空括号');
-  assert.equal(cross.crossPlatformNoticePrefix('unknown'), '跨平台兜底（unknown）·');
+  assert.equal(cross.crossPlatformNoticePrefix('unknown'), '其它平台·');
+  assert.ok(!cross.crossPlatformNoticePrefix('unknown').includes('（）'));
+  assert.ok(!cross.crossPlatformNoticePrefix('unknown').includes('跨平台兜底'));
 
   globalThis.host.__console = false;
   settings.noticeMode = 'every';
@@ -601,9 +603,10 @@ test('跨平台提示带平台中文名（kw/mg 实测 toast + 各平台前缀�
   });
   assert.ok(hit && hit.url === GOOD_URL);
   assert.equal(toastMessages.length, 1);
-  assert.match(toastMessages[0], /来自跨平台测试源:跨平台兜底（酷我）·/);
-  assert.ok(!toastMessages[0].includes('跨平台兜底（）'));
-  assert.ok(warnings.some((line) => line.includes('命中提示已显示') && line.includes('跨平台兜底（酷我）')));
+  assert.match(toastMessages[0], /来自跨平台测试源:酷我·/);
+  assert.ok(!toastMessages[0].includes('跨平台兜底'));
+  assert.ok(!toastMessages[0].includes('（）'));
+  assert.ok(warnings.some((line) => line.includes('命中提示已显示') && line.includes('酷我·')));
 
   resetState();
   globalThis.host.__console = false;
@@ -618,8 +621,8 @@ test('跨平台提示带平台中文名（kw/mg 实测 toast + 各平台前缀�
   assert.ok(hitMg && hitMg.url === GOOD_URL);
   assert.equal(hitMg.via, 'mg');
   assert.equal(toastMessages.length, 1);
-  assert.match(toastMessages[0], /来自MG兜底源:跨平台兜底（咪咕）·/);
-  assert.ok(warnings.some((line) => line.includes('命中提示已显示') && line.includes('跨平台兜底（咪咕）')));
+  assert.match(toastMessages[0], /来自MG兜底源:咪咕·/);
+  assert.ok(warnings.some((line) => line.includes('命中提示已显示') && line.includes('咪咕·')));
 });
 
 test('live caller 晚到 370ms 成功仍返回 URL 且只提示一次；预取按自身 deadline 返回 null', async () => {
@@ -653,9 +656,9 @@ test('live caller 晚到 370ms 成功仍返回 URL 且只提示一次；预取�
   assert.equal(globalThis.__crossCalls.filter((c) => c.source === 'tx').length, 1);
   assert.equal(globalThis.__crossCalls.filter((c) => c.source === 'kw').length, 1);
   assert.equal(toastMessages.length, 1, 'live/prefetch 共用 flight 只提示一次');
-  assert.match(toastMessages[0], /跨平台兜底（酷我）/);
+  assert.match(toastMessages[0], /酷我·/);
   assert.ok(warnings.some((line) => line.includes('同曲取址等待超时（共享请求继续）')));
-  assert.ok(warnings.some((line) => line.includes('命中提示已显示') && line.includes('跨平台兜底（酷我）')));
+  assert.ok(warnings.some((line) => line.includes('命中提示已显示') && line.includes('酷我·')));
 });
 
 test('共享请求失败时 live 晚等返回 null 不挂起，flight 清理后新请求可正常启动', async () => {
@@ -740,7 +743,7 @@ test('单次取址超时默认放宽到 9s：8s 慢成功 live 直接返回不�
   assert.ok(hit && hit.url === GOOD_URL, '8s 慢成功应直接命中');
   assert.ok(elapsed >= 7800 && elapsed < 9000, '总耗时应覆盖 8s 且 <9s，实际 ' + elapsed + 'ms');
   assert.equal(toastMessages.length, 1);
-  assert.match(toastMessages[0], /跨平台兜底（酷我）/);
+  assert.match(toastMessages[0], /酷我·/);
 });
 
 test('单次超时后后续兜底仍能命中，失败时延受控（测试缩放超时）', async () => {

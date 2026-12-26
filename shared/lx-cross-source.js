@@ -307,12 +307,12 @@ export function platformLabel(platform) {
   return CROSS_PLATFORM_LABELS[String(platform || '').toLowerCase()] || String(platform || '');
 }
 
-/** 跨平台命中提示前缀：始终把平台名放在开头，未知平台用平台码，缺省不产生空括号 */
+/** 跨平台命中提示前缀：直接使用平台中文名（酷我/网易云/QQ/酷狗/咪咕/汽水），未知/缺省给简洁回退，不产生括号 */
 export function crossPlatformNoticePrefix(via, sourcePlatform) {
   const key = String(via || sourcePlatform || '').trim();
-  if (!key) return '跨平台兜底·';
-  const label = platformLabel(key);
-  return '跨平台兜底（' + label + '）·';
+  if (!key) return '跨平台·';
+  const label = CROSS_PLATFORM_LABELS[key.toLowerCase()];
+  return (label || '其它平台') + '·';
 }
 
 export function isCrossPlatformSupported(source) {

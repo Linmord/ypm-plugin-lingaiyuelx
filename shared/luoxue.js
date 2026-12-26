@@ -3050,7 +3050,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
   const tierOrder = ['flac', '320k', '128k'];
 
   const finishResolve = async (hit, note = '') => {
-    const crossNote = hit && hit.crossSource ? '跨平台兜底（' + crossPlatformLabel(hit.via || hit.sourcePlatform) + '）' : '';
+    const crossNote = hit && hit.crossSource ? crossPlatformLabel(hit.via || hit.sourcePlatform) : '';
     const notes = [note, crossNote].filter(Boolean).join(' · ');
     console.warn('[luoxue] 取址完成：使用「' + hit.from + '」(' + qualityLabel(hit.type) + ')' +
       (notes ? ' · ' + notes : '') + '，总耗时 ' + (Date.now() - resolveStartedAt) + 'ms');
@@ -3248,7 +3248,7 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
           if (deadline - Date.now() < 700) { lastFailure = '取址超时'; break; }
           const res = await attemptOne(
             { script, type: step.type }, step.tier,
-            '跨平台兜底·' + crossPlatformLabel(platform),
+            crossPlatformLabel(platform),
             { acceptBelow: autoMode },
             {
               source: platform, musicInfo: platformInfo, crossSource: true,
@@ -3834,7 +3834,7 @@ async function runAutoCheckJob({ entry, platform, quality }) {
   cell.testMode = 'auto-player';
   applyHealthCell(entry, platform, quality, cell);
   console.warn('[luoxue][auto] 检查「' + entry.name + '」(' + platform + ' ' + qualityLabel(quality) + '): ' + cell.state +
-    (cell.crossSource ? '（跨平台兜底 ' + crossPlatformLabel(cell.via) + '）' : '') +
+    (cell.crossSource ? ' · 兜底平台：' + crossPlatformLabel(cell.via) : '') +
     (cell.reason ? '，' + cell.reason : '') + '，耗时 ' + cell.elapsedMs + 'ms');
 }
 
