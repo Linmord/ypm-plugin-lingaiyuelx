@@ -1,4 +1,4 @@
-// 专辑列表分页 + 评论增强 + 副歌高亮回归测试（全部 mock，不访问网络）。
+// 专辑列表分页 + 热门评论分页加载下一页回归测试（全部 mock，不访问网络）。
 // 运行：node --test tests/albums-comments-chorus.test.mjs
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -311,24 +311,11 @@ const neteaseComment = (id, extra = {}) => ({
   time: 1700000000000 + id,
   likedCount: 3,
   liked: false,
-  ipLocation: '广东',
-  showFloorComment: {
-    replyCount: 2,
-    comments: [
-      {
-        commentId: id * 10 + 1,
-        content: `楼中楼${id}`,
-        user: { userId: 99, nickname: '回复者' },
-        time: 1700000001000,
-        likedCount: 1,
-        beReplied: [{ beRepliedCommentId: id, user: { nickname: `用户${id}` }, content: `评论${id}` }],
-      },
-    ],
-  },
+  beReplied: [{ beRepliedCommentId: id - 1, user: { nickname: `用户${id - 1}` }, content: `评论${id - 1}` }],
   ...extra,
 });
 
-runCase('网易云评论：默认 hot、offset 兼容、cursor 翻页、排序与字段', async () => {
+runCase('网易云评论：默认 hot、offset 兼容、cursor 翻页、new 排序与字段', async () => {
   reset(async (call) => {
     if (call.path === '/api/v2/resource/comments') {
       const { pageNo, sortType, cursor } = call.data;
@@ -355,14 +342,18 @@ runCase('网易云评论：默认 hot、offset 兼容、cursor 翻页、排序�
   assert.equal(firstCall.data.cursor, undefined);
   assert.equal(first.more, true);
   assert.equal(first.cursor, '2:server-1-2-');
-  assert.deepEqual(first.sorts, ['recommend', 'hot', 'new']);
+  assert.deepEqual(first.sorts, ['hot', 'new']);
 
   const c = first.comments[0];
-  assert.equal(c.replyCount, 2);
-  assert.equal(c.location, '广东');
-  assert.equal(c.replies.length, 1);
-  assert.equal(c.replies[0].replyTo.text, '评论102');
-  assert.equal(c.replies[0].replyTo.user.name, '用户102');
+  assert.equal(c.id, '102');
+  assert.equal(c.text, '评论102');
+  assert.equal(c.user.name, '用户102');
+  assert.equal(c.likes, 3);
+  assert.equal(c.replyTo.id, '101');
+  assert.equal(c.replyTo.user.name, '用户101');
+  assert.equal('replyCount' in c, false, '不再返回宿主不使用的 replyCount');
+  assert.equal('location' in c, false, '不再返回宿主不使用的 location');
+  assert.equal('replies' in c, false, '不再返回嵌套 replies');
 
   // 热门 cursor 续页：pageNo=2，继续 sortType=2。
   calls.length = 0;
@@ -376,10 +367,10 @@ runCase('网易云评论：默认 hot、offset 兼容、cursor 翻页、排序�
   await netease.comments({ id: '1001', sort: 'hot', offset: 20 });
   assert.equal(neteaseCall('/api/v2/resource/comments').data.pageNo, 2);
 
-  // 推荐排序 sortType=99。
+  // 推荐排序不再支持，回落热门 sortType=2。
   calls.length = 0;
   await netease.comments({ id: '1001', sort: 'recommend' });
-  assert.equal(neteaseCall('/api/v2/resource/comments').data.sortType, 99);
+  assert.equal(neteaseCall('/api/v2/resource/comments').data.sortType, 2);
 
   // 最新排序 sortType=3，第二页带服务端 cursor。
   calls.length = 0;
@@ -388,82 +379,25 @@ runCase('网易云评论：默认 hot、offset 兼容、cursor 翻页、排序�
   assert.equal(newest.data.sortType, 3);
   assert.equal(newest.data.pageNo, 2);
   assert.equal(newest.data.cursor, 'new-cursor');
+
+  // 最新第一页不带 cursor。
+  calls.length = 0;
+  await netease.comments({ id: '1001', sort: 'new' });
+  assert.equal(neteaseCall('/api/v2/resource/comments').data.pageNo, 1);
+  assert.equal(neteaseCall('/api/v2/resource/comments').data.cursor, undefined);
 });
 
-runCase('网易云评论：楼中楼、专辑评论与曲目统计', async () => {
-  reset(async (call) => {
-    if (call.path === '/api/v1/comment/floor') {
-      const { threadId, parentCommentId, time } = call.data;
-      return {
-        data: {
-          comments: [neteaseComment(200 + (time > 0 ? 1 : 0))],
-          totalCount: 40,
-          hasMore: time < 0,
-          time: 1777777777,
-          threadId,
-          parentCommentId,
-        },
-      };
-    }
-    if (call.path === '/api/v2/resource/comments') {
-      return {
-        data: {
-          comments: [neteaseComment(300)],
-          totalCount: 88,
-          hasMore: false,
-          cursor: '',
-        },
-      };
-    }
-    if (call.path === '/api/song/red/count') return { data: { count: 1234 } };
-    return { code: 200 };
-  });
-
-  const floor1 = await netease.commentReplies({ id: '1001', commentId: '501', context: 'song' });
-  assert.equal(floor1.comments.length, 1);
-  assert.equal(floor1.cursor, '1777777777');
-  assert.equal(floor1.more, true);
-  const floorCall = neteaseCall('/api/v1/comment/floor');
-  assert.equal(floorCall.data.parentCommentId, '501');
-  assert.equal(floorCall.data.threadId, 'R_SO_4_1001');
-  assert.equal(floorCall.data.limit, 20);
-  assert.equal(floorCall.data.time, -1);
-
-  const floor2 = await netease.commentReplies({ id: '1001', commentId: '501', cursor: floor1.cursor });
-  assert.equal(neteaseCall('/api/v1/comment/floor').data.time, 1777777777);
-  assert.equal(floor2.more, false);
-  assert.equal(floor2.cursor, '');
-
-  calls.length = 0;
-  const alg = await netease.albumComments({ id: '456' });
-  assert.equal(alg.total, 88);
-  assert.equal(neteaseCall('/api/v2/resource/comments').data.threadId, 'R_AL_3_456');
-
-  calls.length = 0;
-  await netease.albumCommentReplies({ id: '456', commentId: '777' });
-  assert.equal(neteaseCall('/api/v1/comment/floor').data.threadId, 'R_AL_3_456');
-  assert.equal(neteaseCall('/api/v1/comment/floor').data.parentCommentId, '777');
-
-  calls.length = 0;
-  const stats = await netease.trackStats({ id: '1001' });
-  assert.deepEqual(stats, { likes: 1234, comments: 88 });
-  assert.equal(neteaseCall('/api/song/red/count').data.songId, '1001');
-});
-
-runCase('网易云评论：接口失败/未登录错误语义明确，统计单边失败回退 0', async () => {
+runCase('网易云评论：接口失败/未登录错误语义明确', async () => {
   reset(async (call) => {
     if (call.path === '/api/v2/resource/comments') {
       if (call.data.threadId === 'R_SO_4_301') return { code: 301, message: '需要登录' };
       if (call.data.threadId === 'R_SO_4_500') return { code: 500, message: 'boom' };
       return { data: { comments: [], totalCount: 0, hasMore: false } };
     }
-    if (call.path === '/api/song/red/count') return { code: 500 };
     return { code: 200 };
   });
   await assert.rejects(() => netease.comments({ id: '301' }), (e) => e.code === 'signIn');
   await assert.rejects(() => netease.comments({ id: '500' }), (e) => e.code === 'failed');
-  const stats = await netease.trackStats({ id: '500' });
-  assert.deepEqual(stats, { likes: 0, comments: 0 });
 });
 
 const qqComment = (id, extra = {}) => ({
@@ -494,7 +428,7 @@ const qqCommentData = (rows, extra = {}) => ({
   ...extra,
 });
 
-runCase('QQ 评论：默认 hot、cursor/offset 翻页、new/recommend 排序', async () => {
+runCase('QQ 评论：默认 hot、cursor/offset 翻页、new 排序', async () => {
   reset(async (call) => {
     if (call.module === 'music.globalComment.CommentRead') {
       const { method, param } = call;
@@ -507,7 +441,6 @@ runCase('QQ 评论：默认 hot、cursor/offset 翻页、new/recommend 排序', 
         return cgiOk(qqCommentData(range(1, 20).map((id) => qqComment(id))));
       }
       if (method === 'GetNewCommentList') return cgiOk(qqCommentData([qqComment(901)]));
-      if (method === 'GetRecCommentList') return cgiOk(qqCommentData([qqComment(902)]));
     }
     return cgiOk({});
   });
@@ -516,7 +449,7 @@ runCase('QQ 评论：默认 hot、cursor/offset 翻页、new/recommend 排序', 
   assert.equal(first.comments.length, 20);
   assert.equal(first.more, true);
   assert.equal(first.cursor, '1:seq20');
-  assert.deepEqual(first.sorts, ['recommend', 'hot', 'new']);
+  assert.deepEqual(first.sorts, ['hot', 'new']);
   let call = qqCalls('GetHotCommentList')[0];
   assert.equal(call.param.BizType, 1);
   assert.equal(call.param.BizId, '123456');
@@ -524,10 +457,11 @@ runCase('QQ 评论：默认 hot、cursor/offset 翻页、new/recommend 排序', 
   assert.equal(call.param.PageSize, 20);
   assert.equal(call.param.LastCommentSeqNo, '');
   const c = first.comments[0];
-  assert.equal(c.replyCount, 2);
-  assert.equal(c.location, '上海');
-  assert.equal(c.replies.length, 1);
-  assert.equal(c.replies[0].text, 'QQ楼中楼1');
+  assert.equal(c.text, 'QQ评论1');
+  assert.equal(c.user.name, 'QQ用户1');
+  assert.equal('replyCount' in c, false, '不再返回宿主不使用的 replyCount');
+  assert.equal('location' in c, false, '不再返回宿主不使用的 location');
+  assert.equal('replies' in c, false, '不再返回嵌套 replies');
 
   const second = await qq.comments({ id: '123456', sort: 'hot', cursor: first.cursor });
   assert.equal(second.comments.length, 5);
@@ -562,226 +496,15 @@ runCase('QQ 评论：默认 hot、cursor/offset 翻页、new/recommend 排序', 
   assert.equal(newest.comments[0].text, 'QQ评论901');
   assert.equal(qqCalls('GetNewCommentList')[0].param.SelfSeeEnable, 1);
 
+  // 推荐排序不再请求推荐接口，回落热门接口。
   calls.length = 0;
   const rec = await qq.comments({ id: '123456', sort: 'recommend' });
-  assert.equal(rec.comments[0].text, 'QQ评论902');
-  assert.equal(qqCalls('GetRecCommentList')[0].param.WithAirborne, 0);
-});
-
-runCase('QQ 评论：楼中楼分页、专辑评论与专辑楼中楼', async () => {
-  reset(async (call) => {
-    if (call.module === 'music.musichallAlbum.AlbumInfoServer' && call.method === 'GetAlbumDetail') {
-      assert.equal(call.param.albumMId, 'albMid99');
-      return cgiOk({ basicInfo: { albumID: 987654 } });
-    }
-    if (call.module === 'music.globalComment.CommentRead') {
-      if (call.method === 'GetReplyCommentList') {
-        const { RootCmId, LastCommentSeqNo, PageNum } = call.param;
-        if (LastCommentSeqNo === 'seq11') {
-          return cgiOk({
-            CommentList: { Comments: [qqComment(12)], HasMore: 0, Total: 2 },
-            TotalCmNum: 2,
-          });
-        }
-        return cgiOk({
-          CommentList: { Comments: [qqComment(11)], HasMore: 1, Total: 2 },
-          TotalCmNum: 2,
-        });
-      }
-      if (call.method === 'GetHotCommentList') {
-        return cgiOk(qqCommentData([qqComment(31)], {
-          CommentList: { Comments: [qqComment(31)], HasMore: 0, Total: 1 },
-        }));
-      }
-    }
-    return cgiOk({});
-  });
-
-  const first = await qq.commentReplies({ id: '123456', commentId: '777' });
-  assert.equal(first.comments[0].id, '11');
-  assert.equal(first.more, true);
-  assert.equal(first.cursor, '1:seq11');
-  let replyCall = qqCalls('GetReplyCommentList')[0];
-  assert.equal(replyCall.param.BizType, 1);
-  assert.equal(replyCall.param.BizId, '123456');
-  assert.equal(replyCall.param.RootCmId, '777');
-  assert.equal(replyCall.param.PageNum, 0);
-
-  const second = await qq.commentReplies({ id: '123456', commentId: '777', cursor: first.cursor });
-  assert.equal(second.comments[0].id, '12');
-  assert.equal(second.more, false);
-  replyCall = qqCalls('GetReplyCommentList')[1];
-  assert.equal(replyCall.param.PageNum, 1);
-  assert.equal(replyCall.param.LastCommentSeqNo, 'seq11');
-
-  calls.length = 0;
-  const albumComments = await qq.albumComments({ id: 'albMid99' });
-  assert.equal(albumComments.comments[0].id, '31');
-  assert.equal(qqCalls('GetAlbumDetail').length, 1);
-  const hotCall = qqCalls('GetHotCommentList')[0];
-  assert.equal(hotCall.param.BizType, 2);
-  assert.equal(hotCall.param.BizId, '987654');
-
-  // 数字专辑 ID 不再解析，直接用。
-  calls.length = 0;
-  await qq.albumComments({ id: '5555' });
-  assert.equal(qqCalls('GetAlbumDetail').length, 0);
-  assert.equal(qqCalls('GetHotCommentList')[0].param.BizId, '5555');
-
-  calls.length = 0;
-  await qq.albumCommentReplies({ id: 'albMid99', commentId: '888' });
-  const albumReply = qqCalls('GetReplyCommentList')[0];
-  assert.equal(albumReply.param.BizType, 2);
-  assert.equal(albumReply.param.BizId, '987654');
-  assert.equal(albumReply.param.RootCmId, '888');
-});
-
-runCase('QQ 推荐评论接口失败时回落现有热门接口', async () => {
-  reset(async (call) => {
-    if (call.method === 'GetRecCommentList') return { code: 500, req_0: { code: 500, data: {} } };
-    if (call.method === 'GetHotCommentList') {
-      return cgiOk({
-        CommentList: { Comments: [qqComment(55)], HasMore: 0, Total: 1 },
-        TotalCmNum: 1,
-      });
-    }
-    return cgiOk({});
-  });
-  const result = await qq.comments({ id: '123456', sort: 'recommend' });
-  assert.equal(result.comments[0].id, '55');
-  assert.equal(result.more, false);
-  assert.equal(qqCalls('GetRecCommentList').length, 1);
+  assert.equal(rec.comments[0].text, 'QQ评论1');
+  assert.equal(qqCalls('GetRecCommentList').length, 0);
   assert.equal(qqCalls('GetHotCommentList').length, 1);
 });
 
-runCase('QQ 评论：曲目统计与无登录/接口失败语义', async () => {
-  reset(async (call) => {
-    if (call.method === 'GetCommentCount') {
-      const item = call.param.request_list[0];
-      if (item.biz_id === '500') return { code: 500, req_0: { code: 500, data: {} } };
-      return cgiOk({ response_list: [{ count: 42 }] });
-    }
-    if (call.method === 'GetHotCommentList') return { code: 301, req_0: { code: 301, data: {} } };
-    return cgiOk({});
-  });
-  const stats = await qq.trackStats({ id: '123456' });
-  assert.deepEqual(stats, { likes: 0, comments: 42 });
-  assert.deepEqual(qqCalls('GetCommentCount')[0].param.request_list, [{ biz_type: 1, biz_id: '123456' }]);
-
-  const failedStats = await qq.trackStats({ id: '500' });
-  assert.deepEqual(failedStats, { likes: 0, comments: 0 });
-
-  await assert.rejects(() => qq.comments({ id: '123456' }), (e) => e.code === 'signIn');
-});
-
-const chorusSong = (extra = {}) => ({
-  track_info: {
-    id: 97773,
-    mid: '0039MnYb0qxYhV',
-    name: '测试歌',
-    interval: 240,
-    singer: [{ mid: 's1', name: '测试歌手' }],
-    album: { mid: 'a1', name: '测试专辑' },
-    file: { media_mid: '0039MnYb0qxYhV', try_begin: 30000, try_end: 60000 },
-    ...extra,
-  },
-});
-const neteaseSearchResult = (tracks) => ({
-  code: 200,
-  result: {
-    songCount: tracks.length,
-    songs: tracks.map((t) => ({
-      id: t.id,
-      name: t.name,
-      ar: t.artists,
-      al: { id: 1, name: '专辑', picUrl: '' },
-      dt: t.duration,
-    })),
-  },
-});
-
-runCase('网易云副歌：合法区间/空响应/网络失败', async () => {
-  reset(async (call) => {
-    if (call.path === '/api/song/chorus') {
-      const ids = JSON.parse(call.data.ids);
-      if (ids[0] === 1) {
-        return {
-          code: 200,
-          chorus: [
-            { startTime: 50000, endTime: 80000 },
-            { startTime: 10000, endTime: 30000 },
-            { startTime: 90000, endTime: 90000 },
-            { startTime: -1, endTime: 1000 },
-            { startTime: 'x', endTime: 1000 },
-          ],
-        };
-      }
-      if (ids[0] === 2) return { code: 200, data: [{ startTime: 1000, endTime: 2000 }] };
-      if (ids[0] === 3) return { code: 200, chorus: [] };
-      if (ids[0] === 4) throw new Error('network down');
-    }
-    return { code: 200 };
-  });
-  assert.deepEqual(await netease.chorus({ id: '1' }), [
-    { startTime: 10000, endTime: 30000 },
-    { startTime: 50000, endTime: 80000 },
-  ]);
-  assert.equal(neteaseCall('/api/song/chorus').data.ids, '[1]');
-  assert.deepEqual(await netease.chorus({ id: '2' }), [{ startTime: 1000, endTime: 2000 }]);
-  assert.deepEqual(await netease.chorus({ id: '3' }), []);
-  assert.deepEqual(await netease.chorus({ id: '4' }), []);
-});
-
-runCase('QQ 副歌：绝不把 try_begin/try_end 当副歌，时长不匹配回退 []', async () => {
-  reset(async (call) => {
-    if (call.channel === 'qq' && call.method === 'get_song_detail_yqq') return cgiOk(chorusSong());
-    if (call.channel === 'netease' && call.path === '/api/cloudsearch/pc') {
-      return neteaseSearchResult([{
-        id: 555, name: '测试歌', duration: 300000,
-        artists: [{ id: 1, name: '测试歌手' }],
-      }]);
-    }
-    assert.fail(`不应请求 ${call.path || call.method}`);
-  });
-  const result = await qq.chorus({ id: '0039MnYb0qxYhV' });
-  assert.deepEqual(result, []);
-  assert.equal(neteaseCall('/api/song/chorus'), undefined);
-  assert.equal(qqCalls('get_song_detail_yqq').length, 1);
-
-  // 歌名/歌手不匹配也不取副歌。
-  reset(async (call) => {
-    if (call.channel === 'qq' && call.method === 'get_song_detail_yqq') return cgiOk(chorusSong());
-    if (call.channel === 'netease' && call.path === '/api/cloudsearch/pc') {
-      return neteaseSearchResult([{
-        id: 556, name: '另一首歌', duration: 240000,
-        artists: [{ id: 1, name: '别的歌手' }],
-      }]);
-    }
-    assert.fail(`不应请求 ${call.path || call.method}`);
-  });
-  assert.deepEqual(await qq.chorus({ id: '0039MnYb0qxYhV' }), []);
-});
-
-runCase('QQ 副歌：跨平台匹配成功取网易云副歌时间戳', async () => {
-  reset(async (call) => {
-    if (call.channel === 'qq' && call.method === 'get_song_detail_yqq') return cgiOk(chorusSong());
-    if (call.channel === 'netease' && call.path === '/api/cloudsearch/pc') {
-      return neteaseSearchResult([
-        { id: 700, name: '测试歌 (Live)', duration: 240000, artists: [{ id: 1, name: '测试歌手' }] },
-        { id: 701, name: '测试歌', duration: 241500, artists: [{ id: 1, name: '测试歌手' }] },
-      ]);
-    }
-    if (call.channel === 'netease' && call.path === '/api/song/chorus') {
-      assert.equal(call.data.ids, '[701]');
-      return { code: 200, chorus: [{ startTime: 50000, endTime: 80000 }] };
-    }
-    assert.fail(`不应请求 ${call.path || call.method}`);
-  });
-  const result = await root.chorus({ id: 'qq:0039MnYb0qxYhV' });
-  assert.deepEqual(result, [{ startTime: 50000, endTime: 80000 }]);
-});
-
-runCase('评论/歌手/专辑 model 向后兼容字段', () => {
+runCase('评论/歌手/专辑 model 向后兼容字段；未支持扩展不再导出', () => {
   const naive = neteaseModels.comment({
     commentId: 1,
     content: '普通评论',
@@ -789,10 +512,18 @@ runCase('评论/歌手/专辑 model 向后兼容字段', () => {
     time: 1000,
     likedCount: 9,
   });
-  assert.equal(naive.replyCount, 0);
-  assert.equal(naive.location, '');
+  assert.equal('replyCount' in naive, false);
+  assert.equal('location' in naive, false);
   assert.equal('replies' in naive, false);
   assert.equal(naive.text, '普通评论');
+  const neteaseReply = neteaseModels.comment({
+    commentId: 2,
+    content: '回复内容',
+    user: { userId: 3, nickname: '乙' },
+    beReplied: [{ beRepliedCommentId: 1, user: { nickname: '甲' }, content: '普通评论' }],
+  });
+  assert.equal(neteaseReply.replyTo.id, '1');
+  assert.equal(neteaseReply.replyTo.user.name, '甲');
 
   const neteaseArtist = neteaseModels.artist({ id: 1, name: 'A', briefDesc: '简介' });
   assert.equal(neteaseArtist.description, '简介');
@@ -800,8 +531,8 @@ runCase('评论/歌手/专辑 model 向后兼容字段', () => {
   assert.equal(neteaseModels.album({ id: 2, name: 'B', description: '专辑简介' }).description, '专辑简介');
 
   const qqPlain = qqModels.comment({ CmId: '1', Content: '普通', Nick: '乙', PubTime: 100 });
-  assert.equal(qqPlain.replyCount, 0);
-  assert.equal(qqPlain.location, '');
+  assert.equal('replyCount' in qqPlain, false);
+  assert.equal('location' in qqPlain, false);
   assert.equal('replies' in qqPlain, false);
   const qqReply = qqModels.comment({
     CmId: '2', Content: '回复', Nick: '丙', ParentComment: { CmId: '1', Nick: '乙', Content: '普通' },
@@ -810,8 +541,15 @@ runCase('评论/歌手/专辑 model 向后兼容字段', () => {
   assert.equal(qqReply.replyTo.user.name, '乙');
   assert.equal(qqModels.artist({ name: 'A', ex_info: { desc: 'QQ简介' } }).description, 'QQ简介');
   assert.equal(qqModels.album({ mid: 'm1', name: 'B', desc: '专辑简介' }).description, '专辑简介');
+
   for (const name of ['commentReplies', 'albumComments', 'albumCommentReplies', 'trackStats', 'chorus']) {
-    assert.equal(typeof root[name], 'function', `index.js 应导出 ${name}`);
+    assert.equal(typeof root[name], 'undefined', `index.js 不应再导出 ${name}`);
+  }
+  for (const name of ['commentReplies', 'albumComments', 'albumCommentReplies', 'trackStats', 'chorus']) {
+    assert.equal(typeof netease[name], 'undefined', `netease api 不应再导出 ${name}`);
+  }
+  for (const name of ['commentReplies', 'albumComments', 'albumCommentReplies', 'trackStats', 'chorus']) {
+    assert.equal(typeof qq[name], 'undefined', `qq api 不应再导出 ${name}`);
   }
 });
 

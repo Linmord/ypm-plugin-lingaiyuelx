@@ -1360,12 +1360,12 @@ function decodeCommentCursor(cursor, offset) {
 
 /**
  * 评论统一走 /api/v2/resource/comments：
- * sortType 2=热门、3=最新、99=推荐。pageNo 用于所有排序翻页，
+ * sortType 2=热门、3=最新。pageNo 用于热门/最新翻页，
  * 最新排序后续页再附带服务端 cursor；返回的下一页 cursor 编码为 "页码:服务端cursor"。
  */
 async function resourceComments(threadId, { sort = "hot", offset = 0, cursor = "" } = {}) {
-  const normalized = sort === "recommend" ? "recommend" : sort === "new" ? "new" : "hot";
-  const sortType = normalized === "recommend" ? 99 : normalized === "new" ? 3 : 2;
+  const normalized = sort === "new" ? "new" : "hot";
+  const sortType = normalized === "new" ? 3 : 2;
   const { pageNo, serverCursor } = decodeCommentCursor(cursor, offset);
   const params = { threadId, pageNo, pageSize: COMMENT_PAGE, sortType, showInner: true };
   if (sortType === 3 && pageNo > 1 && serverCursor) params.cursor = serverCursor;
@@ -1383,94 +1383,17 @@ async function resourceComments(threadId, { sort = "hot", offset = 0, cursor = "
     total,
     more,
     cursor: more ? encodeCommentCursor(pageNo + 1, nextServer) : "",
-    sorts: ["recommend", "hot", "new"],
+    sorts: ["hot", "new"],
   };
 }
 
 /**
- * 楼中楼回复：网易云 /api/v1/comment/floor 以 time 作为游标。
- * offset/context 保留给宿主调用兼容；Cursor 传入数字时间戳时续页，否则从第一页取。
- */
-async function resourceCommentReplies(threadId, { commentId, offset = 0, cursor = "", context = "" } = {}) {
-  const parentId = id(commentId);
-  const timeVal = /^\d+$/.test(String(cursor || "").trim()) ? Number(String(cursor).trim()) : -1;
-  const j = await api("/api/v1/comment/floor", {
-    parentCommentId: parentId,
-    threadId,
-    time: timeVal,
-    limit: COMMENT_PAGE,
-  });
-  const data = j?.data || {};
-  const list = Array.isArray(data.comments) ? data.comments : [];
-  const total = Math.max(0, Number(data.totalCount) || list.length);
-  const nextTime = data.time !== undefined && data.time !== null ? String(data.time) : "";
-  const hasMore = data.hasMore != null
-    ? Boolean(data.hasMore)
-    : (total > 0 ? list.length < total : list.length >= COMMENT_PAGE);
-  const more = Boolean(hasMore) && list.length > 0;
-  return {
-    comments: list.map(model.comment),
-    total,
-    more,
-    cursor: more ? nextTime : "",
-  };
-}
-
-/**
- * 歌曲评论。宿主评论页默认「热门」，热门/推荐/最新都可通过 cursor（或 offset）翻页。
+ * 歌曲评论。宿主评论页默认「热门」，热门/最新都可通过 cursor（或 offset）翻页。
  * 支持发布、回复与点赞。
  */
 export async function comments({ id: value, sort = "hot", offset = 0, cursor = "" } = {}) {
   if (isPodcastTrack(value)) return { comments: [], total: 0, more: false };
   return resourceComments(`R_SO_4_${id(value)}`, { sort, offset, cursor });
-}
-
-export async function commentReplies({ id: value, commentId, offset = 0, cursor = "", context = "" } = {}) {
-  if (isPodcastTrack(value)) return { comments: [], total: 0, more: false };
-  return resourceCommentReplies(`R_SO_4_${id(value)}`, { commentId, offset, cursor, context });
-}
-
-export async function albumComments({ id: value, sort = "hot", offset = 0, cursor = "" } = {}) {
-  return resourceComments(`R_AL_3_${id(value)}`, { sort, offset, cursor });
-}
-
-export async function albumCommentReplies({ id: value, commentId, offset = 0, cursor = "", context = "" } = {}) {
-  return resourceCommentReplies(`R_AL_3_${id(value)}`, { commentId, offset, cursor, context });
-}
-
-/** 歌曲统计：点赞/收藏数取 /api/song/red/count，评论总数取评论接口 totalCount。单边失败回退 0。 */
-export async function trackStats({ id: value } = {}) {
-  if (isPodcastTrack(value)) return { likes: 0, comments: 0 };
-  const songId = id(value);
-  const [red, cmt] = await Promise.all([
-    api("/api/song/red/count", { songId }).catch(() => null),
-    api("/api/v2/resource/comments", { threadId: `R_SO_4_${songId}`, pageNo: 1, pageSize: 1, sortType: 2 }).catch(() => null),
-  ]);
-  const likes = Math.max(0, Number(red?.data?.count) || 0);
-  const comments = Math.max(0, Number(cmt?.data?.totalCount) || 0);
-  return { likes, comments };
-}
-
-/**
- * 副歌高亮：/api/song/chorus 返回毫秒区间。
- * 仅保留格式合法（有限数值且 endTime > startTime）的区间，无数据或失败返回 []。
- */
-export async function chorus({ id: value } = {}) {
-  if (isPodcastTrack(value)) return [];
-  const songId = Number(id(value));
-  if (!Number.isFinite(songId) || songId <= 0) return [];
-  const res = await api("/api/song/chorus", { ids: JSON.stringify([songId]) }, { timeoutMs: 6000 }).catch(() => null);
-  const list = Array.isArray(res?.chorus) ? res.chorus : (Array.isArray(res?.data) ? res.data : []);
-  const out = [];
-  for (const item of list) {
-    const startTime = Number(item?.startTime);
-    const endTime = Number(item?.endTime);
-    if (!Number.isFinite(startTime) || !Number.isFinite(endTime)) continue;
-    if (startTime < 0 || endTime <= startTime) continue;
-    out.push({ startTime, endTime });
-  }
-  out.sort((a, b) => a.startTime - b.startTime);
-  return out;
 }
 
 export async function postComment({ id: value, text, replyTo } = {}) {

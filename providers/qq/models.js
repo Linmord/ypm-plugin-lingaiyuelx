@@ -304,13 +304,11 @@ const commentText = (value) => decodeEntities(
   String(value ?? "").replace(/<br\s*\/?>/gi, "\n").replace(/\[em\]e\d+\[\/em\]/g, "")
 ).trim();
 
-export function comment(x = {}, depth = 0) {
-  const subs = list(x.SubComments);
+export function comment(x = {}) {
   const parent = x.ParentComment && typeof x.ParentComment === "object" &&
     (x.ParentComment.CmId || x.ParentComment.Content) ? x.ParentComment : null;
-  const replied = parent || subs[0] || list(x.RepliedComments)[0] || null;
+  const replied = parent || list(x.RepliedComments)[0] || null;
   const rawTime = Number(x.PubTime ?? x.time ?? x.commenttime ?? 0);
-  const replyCount = Math.max(0, Number(x.ReplyCnt ?? x.replyCnt ?? x.subCommentCount ?? 0) || 0);
   const result = {
     id: String(x.CmId || x.commentid || x.commentId || x.id || ""),
     text: commentText(x.Content ?? x.content ?? x.rootcommentcontent),
@@ -322,8 +320,6 @@ export function comment(x = {}, depth = 0) {
     time: Number.isFinite(rawTime) && rawTime > 0 ? (rawTime < 1e11 ? rawTime * 1000 : rawTime) : 0,
     likes: Number(x.PraiseNum ?? x.praisenum ?? x.likeCount ?? 0) || 0,
     liked: x.IsPraised === 1 || x.IsPraised === true || x.ispraise === 1 || x.liked === true,
-    replyCount,
-    location: clean(x.Location || x.location || ""),
   };
   if (replied) {
     result.replyTo = {
@@ -331,10 +327,6 @@ export function comment(x = {}, depth = 0) {
       user: { name: clean(replied.Nick || replied.nick || replied.nickname || replied.replynick || replied.user?.name) || t("QQ音乐用户") },
       text: commentText(replied.Content ?? replied.content ?? replied.subcommentcontent),
     };
-  }
-  if (subs.length && depth < 2) {
-    result.replies = subs.map((item) => comment(item, depth + 1)).filter((item) => item.id || item.text);
-    if (result.replyCount < result.replies.length) result.replyCount = result.replies.length;
   }
   return result;
 }

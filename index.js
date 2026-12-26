@@ -911,7 +911,7 @@ export async function lyrics({ id }) {
 
 /**
  * 歌曲评论。宿主的评论页调 comments({id, sort, offset, cursor})：
- * sort 为 hot（热门，默认，对齐 App 评论区默认排序）、recommend（推荐）或 new（最新）；
+ * sort 为 hot（热门，默认，对齐 App 评论区默认排序）或 new（最新）；
  * offset 兼容旧宿主，cursor 用于继续翻页（返回对象带下一页 cursor）。
  */
 export async function comments({ id: value, sort = 'hot', offset = 0, cursor = '' } = {}) {
@@ -919,41 +919,6 @@ export async function comments({ id: value, sort = 'hot', offset = 0, cursor = '
   const { api, id } = target(value);
   if (typeof api.comments !== 'function') throw Object.assign(new Error(t('该音源不支持评论')), { code: 'unsupported' });
   return api.comments({ id, sort, offset, cursor });
-}
-
-export async function commentReplies({ id: value, commentId, offset = 0, cursor = '', context = '' } = {}) {
-  enterCallBudget();
-  const { api, id } = target(value);
-  if (typeof api.commentReplies !== 'function') throw Object.assign(new Error(t('该音源不支持评论')), { code: 'unsupported' });
-  return api.commentReplies({ id, commentId, offset, cursor, context });
-}
-
-export async function albumComments({ id: value, sort = 'hot', offset = 0, cursor = '' } = {}) {
-  enterCallBudget();
-  const { api, id } = target(value);
-  if (typeof api.albumComments !== 'function') throw Object.assign(new Error(t('该音源不支持评论')), { code: 'unsupported' });
-  return api.albumComments({ id, sort, offset, cursor });
-}
-
-export async function albumCommentReplies({ id: value, commentId, offset = 0, cursor = '', context = '' } = {}) {
-  enterCallBudget();
-  const { api, id } = target(value);
-  if (typeof api.albumCommentReplies !== 'function') throw Object.assign(new Error(t('该音源不支持评论')), { code: 'unsupported' });
-  return api.albumCommentReplies({ id, commentId, offset, cursor, context });
-}
-
-export async function trackStats({ id: value } = {}) {
-  enterCallBudget();
-  const { api, id } = target(value);
-  if (typeof api.trackStats !== 'function') return { likes: 0, comments: 0 };
-  return api.trackStats({ id });
-}
-
-export async function chorus({ id: value } = {}) {
-  enterCallBudget();
-  const { api, id } = target(value);
-  if (typeof api.chorus !== 'function') return [];
-  return api.chorus({ id });
 }
 
 export async function postComment({ id: value, text, replyTo } = {}) {

@@ -115,15 +115,9 @@ export function cloudTrack(x = {}) {
  * 评论：宿主的评论页按 MyGo Music 的 Comment 结构取数据。
  * beReplied 只会带回复链里的第一条（原评论），和宿主展示的「回复了…」一致。
  */
-export function comment(x = {}, depth = 0) {
+export function comment(x = {}) {
   const user = x.user || {};
   const replied = Array.isArray(x.beReplied) ? x.beReplied[0] : null;
-  const floor = x.showFloorComment && typeof x.showFloorComment === "object" ? x.showFloorComment : null;
-  const ipLocation = x.ipLocation;
-  const location = typeof ipLocation === "string"
-    ? ipLocation
-    : ipLocation?.location || x.location || "";
-  const replyCount = Math.max(0, Number(floor?.replyCount ?? x.replyCount ?? 0) || 0);
   const result = {
     id: sid(x.commentId),
     text: x.content || "",
@@ -131,8 +125,6 @@ export function comment(x = {}, depth = 0) {
     time: x.time || 0,
     likes: x.likedCount || 0,
     liked: Boolean(x.liked),
-    replyCount,
-    location: String(location).trim(),
   };
   if (replied) {
     result.replyTo = {
@@ -140,11 +132,6 @@ export function comment(x = {}, depth = 0) {
       user: { name: replied.user?.nickname || "" },
       text: replied.content || "",
     };
-  }
-  const floorComments = Array.isArray(floor?.comments) ? floor.comments : [];
-  if (floorComments.length && depth < 2) {
-    result.replies = floorComments.map((item) => comment(item, depth + 1)).filter((item) => item.id || item.text);
-    if (result.replyCount < result.replies.length) result.replyCount = result.replies.length;
   }
   return result;
 }
