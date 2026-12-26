@@ -62,9 +62,14 @@ function rank(candidates, { title, artist, duration }) {
 
 /** 酷我：MUSICRID + DURATION（秒） */
 async function searchKuwo(title, artist, options = {}) {
-  const limit = Math.max(1, Math.min(30, Number(options.rn) || 30));
-  const url = 'https://search.kuwo.cn/r.s?all=' + encodeURIComponent([title, mainArtist(artist)].filter(Boolean).join(' '))
-    + '&ft=music&itemset=web_2013&client=kt&pn=0&rn=' + limit + '&rformat=json&encoding=utf8';
+  const limit = Math.max(1, Math.min(30, Number(options.rn) || 10));
+  // 2026-12 实测：web_2013/client=kt 旧参数只返回片段/翻唱等低质 web 结果；
+  // 车机/移动端参数（ver=kwplayer_ar_9.2.2.1 & mobi=1）返回标准 JSON 且能命中原始歌曲。
+  const url = 'https://search.kuwo.cn/r.s?client=kt&all=' +
+    encodeURIComponent([title, mainArtist(artist)].filter(Boolean).join(' ')) +
+    '&pn=0&rn=' + limit +
+    '&uid=0&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1' +
+    '&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1';
   const r = await fetch(url, {
     headers: { 'User-Agent': UA, Referer: 'https://www.kuwo.cn/' },
     signal: options.signal || AbortSignal.timeout(cappedTimeoutMs(Number(options.timeoutMs) || 12000)),
@@ -74,7 +79,7 @@ async function searchKuwo(title, artist, options = {}) {
   return (body.abslist || []).map((x) => ({
     // 洛雪脚本把 rid 直接拼进 URL，酷我要纯数字，MUSIC_ 前缀会报 parameter error
     id: String(x.MUSICRID || '').replace(/^MUSIC_/, ''),
-    title: plain(decode(x.SONGNAME)),
+    title: plain(decode(x.SONGNAME || x.NAME)),
     artist: plain(decode(x.ARTIST)),
     duration: Number(x.DURATION) || 0,
   }));

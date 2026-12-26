@@ -13,6 +13,8 @@ const settings = {
 };
 const overrides = { tx: 'fail', kw: 'fail' };
 let searchCount = 0;
+let lastKwSearchUrl = '';
+let lastMgSearchUrl = '';
 const warnings = [];
 const originalWarn = console.warn;
 console.warn = (...args) => { const line = args.map((x) => String(x)).join(' '); warnings.push(line); };
@@ -87,8 +89,26 @@ globalThis.fetch = async (url, init = {}) => {
   const text = String(url);
   if (text.includes('search.kuwo.cn/r.s')) {
     searchCount += 1;
-    assert.match(text, /rn=8/);
-    return jsonRes({ abslist: [{ MUSICRID: 'MUSIC_152138312', SONGNAME: '陨落', ARTIST: '不是花火呀', DURATION: '210' }] });
+    lastKwSearchUrl = text;
+    return jsonRes({ abslist: [{ MUSICRID: 'MUSIC_152138312', SONGNAME: '陨落', NAME: '陨落', ARTIST: '不是花火呀', DURATION: '210' }] });
+  }
+  if (text.includes('pd.musicapp.migu.cn')) {
+    lastMgSearchUrl = text;
+    return jsonRes({
+      code: '000000', info: '成功',
+      songResultData: {
+        totalCount: '66',
+        result: [{
+          id: '1136074287', contentId: '600929000006727468', copyrightId: '6991070AB36',
+          name: '陨落', singers: [{ id: '113608', name: '不是花火呀' }],
+          rateFormats: [
+            { formatType: 'LQ', size: '1686757' },
+            { formatType: 'PQ', size: '3373141' },
+            { formatType: 'HQ', size: '8432537' },
+          ],
+        }],
+      },
+    });
   }
   if (text.startsWith(GOOD_URL)) return audioRes();
   throw new Error('未预期的 fetch：' + text + ' method=' + (init.method || 'GET'));
@@ -305,6 +325,36 @@ test('预算计算与各平台 musicInfo 字段构造', () => {
   const qs = cross.DEFAULT_ADAPTERS.qs.buildMusicInfo({ id: 'Q1', title: '陨落', artist: '不是花火呀', duration: 210 }, original);
   assert.equal(qs.meta.qs.id, 'Q1');
   assert.equal(cross.DEFAULT_ADAPTERS.qs.supportsSearch, false);
+});
+
+test('kw 新移动参数命中 MUSIC_152138312；mg songResultData.result 命中 1136074287', async () => {
+  resetState();
+  lastKwSearchUrl = '';
+  lastMgSearchUrl = '';
+  const kwItems = await cross.DEFAULT_ADAPTERS.kw.searchByMeta(meta, { deadline: Date.now() + 3000 });
+  assert.match(lastKwSearchUrl, /^https:\/\/search\.kuwo\.cn\/r\.s\?/);
+  assert.match(lastKwSearchUrl, /client=kt/);
+  assert.match(lastKwSearchUrl, /rn=10(?:&|$)/);
+  assert.match(lastKwSearchUrl, /ver=kwplayer_ar_9\.2\.2\.1/);
+  assert.match(lastKwSearchUrl, /mobi=1/);
+  assert.match(lastKwSearchUrl, /vermerge=1/);
+  assert.ok(kwItems.some((x) => x.id === '152138312' && x.title === '陨落' && x.artist === '不是花火呀' && x.duration === 210));
+  const kwPick = cross.pickUniqueStrictMatch(meta, kwItems);
+  assert.equal(kwPick.ok, true);
+  assert.equal(kwPick.candidate.id, '152138312');
+  assert.ok(kwPick.durationDiff <= 3);
+
+  const mgItems = await cross.DEFAULT_ADAPTERS.mg.searchByMeta(meta, { deadline: Date.now() + 3000 });
+  assert.match(lastMgSearchUrl, /pd\.musicapp\.migu\.cn\/MIGUM2\.0\/v1\.0\/content\/search_all\.do/);
+  assert.ok(mgItems.some((x) => x.id === '1136074287' && x.title === '陨落' && x.artist === '不是花火呀'));
+  const mgPick = cross.pickUniqueStrictMatch(meta, mgItems);
+  assert.equal(mgPick.ok, true);
+  assert.equal(mgPick.candidate.id, '1136074287');
+  assert.ok(Math.abs(mgPick.candidate.duration - 210.8) < 0.5, '应按时长估算得到约210.8s，实际 ' + mgPick.candidate.duration);
+  const mgInfo = cross.DEFAULT_ADAPTERS.mg.buildMusicInfo(mgPick.candidate, meta);
+  assert.equal(mgInfo.contentId, '600929000006727468');
+  assert.equal(mgInfo.copyrightId, '6991070AB36');
+  assert.equal(mgInfo.songId, '1136074287');
 });
 
 // ---------- 播放集成 ----------
