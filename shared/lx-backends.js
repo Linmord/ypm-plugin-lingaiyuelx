@@ -65,6 +65,29 @@ export function summarizeResponseSnippet(value, maxLen = 200) {
   return text;
 }
 
+function extractBusinessFailure(value) {
+  const raw = String(value == null ? '' : value).trim();
+  if (!raw || (raw[0] !== '{' && raw[0] !== '[')) return '';
+  let parsed;
+  try { parsed = JSON.parse(raw); } catch (_) { return ''; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
+  const pick = (keys) => {
+    for (const key of keys) {
+      const value = parsed[key];
+      if (value === undefined || value === null) continue;
+      if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return String(value).replace(/\s+/g, ' ').trim();
+    }
+    return '';
+  };
+  const code = pick(['code', 'subcode', 'errno', 'status', 'ret', 'result']);
+  const message = pick(['message', 'msg', 'reason', 'error', 'errmsg', 'errMsg']);
+  const reasonCode = pick(['reasonCode', 'reason_code']);
+  if (!message && (!code || code === '0' || code === '200')) return '';
+  const head = [code, reasonCode && reasonCode !== code ? reasonCode : ''].filter(Boolean).join('/');
+  const text = [head, message].filter(Boolean).join(': ');
+  return text ? redactSensitiveText(text) : '';
+}
+
 function compactFailureAttempt(entry, options = {}) {
   const item = entry || {};
   const key = String(item.backendKey || item.key || 'unknown');
@@ -78,11 +101,18 @@ function compactFailureAttempt(entry, options = {}) {
   const phaseText = redactSensitiveText(String(item.phase || '')).replace(/\s+/g, ' ').trim();
   const errorText = redactSensitiveText(String(item.error || '')).replace(/\s+/g, ' ').trim();
   const bodyText = summarizeResponseSnippet(item.responsePreview || item.body || '', bodyLimit);
-  let line = key + ' ' + method + ' HTTP' + (statusCode || '-') + ' ' + statusText +
-    (label && label !== statusText ? '/' + label : '') + ' ' + durationMs + 'ms';
+  const businessText = extractBusinessFailure(item.responsePreview || item.body || '');
+  let line = key + ' ' + method + ' HTTP' + (statusCode || '-');
+  if (businessText) {
+    // HTTP 200 + 业务错误码（如 vkeys 110001/503、haitang APP_UPGRADE_REQUIRED）比泛化状态标签更有排障价值，优先放在前缀内
+    line += ' biz=' + businessText + ' ' + durationMs + 'ms';
+  } else {
+    line += ' ' + statusText +
+      (label && label !== statusText ? '/' + label : '') + ' ' + durationMs + 'ms';
+    if (bodyText) line += ' body=' + bodyText;
+  }
   if (phaseText) line += ' stage=' + phaseText.slice(0, 60);
   if (errorText) line += ' err=' + errorText.slice(0, errorLimit);
-  if (bodyText) line += ' body=' + bodyText;
   const maxChars = Number(options.maxChars);
   if (Number.isFinite(maxChars) && maxChars > 0 && line.length > maxChars) {
     line = line.slice(0, Math.max(0, maxChars - 1)) + '…';
@@ -110,7 +140,13 @@ export function formatFailureTraceSummary(attempts, options = {}) {
   if (!source.length) return '';
   const maxAttempts = Math.max(1, Math.min(20, Math.round(Number(options.maxAttempts) || 8)));
   const maxChars = Math.max(120, Math.min(1200, Math.round(Number(options.maxChars) || 600)));
-  const shown = source.slice(0, maxAttempts);
+  // 真实失败（非 2xx/超时/守卫或媒体探测失败）优先于 HTTP200 但业务未产出（no-result）；同类保持原时间顺序
+  const prioritized = source.map((item, index) => ({
+    item,
+    index,
+    rank: String(item.status || '') === 'no-result' ? 1 : 0,
+  })).sort((a, b) => a.rank - b.rank || a.index - b.index).map((row) => row.item);
+  const shown = prioritized.slice(0, maxAttempts);
   const overflowCount = Math.max(0, source.length - shown.length);
   const overflow = overflowCount ? ' …+' + overflowCount : '';
   const separator = ' | ';
