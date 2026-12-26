@@ -45,12 +45,13 @@ function optionValues(htmlText) {
   }));
 }
 
-test('控制台面板：fresh 缺省 sourceMode 反映 plugin.json 默认六源合一，不误显自动', () => {
+test('控制台面板：fresh 缺省 sourceMode 反映 plugin.json 默认自动，不误显内置', () => {
   const api = extractPanelApi();
-  assert.equal(sourceModeSetting.default, 'builtin:hebijunge/musicfree-plugins');
-  assert.equal(api.lxResolveSourceMode({}), 'builtin:hebijunge/musicfree-plugins');
-  assert.equal(api.lxResolveSourceMode(null), 'builtin:hebijunge/musicfree-plugins');
-  assert.equal(api.lxResolveSourceMode({ activeProvider: 'netease' }), 'builtin:hebijunge/musicfree-plugins');
+  assert.equal(sourceModeSetting.default, 'auto');
+  assert.equal(api.lxResolveSourceMode({}), 'auto');
+  assert.equal(api.lxResolveSourceMode(null), 'auto');
+  assert.equal(api.lxResolveSourceMode({ activeProvider: 'netease' }), 'auto');
+  assert.equal(api.lxResolveSourceMode({ sourceMode: 'builtin:hebijunge/musicfree-plugins' }), 'builtin:hebijunge/musicfree-plugins');
   assert.equal(api.lxResolveSourceMode({ sourceMode: 'auto' }), 'auto');
   assert.equal(api.lxResolveSourceMode({ sourceMode: 'manual' }), 'manual');
   assert.equal(api.lxResolveSourceMode({ sourceMode: '手动' }), 'manual');
@@ -58,9 +59,9 @@ test('控制台面板：fresh 缺省 sourceMode 反映 plugin.json 默认六源�
   assert.equal(api.lxResolveSourceMode({ sourceMode: 'bogus' }), 'auto');
 
   const panel = api.sourceAccessPanel([], {}, {});
-  assert.match(panel, /<span class="badge info">内置：六源合一<\/span>/);
-  assert.doesNotMatch(panel, /<span class="badge info">自动<\/span>/);
-  assert.match(panel, /六源合一<\/strong><small>由插件设置指定 · 在插件设置中切换<\/small>/);
+  assert.match(panel, /<span class="badge info">自动<\/span>/);
+  assert.doesNotMatch(panel, /内置：六源合一<\/span>/);
+  assert.match(panel, /自动模式不使用指定音源/);
   assert.match(panel, /source-picker disabled/);
   assert.match(panel, /aria-disabled="true"/);
 });
@@ -241,12 +242,17 @@ test('控制台后端：fresh 数据目录 /api/status 合并 plugin.json 默认
   assert.equal(existsSync(settingsFile), false, 'fresh 数据目录不应已有 settings.json');
 
   const fresh = await fetch(base + '/api/status').then((res) => res.json());
-  assert.equal(fresh.settings.sourceMode, 'builtin:hebijunge/musicfree-plugins');
+  assert.equal(fresh.settings.sourceMode, 'auto');
   assert.equal(existsSync(settingsFile), false, '读取 status 不应把默认值写入 settings.json');
 
   const postSettings = (patch) => fetch(base + '/api/settings', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch),
   }).then((res) => res.json());
+  const builtinSaved = await postSettings({ sourceMode: 'builtin:hebijunge/musicfree-plugins' });
+  assert.equal(builtinSaved.ok, true);
+  assert.equal(builtinSaved.settings.sourceMode, 'builtin:hebijunge/musicfree-plugins');
+  const builtinStatus = await fetch(base + '/api/status').then((res) => res.json());
+  assert.equal(builtinStatus.settings.sourceMode, 'builtin:hebijunge/musicfree-plugins', '显式保存内置音源应被尊重');
   const autoSaved = await postSettings({ sourceMode: 'auto' });
   assert.equal(autoSaved.ok, true);
   assert.equal(autoSaved.settings.sourceMode, 'auto');
@@ -262,5 +268,5 @@ test('控制台后端：fresh 数据目录 /api/status 合并 plugin.json 默认
   const manualStatus = await fetch(base + '/api/status').then((res) => res.json());
   assert.equal(manualStatus.settings.sourceMode, 'manual', '显式保存 manual 应被尊重');
   assert.match(server, /readPluginSettingDefaults/);
-  assert.match(server, /sourceMode: 'builtin:hebijunge\/musicfree-plugins'/);
+  assert.match(server, /sourceMode: 'auto'/);
 });

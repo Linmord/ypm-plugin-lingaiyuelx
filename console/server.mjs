@@ -154,10 +154,10 @@ function readPluginSettingDefaults() {
       if (!item || !item.key || !Object.prototype.hasOwnProperty.call(item, 'default')) continue;
       defaults[item.key] = item.default;
     }
-    if (!Object.prototype.hasOwnProperty.call(defaults, 'sourceMode')) defaults.sourceMode = 'builtin:hebijunge/musicfree-plugins';
+    if (!Object.prototype.hasOwnProperty.call(defaults, 'sourceMode')) defaults.sourceMode = 'auto';
     return defaults;
   } catch {
-    return { sourceMode: 'builtin:hebijunge/musicfree-plugins' };
+    return { sourceMode: 'auto' };
   }
 }
 const PLUGIN_SETTING_DEFAULTS = readPluginSettingDefaults();

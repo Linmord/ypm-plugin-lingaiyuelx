@@ -13,7 +13,7 @@ const files = new Map();
 const settings = {
   officialBridge: 'off',
   quality: 'auto_best',
-  sourceMode: 'builtin:hebijunge/musicfree-plugins',
+  sourceMode: 'auto',
   sourceName: '',
 };
 const toasts = [];
@@ -57,7 +57,7 @@ test.after(() => { console.warn = originalWarn; });
 
 const luoxue = await import('../shared/luoxue.js');
 
-function resetState({ sourceMode = 'builtin:hebijunge/musicfree-plugins', sourceName = '' } = {}) {
+function resetState({ sourceMode = 'auto', sourceName = '' } = {}) {
   globalThis.host.__console = true;
   try { luoxue.clearScripts(); } catch (_) { /* 忽略 */ }
   storage.clear();
@@ -119,9 +119,9 @@ function setupFreshFixture() {
   ]);
 }
 
-test('plugin.json：sourceMode 提供 5 个内置音源选项，默认六源合一，manual 改名控制台指定平台', () => {
+test('plugin.json：sourceMode 提供 5 个内置音源选项，默认自动，manual 改名控制台指定平台', () => {
   assert.ok(sourceModeSetting, '应存在 sourceMode 设置');
-  assert.equal(sourceModeSetting.default, 'builtin:hebijunge/musicfree-plugins');
+  assert.equal(sourceModeSetting.default, 'auto');
   const labels = new Map(sourceModeSetting.options.map((option) => [option.value, option.label]));
   assert.equal(labels.get('auto'), '自动');
   assert.equal(labels.get('manual'), '控制台指定平台');
@@ -130,6 +130,8 @@ test('plugin.json：sourceMode 提供 5 个内置音源选项，默认六源合�
   }
   assert.equal(sourceModeSetting.options.length, 7);
   const help = String(sourceModeSetting.help || '');
+  assert.match(help, /默认：自动/);
+  assert.doesNotMatch(help, /默认：内置/);
   assert.match(help, /内置音源/);
   assert.match(help, /六源合一/);
   assert.match(help, /控制台指定平台/);
