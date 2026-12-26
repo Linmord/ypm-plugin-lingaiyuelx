@@ -740,6 +740,13 @@ async function requestSource(entry, source, quality, info, options = {}) {
   delete requestOptions.waitBudgetMs;
   // 明确标记检查/评测上下文：lx-backends 仅在此上下文放行 enabled=false 后端做一次复检探针
   requestOptions.backendProbe = true;
+  const requestDeadline = Number.isFinite(Number(requestOptions.deadline)) && Number(requestOptions.deadline) > 0
+    ? Math.min(Number(requestOptions.deadline), Date.now() + timeoutMs)
+    : Date.now() + timeoutMs;
+  requestOptions.deadline = requestDeadline;
+  if (!Object.prototype.hasOwnProperty.call(requestOptions, 'crossPlatformFallback')) {
+    requestOptions.crossPlatformFallback = CHECK_PLATFORMS.includes(source);
+  }
   if (controller) requestOptions.signal = controller.signal;
   const task = Promise.resolve().then(() => entry.request(source, quality, info, requestOptions));
   const tracked = task.finally(() => {
@@ -1250,6 +1257,7 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
     const logsSince = () => (typeof entry.recentLogs === 'function' ? entry.recentLogs(logStart) : []);
     let cell;
     let retried = false;
+    let crossMeta = {};
     let firstTrace = null;
     let retryTrace = null;
     const beforeObserved = entryDynamicBackendCount(entry, source);
@@ -1292,6 +1300,16 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
           throw firstErr;
         }
       }
+      const hitObj = hit && typeof hit === 'object' ? hit : null;
+      crossMeta = hitObj && hitObj.crossSource === true ? {
+        via: String(hitObj.via || hitObj.sourcePlatform || ''),
+        crossSource: true,
+        nativeFailed: true,
+        sourcePlatform: String(hitObj.sourcePlatform || hitObj.via || ''),
+        matchedPlatformId: String(hitObj.matchedPlatformId || (hitObj.matched && hitObj.matched.id) || ''),
+        ...(hitObj.matched && typeof hitObj.matched === 'object' ? { matched: hitObj.matched } : {}),
+        ...(hitObj.nativeError ? { nativeError: String(hitObj.nativeError).slice(0, 200) } : {}),
+      } : {};
       const url = unwrapMaskedUrl(hit && typeof hit === 'object' ? hit.url : hit);
       const picked = hit && typeof hit === 'object' && hit.type ? String(hit.type) : '';
       if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
@@ -1304,6 +1322,7 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
           requestedQuality: quality, pickedQuality: picked || quality,
           actualType: '', actualLabel: '', quality: '', reason: finalReason, error: finalReason,
           elapsedMs: Date.now() - startedAt, checkedAt: Date.now(),
+          ...crossMeta,
         };
       } else {
         const probe = await probeAudioUrl(url, {
@@ -1356,6 +1375,7 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
             avgKbps: probe.avgKbps || 0,
             elapsedMs: Date.now() - startedAt,
             checkedAt: Date.now(),
+            ...crossMeta,
           };
         } else {
           const reason = probe.error || '播放地址不可用';
@@ -1377,6 +1397,7 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
             } : {}),
             reason: finalReason, error: finalReason,
             elapsedMs: Date.now() - startedAt, checkedAt: Date.now(),
+            ...crossMeta,
           };
         }
       }
@@ -1437,6 +1458,15 @@ async function testCapabilityInner(entry, source, quality, tracks = null, evalua
       backends: backendList,
       ...(backendTraceTruncated ? { backendTraceTruncated: true } : {}),
       ...(retried ? { retried: true, retryReason: 'timeout_auto_skip_retry' } : {}),
+      ...(crossMeta.via ? {
+        via: crossMeta.via,
+        crossSource: true,
+        nativeFailed: true,
+        sourcePlatform: crossMeta.sourcePlatform,
+        matchedPlatformId: crossMeta.matchedPlatformId,
+        ...(crossMeta.matched ? { matched: crossMeta.matched } : {}),
+        ...(crossMeta.nativeError ? { nativeError: crossMeta.nativeError } : {}),
+      } : {}),
     });
     if (cell.state === 'cooldown') { lastError = cell; break; }
     if (cell.ok) { bestMeasured = cell; bestSample = sample; break; }
