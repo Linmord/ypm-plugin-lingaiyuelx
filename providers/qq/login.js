@@ -11,6 +11,58 @@ import { createQr as createQqQr, exchange as exchangeQqCode, pollStatus as pollQ
 import * as accounts from '../../shared/accounts.js';
 import { cleanErrorText } from '../../shared/error-text.js';
 
+// 后台请求发现登录态失效时通知前台的记录：账号 id -> 已提示的 invalidAt。
+// 同一账号同一次失效只提示一次；重新登录/恢复后清掉，再次失效才会再提示。
+const invalidNotice = new Map();
+// 这些 signIn 错误来自切号竞态、未登录或扫码流程，并不代表当前凭据失效。
+const NON_EXPIRED_SIGN_IN = /已切换|登录状态已变化|请先登录|已取消|扫码登录超时|缺少音乐库授权/;
+
+/** 判断错误是否属于 QQ 凭据失效（而不是切号/未登录/网络/业务错误） */
+export function isQQSignInExpired(error) {
+  if (!error || error.code !== 'signIn') return false;
+  return !NON_EXPIRED_SIGN_IN.test(String(error.message || ''));
+}
+
+function forgetQQInvalidNotice(id) {
+  if (id === undefined || id === null) invalidNotice.clear();
+  else invalidNotice.delete(String(id));
+}
+
+function toastQQSignInInvalid() {
+  try {
+    if (typeof host !== 'undefined' && host && host.ui && typeof host.ui.toast === 'function') {
+      host.ui.toast(String(t('QQ音乐登录已失效，请重新登录')).slice(0, 120));
+    }
+  } catch (_) { /* 老版本宿主没有 ui.toast 时跳过提示 */ }
+}
+
+/**
+ * 静默/后台路径遇到 QQ 登录失效时调用：
+ * - 只标记当前活动且有 credential 的账号为 invalid（不删账号、不动凭据，便于重新登录/refresh）
+ * - 持久化并同步活动会话，路由/官方桥据此跳过失效账号
+ * - 前台 toast 提示一次；已失效的账号不再重复标记或提示
+ * 返回 true 表示这是登录失效错误（非 signIn 或切号等错误返回 false）。
+ */
+export function markQQSignInInvalid(error) {
+  if (!isQQSignInExpired(error)) return false;
+  let saved = null;
+  try { saved = accounts.current('qq'); } catch (_) { return true; }
+  if (!saved || !saved.credential || !saved.credential.musickey) return true;
+  if (saved.invalid) return true;
+  const invalidAt = Date.now();
+  const next = { ...saved, invalid: true, invalidAt };
+  try {
+    accounts.upsert('qq', next, { keepActive: true });
+  } catch (_) { /* 持久化失败仍尽量提示前台 */ }
+  try { syncActiveQQSession(); } catch (_) { /* 旧会话槽同步失败不影响失效标记 */ }
+  const id = String(next.id);
+  if (invalidNotice.get(id) !== invalidAt) {
+    invalidNotice.set(id, invalidAt);
+    toastQQSignInInvalid();
+  }
+  return true;
+}
+
 let attempt = 0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const binary = (text) => Uint8Array.from(atob(text), (x) => x.charCodeAt(0));
@@ -188,7 +240,10 @@ async function finish(credential, check) {
     imageUrl: user.imageUrl || '',
     loginType: credential.loginType,
     credential,
+    invalid: false,
+    invalidAt: 0,
   }, { keepActive: true });
+  forgetQQInvalidNotice(credential.uin);
   // 没有当前账号（首次登录或退出当前账号后新登录）时新账号自动成为当前
   if (!hadActive) accounts.setActive('qq', String(credential.uin));
   syncActiveQQSession();
@@ -235,6 +290,7 @@ export async function account() {
     if (target && (target.invalid || target.invalidAt)) {
       accounts.upsert('qq', { ...target, invalid: false, invalidAt: 0 }, { keepActive: true });
     }
+    if (target) forgetQQInvalidNotice(target.id);
   };
   try {
     const user = await verify(credential, check);
@@ -248,6 +304,7 @@ export async function account() {
         check();
         const fresh = credentialOf(data, credential.uin, credential.loginType, credential.euin);
         if (saved) accounts.upsert('qq', { ...saved, credential: fresh, invalid: false, invalidAt: 0 }, { keepActive: true });
+        if (saved) forgetQQInvalidNotice(saved.id);
         return await verify(fresh, check);
       } catch (error) { if (error.code !== 'signIn') throw error; }
     }
@@ -299,6 +356,7 @@ export async function verifyAccounts() {
     try {
       const user = await verify(saved.credential, () => {});
       accounts.upsert('qq', { ...saved, name: user.name || saved.name, imageUrl: user.imageUrl || saved.imageUrl || '', invalid: false, invalidAt: 0 }, { keepActive: true });
+      forgetQQInvalidNotice(saved.id);
     } catch (e) {
       if (e && e.code === 'signIn') {
         accounts.upsert('qq', { ...saved, invalid: true, invalidAt: Date.now() }, { keepActive: true });

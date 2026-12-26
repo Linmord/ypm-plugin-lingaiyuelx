@@ -13,14 +13,18 @@ import { fileURLToPath } from 'node:url';
 import { installHost } from './host-shim.mjs';
 import { manualCommand, planTerminalWindow } from './logcmd.mjs';
 import { createSourceManager } from './sources.mjs';
+import { bulkBackendAction, bulkSharedBackendsAction, bulkAllBackendAction, validateEvaluationBackends, applyEvaluationResultAction, CROSS_SOURCE_BULK_ACTIONS, normalizeCrossSourceBulkAction } from './backends.mjs';
+import { summarizeSharedBackends } from '../shared/lx-backends.js';
 import { withRemoved } from '../shared/accounts.js';
 import { normalizeQualityMode } from '../shared/audio-probe.js';
 import { unmaskText } from '../shared/unmask.js';
 import { cleanErrorText } from '../shared/error-text.js';
+import { readPluginSettingDefaults as readPluginDefaultsFromJson, DEFAULT_PLUGIN_SETTINGS } from './settings-defaults.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 const PORT = Number(process.env.PORT || 47800);
+let evaluationApplyInFlight = false;
 
 function argValue(flag) {
   const at = process.argv.indexOf(flag);
@@ -143,13 +147,29 @@ for (const level of ['log', 'warn', 'error']) {
   };
 }
 
-function readSettings() {
+function readPluginSettingDefaults() {
+  try {
+    const defaults = readPluginDefaultsFromJson(PLUGIN_DIR);
+    if (!Object.prototype.hasOwnProperty.call(defaults, 'sourceMode')) defaults.sourceMode = 'auto';
+    return defaults;
+  } catch {
+    return { ...DEFAULT_PLUGIN_SETTINGS, sourceMode: 'auto' };
+  }
+}
+const PLUGIN_SETTING_DEFAULTS = readPluginSettingDefaults();
+function readStoredSettings() {
   if (!existsSync(SETTINGS_FILE)) return {};
-  try { return JSON.parse(readFileSync(SETTINGS_FILE, 'utf8').replace(/^\uFEFF/, '')); } catch { return {}; }
+  try {
+    const parsed = JSON.parse(readFileSync(SETTINGS_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+function readSettings() {
+  return { ...PLUGIN_SETTING_DEFAULTS, ...readStoredSettings() };
 }
 function writeSettings(next) {
   // 数据目录可能还不存在（首次运行、或用户指了一个新路径），先建再写
-  const prevProvider = String(readSettings().activeProvider || '').trim();
+  const prevProvider = String(readStoredSettings().activeProvider || '').trim();
   mkdirSync(DATA_DIR, { recursive: true });
   writeFileSync(SETTINGS_FILE, JSON.stringify(next, null, 2), 'utf8');
   // 平台真的变了才同步插件 storage 的覆盖值：否则播放器菜单切换留下的覆盖值
@@ -171,7 +191,7 @@ function forceProviderOverride(name) {
   }
 }
 function migrateLegacySettings() {
-  const current = readSettings();
+  const current = readStoredSettings();
   const next = { ...current };
   let changed = false;
   for (const key of ['quality', 'qq:quality', 'netease:quality']) {
@@ -527,7 +547,7 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/api/settings' && req.method === 'POST') {
       const patch = await readBody(req);
-      writeSettings({ ...readSettings(), ...patch });
+      writeSettings({ ...readStoredSettings(), ...patch });
       if (Object.prototype.hasOwnProperty.call(patch, 'activeProvider')) forceProviderOverride(String(patch.activeProvider || '').trim());
       return json(res, 200, { ok: true, settings: readSettings() });
     }
@@ -707,6 +727,156 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, await sourceManager.getState());
     }
 
+    if (url.pathname === '/api/sources/backends' && req.method === 'GET') {
+      const name = String(url.searchParams.get('name') || '').trim();
+      try {
+        const api = await pluginApi();
+        if (typeof api.listSourceBackends !== 'function') {
+          return json(res, 400, { error: '当前插件版本不支持动态后端管理' });
+        }
+        if (name) {
+          const source = api.listSourceBackends(name);
+          return json(res, 200, { ok: true, source, backends: (source && source.backends) || [] });
+        }
+        const sources = api.listSourceBackends();
+        return json(res, 200, { ok: true, sources: Array.isArray(sources) ? sources : [] });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    if (url.pathname === '/api/sources/backends/shared' && req.method === 'GET') {
+      try {
+        const api = await pluginApi();
+        let backends = [];
+        if (typeof api.listSharedBackends === 'function') {
+          backends = api.listSharedBackends() || [];
+        } else if (typeof api.listSourceBackends === 'function') {
+          backends = summarizeSharedBackends(api.listSourceBackends() || []);
+        } else {
+          return json(res, 400, { error: '当前插件版本不支持动态后端管理' });
+        }
+        return json(res, 200, { ok: true, backends: Array.isArray(backends) ? backends : [] });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    if (url.pathname === '/api/sources/backends' && req.method === 'POST') {
+      const body = (await readBody(req)) || {};
+      const name = String(body.name || '').trim();
+      const backendKey = String(body.backendKey || body.key || '').trim();
+      if (!name || !backendKey) return json(res, 400, { error: '缺少音源名称或后端 key' });
+      const patch = body.patch && typeof body.patch === 'object' ? body.patch : body;
+      try {
+        const api = await pluginApi();
+        if (typeof api.setSourceBackendPolicy !== 'function') {
+          return json(res, 400, { error: '当前插件版本不支持动态后端管理' });
+        }
+        const backend = api.setSourceBackendPolicy({ name, backendKey, patch });
+        log('更新动态后端策略「' + name + ' / ' + backendKey + '」');
+        const source = typeof api.listSourceBackends === 'function' ? api.listSourceBackends(name) : null;
+        return json(res, 200, { ok: true, backend, source, state: await sourceManager.getState() });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    if (url.pathname === '/api/sources/backends/reset' && req.method === 'POST') {
+      const body = (await readBody(req)) || {};
+      const name = String(body.name || '').trim();
+      const backendKey = String(body.backendKey || body.key || '').trim();
+      const mode = String(body.mode || 'stats').toLowerCase();
+      if (!name) return json(res, 400, { error: '缺少音源名称' });
+      try {
+        const api = await pluginApi();
+        if (typeof api.resetSourceBackendStats !== 'function') {
+          return json(res, 400, { error: '当前插件版本不支持动态后端管理' });
+        }
+        const source = mode === 'cooldown' && typeof api.resetSourceBackendCooldown === 'function'
+          ? api.resetSourceBackendCooldown({ name, backendKey: backendKey || undefined })
+          : api.resetSourceBackendStats({ name, backendKey: backendKey || undefined });
+        log((mode === 'cooldown' ? '重置动态后端冷却「' : '清空动态后端统计「') + name + (backendKey ? ' / ' + backendKey : '') + '」');
+        return json(res, 200, { ok: true, source, state: await sourceManager.getState() });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    if (url.pathname === '/api/sources/backends/bulk-all' && req.method === 'POST') {
+      const body = (await readBody(req)) || {};
+      const action = String(body.action || 'disable-zero-ok').trim().toLowerCase();
+      try {
+        const api = await pluginApi();
+        const result = bulkAllBackendAction(api, { action });
+        if (result.changed) {
+          log((action === 'disable-zero-ok' ? '一键禁用所有失败动态后端' : '全部启用所有动态后端') +
+            '：' + result.changedSources + ' 个音源 / ' + result.changed + ' 个后端');
+        }
+        const state = await sourceManager.getState();
+        if (!result.ok) {
+          return json(res, 400, {
+            ...result,
+            error: '部分后端操作失败（已成功 ' + result.changed + ' 个）',
+            state,
+          });
+        }
+        return json(res, 200, { ...result, state });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
+    if (url.pathname === '/api/sources/backends/bulk' && req.method === 'POST') {
+      const body = (await readBody(req)) || {};
+      const name = String(body.name || '').trim();
+      const action = String(body.action || '').trim().toLowerCase();
+      const scope = String(body.scope || '').trim().toLowerCase();
+      if (scope === 'all-sources') {
+        const normalizedAction = normalizeCrossSourceBulkAction(action);
+        if (!CROSS_SOURCE_BULK_ACTIONS.includes(normalizedAction)) {
+          return json(res, 400, { error: '不支持的跨源批量操作' });
+        }
+        try {
+          const api = await pluginApi();
+          const result = bulkSharedBackendsAction(api, { action: normalizedAction, keys: body.keys, backendKeys: body.backendKeys });
+          if (result.changed) {
+            log('跨源批量后端操作「' + normalizedAction + '」：' + result.changedSources + ' 个音源 / ' + result.changed + ' 处，keys：' + result.keys.slice(0, 4).join('、'));
+          }
+          const state = await sourceManager.getState();
+          if (!result.ok) {
+            return json(res, 400, { ...result, error: '部分后端操作失败（已成功 ' + result.changed + ' 处）', state });
+          }
+          return json(res, 200, { ...result, state });
+        } catch (e) {
+          return json(res, 400, { error: e && e.message ? e.message : String(e) });
+        }
+      }
+      if (!name) return json(res, 400, { error: '缺少音源名称' });
+      if (!['disable-zero-ok', 'enable-all', 'enable', 'disable'].includes(action)) {
+        return json(res, 400, { error: '不支持的批量操作' });
+      }
+      try {
+        const api = await pluginApi();
+        const result = bulkBackendAction(api, { name, action, backendKeys: body.backendKeys });
+        if (result.changed) {
+          log((action === 'disable-zero-ok' ? '一键禁用 0 成功后端「' : action === 'enable-all' ? '全部启用动态后端「' : '批量更新动态后端「') +
+            name + '」：' + result.changed + ' 个');
+        }
+        const state = await sourceManager.getState();
+        if (!result.ok) {
+          return json(res, 400, {
+            ...result,
+            error: '部分后端操作失败（已成功 ' + result.changed + ' 个）',
+            state,
+          });
+        }
+        return json(res, 200, { ...result, state });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      }
+    }
+
     if (url.pathname === '/api/sources/subscription') {
       return json(res, 200, await sourceManager.getState());
     }
@@ -755,9 +925,17 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/sources/enable' && req.method === 'POST') {
       const { name } = await readBody(req);
       try {
-        sourceManager.enableSource(name);
-        log('重新启用音源「' + String(name || '').trim() + '」，正在复检');
-        return json(res, 200, { ok: true, state: await sourceManager.getState() });
+        const result = await sourceManager.enableSource(name);
+        log('重新启用音源「' + String(name || '').trim() + '」：' + result.message);
+        return json(res, 200, {
+          ok: true,
+          enabled: result.enabled,
+          status: result.status,
+          message: result.message,
+          error: result.error,
+          result,
+          state: await sourceManager.getState(),
+        });
       } catch (e) {
         return json(res, 400, { error: e && e.message ? e.message : String(e) });
       }
@@ -850,11 +1028,14 @@ const server = http.createServer(async (req, res) => {
       const track = evaluationTracks.get(trackKey);
       if (!track) return json(res, 404, { error: '歌曲信息已过期，请重新搜索并选择' });
       try {
+        const api = await pluginApi();
+        const backends = validateEvaluationBackends(api, body.backends);
         const result = await sourceManager.startEvaluation({
           track,
           platform: body.platform,
           qualities: body.qualities,
           sources: body.sources,
+          ...(backends ? { backends } : {}),
         });
         if (!result.started) {
           return json(res, 409, { error: '已有评测任务正在运行，请等待完成或先停止', ...result });
@@ -886,6 +1067,41 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, result);
     }
 
+    if (url.pathname === '/api/evaluate/apply-result' && req.method === 'POST') {
+      const body = (await readBody(req)) || {};
+      const id = String(body.id || body.jobId || '').trim();
+      if (!id) return json(res, 400, { error: '缺少评测任务 ID' });
+      const job = sourceManager.getEvaluation(id);
+      if (!job) return json(res, 404, { error: '评测任务不存在' });
+      if (evaluationApplyInFlight) return json(res, 409, { error: '已有应用评测结果操作正在进行，请稍后再试' });
+      evaluationApplyInFlight = true;
+      try {
+        const api = await pluginApi();
+        const result = applyEvaluationResultAction(api, {
+          job,
+          platform: body.platform,
+          sourceName: body.sourceName,
+        });
+        if (result.enabled || result.disabled) {
+          log('应用评测结果（' + result.platform + '）：启用 ' + result.enabled + ' 个成功后端，禁用 ' + result.disabled +
+            ' 个未成功后端' + (result.skipped ? '，跳过 ' + result.skipped + ' 个源' : ''));
+        }
+        const state = await sourceManager.getState();
+        if (!result.ok) {
+          return json(res, 400, {
+            ...result,
+            error: '部分后端操作失败（已成功 ' + (result.enabledChanged + result.disabledChanged) + ' 个）',
+            state,
+          });
+        }
+        return json(res, 200, { ...result, state });
+      } catch (e) {
+        return json(res, 400, { error: e && e.message ? e.message : String(e) });
+      } finally {
+        evaluationApplyInFlight = false;
+      }
+    }
+
     if (url.pathname === '/api/accounts') {
       const pname = url.searchParams.get('provider') || 'qq';
       if (!PROVIDERS.includes(pname)) return json(res, 400, { error: '未知音源' });
@@ -902,7 +1118,7 @@ const server = http.createServer(async (req, res) => {
       const mod = await provider(pname);
       const accounts = mod.switchAccount(id);
       // 同时记下这个账号属于哪个音源，插件用它决定首页/账号显示
-      writeSettings({ ...readSettings(), activeProvider: pname });
+      writeSettings({ ...readStoredSettings(), activeProvider: pname });
       forceProviderOverride(pname);
       markSignedIn(pname);
       log('切换账号: ' + id + '（音源 ' + pname + '）');
@@ -912,7 +1128,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/activeProvider' && req.method === 'POST') {
       const { provider: name } = await readBody(req);
       if (!['netease', 'qq'].includes(name)) return json(res, 400, { error: '未知音源' });
-      writeSettings({ ...readSettings(), activeProvider: name });
+      writeSettings({ ...readStoredSettings(), activeProvider: name });
       forceProviderOverride(name);
       log('当前音源切换为: ' + name);
       return json(res, 200, { ok: true, provider: name });
@@ -928,7 +1144,7 @@ const server = http.createServer(async (req, res) => {
       // 只写 storage 是不够的：宿主持有一份内存副本，几秒后就把整表写回磁盘，
       // 删掉的账号会复活。所以在 settings.json 里留一条墓碑（它只在插件加载时读一次），
       // 插件下次加载看到墓碑会把这些账号从自己的存储里清掉。
-      const settings = readSettings();
+      const settings = readStoredSettings();
       writeSettings({ ...settings, removedAccounts: withRemoved(settings.removedAccounts, pname, String(id)) });
       log('删除账号: ' + id + '（音源 ' + pname + '）');
       return json(res, 200, { ok: true, provider: pname, accounts });
@@ -951,7 +1167,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/loginMode' && req.method === 'POST') {
       const { mode } = await readBody(req);
       if (!['wechat', 'qq', 'app'].includes(mode)) return json(res, 400, { error: '未知登录方式' });
-      writeSettings({ ...readSettings(), 'qq:loginMode': mode });
+      writeSettings({ ...readStoredSettings(), 'qq:loginMode': mode });
       return json(res, 200, { ok: true, mode });
     }
 

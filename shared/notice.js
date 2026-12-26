@@ -70,7 +70,15 @@ function trimLimit(map, limit) {
   }
 }
 
-function pruneNotices(now = Date.now()) {
+function noticeNow() {
+  try {
+    const value = Number(noticeWatchOptions.now());
+    if (Number.isFinite(value)) return value;
+  } catch (_) { /* fall back */ }
+  return Date.now();
+}
+
+function pruneNotices(now = noticeNow()) {
   for (const [key, item] of pendingNotices) {
     if (!item || now - item.at > PENDING_TTL_MS) pendingNotices.delete(key);
   }
@@ -164,7 +172,7 @@ export function clearPendingNotice(trackId) {
 function rememberNotice(trackId, kind, text, options = {}) {
   const key = String(trackId ?? '').trim();
   if (!key || !text) return;
-  const now = options.now || Date.now();
+  const now = options.now || noticeNow();
   const memKey = findEntryKey(noticeMemories, key) || key;
   const prev = noticeMemories.get(memKey);
   noticeMemories.delete(memKey);
@@ -176,6 +184,7 @@ function rememberNotice(trackId, kind, text, options = {}) {
     startAt: Object.prototype.hasOwnProperty.call(options, 'startAt') ? options.startAt : (prev?.startAt || 0),
   });
   persistNoticeMemories();
+  if (currentNoticeMode() !== 'off') ensureNoticeWatch();
 }
 
 /** 预取命中：暂存到歌曲真正开播时再提示。 */
@@ -186,12 +195,13 @@ export function deferNotice(trackId, kind, text) {
   const mode = currentNoticeMode();
   if (mode === 'off') return false;
   if (mode === 'unique' && noticeSeen(key)) return false;
-  const now = Date.now();
+  const now = noticeNow();
   pruneNotices(now);
   clearPendingNotice(key);
   pendingNotices.set(key, { kind, text: message, at: now });
   rememberNotice(key, kind, message, { now });
   pruneNotices(now);
+  ensureNoticeWatch();
   return true;
 }
 
@@ -203,7 +213,7 @@ export function showLiveNotice(trackId, kind, text) {
   const mode = currentNoticeMode();
   if (mode === 'off') return false;
   if (mode === 'unique' && noticeSeen(key)) return false;
-  const now = Date.now();
+  const now = noticeNow();
   pruneNotices(now);
   const memKey = findEntryKey(noticeMemories, key);
   const prev = memKey ? noticeMemories.get(memKey) : null;
@@ -222,7 +232,7 @@ export function consumeNoticeStart(trackId) {
   const key = String(trackId ?? '').trim();
   if (!key) return null;
   const mode = currentNoticeMode();
-  const now = Date.now();
+  const now = noticeNow();
   pruneNotices(now);
   if (mode === 'off') {
     clearPendingNotice(key);
@@ -275,6 +285,224 @@ export function consumeNoticeStart(trackId) {
     shown: true, kind: mem.kind, text: mem.text, trackId: key,
     storedKey: memKey || key, source: 'memory',
   };
+}
+
+// ---------- 开播观察器：宿主不回调 playback/nowPlaying 时兜底所有开播（pending + memory） ----------
+// 只要 noticeMode !== off 且仍有 pending 或 notice memory 就低频轮询 host.player.current()；
+// 通过 trackId 切换、停止后重播/进度回零识别「新开播」，同曲暂停恢复不重复触发。
+// 宿主 playback 事件与 live stream 成功仍走原路径，consumeNoticeStart 的 liveAck/startAt/noticeSeen 去重避免重复 toast。
+const NOTICE_WATCH_INTERVAL_MS = 250;
+const defaultNoticeWatchOptions = {
+  intervalMs: NOTICE_WATCH_INTERVAL_MS,
+  now: () => Date.now(),
+  schedule: (fn, ms) => setTimeout(fn, ms),
+  cancel: (id) => clearTimeout(id),
+};
+const noticeWatchOptions = { ...defaultNoticeWatchOptions };
+let noticeStartHandler = null;
+let noticeWatchTimer = null;
+let noticeWatchScheduled = false;
+let noticeWatchRunning = false;
+let noticeWatchEpoch = 0;
+let noticeWatchRestartPending = false;
+const noticeWatchState = {
+  activeTrackId: '',
+  lastTrackId: '',
+  lastPosition: null,
+  observedStopped: false,
+};
+
+function resetNoticeWatchObservation() {
+  noticeWatchState.activeTrackId = '';
+  noticeWatchState.lastTrackId = '';
+  noticeWatchState.lastPosition = null;
+  noticeWatchState.observedStopped = false;
+}
+
+/** 测试/诊断可注入轮询间隔、时钟与定时器；传 null 恢复默认。 */
+export function configureNoticeWatch(options = {}) {
+  if (Object.prototype.hasOwnProperty.call(options, 'intervalMs')) {
+    const value = Number(options.intervalMs);
+    if (Number.isFinite(value) && value > 0) noticeWatchOptions.intervalMs = Math.max(1, Math.min(value, 60000));
+  }
+  if (Object.prototype.hasOwnProperty.call(options, 'now')) {
+    noticeWatchOptions.now = options.now === null ? defaultNoticeWatchOptions.now
+      : (typeof options.now === 'function' ? options.now : noticeWatchOptions.now);
+  }
+  if (Object.prototype.hasOwnProperty.call(options, 'setTimeout')) {
+    noticeWatchOptions.schedule = options.setTimeout === null ? defaultNoticeWatchOptions.schedule
+      : (typeof options.setTimeout === 'function' ? options.setTimeout : noticeWatchOptions.schedule);
+  }
+  if (Object.prototype.hasOwnProperty.call(options, 'clearTimeout')) {
+    noticeWatchOptions.cancel = options.clearTimeout === null ? defaultNoticeWatchOptions.cancel
+      : (typeof options.clearTimeout === 'function' ? options.clearTimeout : noticeWatchOptions.cancel);
+  }
+  stopNoticeWatch();
+  ensureNoticeWatch();
+}
+
+/** 注册开播消费回调（index.js 注册 handleTrackStart）；注册时按当前 pending/memory 启动观察。 */
+export function setNoticeStartHandler(handler) {
+  noticeStartHandler = typeof handler === 'function' ? handler : null;
+  if (noticeStartHandler) {
+    resetNoticeWatchObservation();
+    ensureNoticeWatch();
+  } else {
+    stopNoticeWatch();
+  }
+}
+
+export function hasAnyPendingNotice() {
+  pruneNotices(noticeNow());
+  return pendingNotices.size > 0;
+}
+
+function cancelNoticeWatchTimer() {
+  if (noticeWatchScheduled) {
+    try { noticeWatchOptions.cancel(noticeWatchTimer); } catch (_) { /* 清理定时器失败不影响播放 */ }
+  }
+  noticeWatchScheduled = false;
+  noticeWatchTimer = null;
+}
+
+export function stopNoticeWatch() {
+  noticeWatchEpoch += 1;
+  noticeWatchRestartPending = false;
+  cancelNoticeWatchTimer();
+  resetNoticeWatchObservation();
+}
+
+function hasNoticeWatchWork(now = noticeNow()) {
+  pruneNotices(now);
+  return pendingNotices.size > 0 || noticeMemories.size > 0;
+}
+
+function ensureNoticeWatch() {
+  if (noticeWatchScheduled) return;
+  if (noticeWatchRunning) {
+    noticeWatchRestartPending = true;
+    return;
+  }
+  if (!noticeStartHandler) return;
+  try {
+    if (currentNoticeMode() === 'off') return;
+    if (!hasNoticeWatchWork()) return;
+    const timer = noticeWatchOptions.schedule(() => {
+      noticeWatchScheduled = false;
+      noticeWatchTimer = null;
+      noticeWatchTick();
+    }, noticeWatchOptions.intervalMs);
+    noticeWatchTimer = timer;
+    noticeWatchScheduled = true;
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  } catch (_) {
+    noticeWatchScheduled = false;
+    noticeWatchTimer = null;
+  }
+}
+
+function noticeSnapshotStopped(state) {
+  if (!state || typeof state !== 'object') return true;
+  if (state.playing === false || state.playing === 0) return true;
+  if (state.paused === true || state.stopped === true) return true;
+  const status = String(state.status || state.state || '').trim().toLowerCase();
+  return status === 'stopped' || status === 'paused' || status === 'idle';
+}
+
+function noticeSnapshotTrackId(state) {
+  if (!state || typeof state !== 'object') return '';
+  if (state.track && typeof state.track === 'object' && state.track.id != null) return String(state.track.id);
+  if (typeof state.track === 'string' && state.track) return state.track;
+  if (state.trackId != null) return String(state.trackId);
+  return '';
+}
+
+function noticeSnapshotPosition(state) {
+  if (!state || typeof state !== 'object') return null;
+  const candidates = [
+    state.position, state.currentTime, state.progress, state.time,
+    state.played, state.playPosition, state.positionMs,
+    state.track && typeof state.track === 'object' ? state.track.position : undefined,
+  ];
+  for (const value of candidates) {
+    if (value === null || value === undefined || value === '' || typeof value === 'boolean') continue;
+    const n = Number(value);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return null;
+}
+
+function isBackwardReset(previous, next) {
+  if (!Number.isFinite(previous) || !Number.isFinite(next)) return false;
+  if (previous <= 0.2) return false;
+  return next <= Math.max(1, previous * 0.05);
+}
+
+async function noticeWatchTick() {
+  if (noticeWatchRunning) return;
+  noticeWatchRunning = true;
+  const epoch = noticeWatchEpoch;
+  try {
+    if (currentNoticeMode() === 'off') return;
+    const now = noticeNow();
+    pruneNotices(now);
+    const handler = noticeStartHandler;
+    if (!handler || !hasNoticeWatchWork(now)) return;
+    let state = null;
+    try {
+      if (typeof host === 'undefined' || !host || !host.player || typeof host.player.current !== 'function') return;
+      state = await host.player.current();
+    } catch (_) {
+      return; // 读不到当前曲/权限缺失时静默，等待下一次轮询
+    }
+    if (epoch !== noticeWatchEpoch) return;
+    const trackId = noticeSnapshotTrackId(state);
+    const stopped = noticeSnapshotStopped(state);
+    const position = noticeSnapshotPosition(state);
+    const st = noticeWatchState;
+    if (stopped) {
+      st.observedStopped = true;
+      if (trackId) {
+        st.lastTrackId = trackId;
+        if (position != null) st.lastPosition = position;
+      }
+      return;
+    }
+    if (!trackId) return;
+    const sameActive = Boolean(st.activeTrackId) && sameNoticeTrack(st.activeTrackId, trackId);
+    const backtracked = sameActive && isBackwardReset(st.lastPosition, position);
+    const isNewStart = !sameActive || backtracked;
+    const hasPending = Boolean(findEntryKey(pendingNotices, trackId));
+    if (isNewStart) {
+      st.activeTrackId = trackId;
+      st.lastTrackId = trackId;
+      st.lastPosition = position != null ? position : null;
+      st.observedStopped = false;
+      try { handler(trackId); } catch (_) { /* 提示失败不影响播放 */ }
+      return;
+    }
+    if (position != null) st.lastPosition = position;
+    st.observedStopped = false;
+    if (hasPending) {
+      try { handler(trackId); } catch (_) { /* 提示失败不影响播放 */ }
+    }
+  } catch (_) {
+    /* 定时器/宿主异常不影响播放 */
+  } finally {
+    noticeWatchRunning = false;
+    try {
+      if (noticeWatchRestartPending) {
+        noticeWatchRestartPending = false;
+        ensureNoticeWatch();
+      } else if (epoch !== noticeWatchEpoch) {
+        cancelNoticeWatchTimer();
+      } else if (currentNoticeMode() !== 'off' && hasNoticeWatchWork()) {
+        ensureNoticeWatch();
+      } else {
+        cancelNoticeWatchTimer();
+      }
+    } catch (_) { cancelNoticeWatchTimer(); }
+  }
 }
 
 loadNoticeMemories();

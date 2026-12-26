@@ -161,11 +161,31 @@
           "label": "自动"
         },
         {
+          "value": "builtin:hebijunge/musicfree-plugins",
+          "label": "六源合一"
+        },
+        {
+          "value": "builtin:dialen2/lx-music-source",
+          "label": "Dialen音源"
+        },
+        {
+          "value": "builtin:Miao-moe/Lumen-Music-Source",
+          "label": "拾光音源"
+        },
+        {
+          "value": "builtin:liuyunss/LX-source",
+          "label": "liuyunss/LX-source"
+        },
+        {
+          "value": "builtin:pdone/lx-music-source",
+          "label": "pdone/lx-music-source"
+        },
+        {
           "value": "manual",
-          "label": "手动"
+          "label": "控制台指定平台"
         }
       ],
-      "help": "自动（默认）：加载全部音源，按控制台「可用音源」的档位与排序回落。手动（即控制台的「指定」）：播放器只加载控制台选中的指定音源，并只尝试这个音源。指定哪一路音源在控制台「接入方式」里选择；切换后对之后播放的歌曲立即生效，不用重载插件。"
+      "help": "默认：自动（加载全部音源，按控制台「可用音源」的档位与排序回落）。内置音源：在插件设置直接选中某个内置订阅源，播放器只加载并尝试该内置订阅仓库下的内置脚本（六源合一、Dialen音源、拾光音源各对应 1 个内置脚本；liuyunss/LX-source、pdone/lx-music-source 对应多个内置脚本，组内仍按可用路由、健康排序与档位回落，不会混入其他音源或自定义导入副本）。控制台指定平台：播放器只加载控制台「接入方式」里选择的单个指定音源（在控制台「接入方式」的指定音源中选择）。切换后对之后播放的歌曲立即生效，不用重载插件。"
     },
     {
       "key": "officialBridge",

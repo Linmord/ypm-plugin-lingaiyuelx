@@ -1,7 +1,7 @@
 // 洛雪音源订阅、真实播放检查与自动禁用。
 //
 // 订阅来源为 liuyunss/LX-source、pdone/lx-music-source、
-// dialen2/lx-music-source 与 Miao-moe/Lumen-Music-Source；
+// dialen2/lx-music-source、Miao-moe/Lumen-Music-Source 与 hebijunge/musicfree-plugins（六源合一）；
 // 按仓库检测结果或直连主脚本导入音源并去重。
 // 同步后对每条实际播放地址发 Range 请求，确认
 // 返回的是音频字节而不是 522/HTML/空响应，再把结果写到
@@ -13,6 +13,16 @@ import {
 } from '../shared/audio-probe.js';
 import { unmaskText, unwrapMaskedUrl } from '../shared/unmask.js';
 import { cleanErrorText } from '../shared/error-text.js';
+import {
+  crossSearchHealthSnapshot, candidatePlatformsFor, scriptPlatformsFor,
+  isCrossPlatformSupported, CROSS_FALLBACK_RESERVE_MS,
+} from '../shared/lx-cross-source.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { installAsyncLocalStorage } from '../shared/async-context.js';
+import { validateEvaluationBackends } from './backends.mjs';
+
+// 控制台（Node 18+ 通用）静态注入 ALS；不依赖 Node 20.16+ 才有的动态内置模块 API。
+installAsyncLocalStorage(AsyncLocalStorage);
 
 const SUBSCRIPTION_REPOS = [
   {
@@ -52,10 +62,20 @@ const SUBSCRIPTION_REPOS = [
     label: '拾光音源',
     priority: 3,
   },
+  {
+    id: 'hebijunge/musicfree-plugins',
+    repo: 'https://github.com/hebijunge/musicfree-plugins',
+    slug: 'hebijunge/musicfree-plugins',
+    branch: 'master',
+    detection: 'direct-script',
+    file: 'plugins/lx.plugin.js',
+    label: '六源合一',
+    priority: 4,
+  },
 ];
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36';
 
-function allSubscriptionSpecs(sub) {
+export function allSubscriptionSpecs(sub) {
   return [
     ...SUBSCRIPTION_REPOS.map((item) => ({ ...item, custom: false })),
     ...normalizeCustomRepoList(sub && sub.customRepos),
@@ -70,8 +90,17 @@ const HEALTH_VERSION = 3;
 const SYNC_INTERVAL = 6 * 60 * 60 * 1000;
 const RETRY_GUARD = 10 * 60 * 1000;
 const FETCH_TIMEOUT = 10000;
+/** 订阅下载脚本体积上限，与 shared/luoxue.js 的 MAX_SCRIPT_SIZE 保持一致 */
+const MAX_SCRIPT_SIZE = 4 * 1024 * 1024;
 // 与播放器回落阈值保持一致，避免把超过运行期上限的慢源写进路由表
 const SOURCE_TIMEOUT = 5000;
+let sourceTimeoutMs = SOURCE_TIMEOUT;
+/** 测试可调短源取址超时；不传/非法值恢复默认 SOURCE_TIMEOUT */
+export function setSourceTimeoutForTest(ms) {
+  const value = Number(ms);
+  sourceTimeoutMs = Number.isFinite(value) && value > 0 ? Math.max(10, Math.round(value)) : SOURCE_TIMEOUT;
+  return sourceTimeoutMs;
+}
 const PROBE_TIMEOUT = 2500;
 // 检查节拍：同一音源的相邻请求留间隔，多后端源内部会自行扇出后端，间隔更长并串行跑。
 const CELL_GAP_MS = 300;
@@ -80,6 +109,141 @@ const PLATFORM_GAP_MS = 500;
 const MULTI_PLATFORM_GAP_MS = 1500;
 const MULTI_SOURCE_GAP_MS = 1500;
 const PENDING_GRACE_MS = 3000;
+const RETRY_BUDGET_MS = 4000;
+const MAX_CELL_BACKEND_TRACE = 40;
+const EVAL_STORAGE_LIMITS = {
+  maxAttempts: 8,
+  maxBackends: 16,
+  maxPreview: 120,
+  maxUrl: 360,
+  maxError: 200,
+};
+// 轮询与持久化使用同一结构上限，避免详情弹窗读到的已保存 attempts/后端被再次截掉（900KB 软上限仍由落盘约束）
+const EVAL_POLL_LIMITS = EVAL_STORAGE_LIMITS;
+const MAX_EVALUATION_STORED_BYTES = 900 * 1024;
+
+function takeBoundedItems(list, limit) {
+  const items = Array.isArray(list) ? list : [];
+  const max = Math.max(0, Math.floor(Number(limit) || 0));
+  if (!max || items.length <= max) return items.slice();
+  if (max === 1) return [items[0]];
+  const head = Math.ceil(max / 2);
+  const tail = max - head;
+  return [...items.slice(0, head), ...items.slice(items.length - tail)];
+}
+
+function trimAttemptBackendForSnapshot(backend, limits) {
+  if (!backend || typeof backend !== 'object') return backend;
+  const rawPreview = String(backend.responsePreview || '');
+  const preview = rawPreview.slice(0, limits.maxPreview);
+  return {
+    ...backend,
+    url: String(backend.url || '').slice(0, limits.maxUrl),
+    error: String(backend.error || '').slice(0, limits.maxError),
+    responsePreview: preview,
+    responseTruncated: Boolean(backend.responseTruncated) || rawPreview.length > preview.length,
+  };
+}
+
+/**
+ * 裁剪评测 attempts 体积：持久化/轮询只保留有界的尝试与响应片段，防止 evaluation.json 与轮询响应膨胀。
+ */
+export function trimEvaluationCellForSnapshot(cell, limits = EVAL_STORAGE_LIMITS) {
+  if (!cell || typeof cell !== 'object') return cell;
+  const opts = limits && typeof limits === 'object' ? limits : EVAL_STORAGE_LIMITS;
+  const out = { ...cell };
+  if (Array.isArray(cell.attempts)) {
+    out.attempts = takeBoundedItems(cell.attempts, opts.maxAttempts).map((attempt) => {
+      if (!attempt || typeof attempt !== 'object') return attempt;
+      const copy = { ...attempt };
+      if (Array.isArray(attempt.backends)) {
+        copy.backends = takeBoundedItems(attempt.backends, opts.maxBackends)
+          .map((backend) => trimAttemptBackendForSnapshot(backend, opts));
+      }
+      return copy;
+    });
+  }
+  if (Object.prototype.hasOwnProperty.call(out, 'backendTrace')) delete out.backendTrace;
+  return out;
+}
+
+/** 写入 health.json 的 cell 只保留健康检查/路由与检测详情字段，剥离 attempts[].backends 大字段。 */
+export function healthCellForStorage(cell) {
+  if (!cell || typeof cell !== 'object') return cell;
+  const out = { ...cell };
+  if (Array.isArray(cell.attempts)) {
+    out.attempts = cell.attempts.map((attempt) => {
+      if (!attempt || typeof attempt !== 'object') return attempt;
+      const { backends, ...rest } = attempt;
+      return rest;
+    });
+  }
+  if (Object.prototype.hasOwnProperty.call(out, 'backendTrace')) delete out.backendTrace;
+  return out;
+}
+
+function evaluationJsonBytes(value) {
+  const text = JSON.stringify(value);
+  return typeof Buffer !== 'undefined' ? Buffer.byteLength(text, 'utf8') : text.length;
+}
+
+function trimEvaluationJobForSnapshot(job, limits = EVAL_STORAGE_LIMITS, maxBytes = 0) {
+  if (!job) return null;
+  if (typeof refreshEvaluationSummary === 'function') refreshEvaluationSummary(job);
+  const out = {};
+  for (const [key, value] of Object.entries(job)) {
+    if (key === 'results') continue;
+    out[key] = value && typeof value === 'object' ? JSON.parse(JSON.stringify(value)) : value;
+  }
+  out.results = (job.results || []).map((item) => {
+    const copy = { ...item, cells: {} };
+    for (const [quality, cell] of Object.entries((item && item.cells) || {})) {
+      copy.cells[quality] = trimEvaluationCellForSnapshot(cell, limits);
+    }
+    return copy;
+  });
+  if (maxBytes > 0 && evaluationJsonBytes(out) > maxBytes) {
+    // 先剥离最占空间的响应预览与 URL；仍超预算时再移除 attempts[].backends，保留轻量 attempts 摘要
+    for (const item of out.results) {
+      for (const cell of Object.values(item.cells || {})) {
+        if (!cell || !Array.isArray(cell.attempts)) continue;
+        for (const attempt of cell.attempts) {
+          for (const backend of attempt && Array.isArray(attempt.backends) ? attempt.backends : []) {
+            if (!backend || typeof backend !== 'object') continue;
+            backend.responsePreview = '';
+            backend.responseTruncated = Boolean(backend.responseTruncated);
+            backend.url = '';
+            backend.error = String(backend.error || '').slice(0, 80);
+          }
+        }
+      }
+      if (evaluationJsonBytes(out) <= maxBytes) break;
+    }
+  }
+  if (maxBytes > 0 && evaluationJsonBytes(out) > maxBytes) {
+    for (const item of out.results) {
+      for (const cell of Object.values(item.cells || {})) {
+        if (cell && Array.isArray(cell.attempts)) {
+          cell.attempts = cell.attempts.map((attempt) => {
+            if (!attempt || typeof attempt !== 'object') return attempt;
+            const { backends, ...rest } = attempt;
+            return rest;
+          });
+        }
+      }
+      if (evaluationJsonBytes(out) <= maxBytes) break;
+    }
+  }
+  return out;
+}
+
+let retryBudgetMs = RETRY_BUDGET_MS;
+/** 测试可调整超时重试总预算；不传/非法值恢复默认 RETRY_BUDGET_MS */
+export function setRetryBudgetForTest(ms) {
+  const value = Number(ms);
+  retryBudgetMs = Number.isFinite(value) && value > 0 ? Math.max(20, Math.round(value)) : RETRY_BUDGET_MS;
+  return retryBudgetMs;
+}
 const EXTRA_PROXY_PREFIXES = ['https://ghproxy.net/'];
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const pendingSourceRuns = new WeakMap();
@@ -155,7 +319,7 @@ function expandSourceUrls(url) {
 }
 
 /** 直连主脚本仓库的下载镜像顺序 */
-function directScriptUrls(spec, fileName) {
+export function directScriptUrls(spec, fileName) {
   const slug = spec.slug;
   const branch = spec.branch;
   const raw = `https://raw.githubusercontent.com/${slug}/${branch}/${fileName}`;
@@ -474,28 +638,154 @@ function withTimeout(promise, ms, message) {
   });
 }
 
+function observedBackendCount(backends) {
+  if (!Array.isArray(backends)) return 0;
+  return backends.filter((b) => {
+    if (!b) return false;
+    if (b.routes && typeof b.routes === 'object') {
+      for (const table of Object.values(b.routes)) {
+        if (!table || typeof table !== 'object') continue;
+        for (const cell of Object.values(table)) {
+          if (cell && ((Number(cell.ok) || 0) > 0 || (Number(cell.fail) || 0) > 0)) return true;
+        }
+      }
+      return false;
+    }
+    return (Number(b.calls) || 0) > 0 || Number(b.firstSeen) > 0 || Number(b.lastSeen) > 0;
+  }).length;
+}
+
+function entryDynamicBackendCount(entry, platform = '') {
+  const platformName = String(platform || '');
+  try {
+    if (entry && typeof entry.backendStatus === 'function') {
+      let info;
+      try {
+        info = platformName ? entry.backendStatus(platformName) : entry.backendStatus();
+      } catch (_) {
+        info = platformName ? entry.backendStatus() : null;
+      }
+      if (info && Number.isFinite(Number(info.observedCount))) return Number(info.observedCount);
+      if (info && Number.isFinite(Number(info.dynamicBackendCount))) return Number(info.dynamicBackendCount);
+    }
+  } catch (_) { /* 旧插件或异常时回退静态字段 */ }
+  if (entry && !platformName && Number.isFinite(Number(entry.dynamicBackendCount))) return Number(entry.dynamicBackendCount);
+  if (entry && Array.isArray(entry.backends)) return observedBackendCount(entry.backends);
+  return 0;
+}
+
+function entryAbandonedFailureCount(entry, platform = '') {
+  const platformName = String(platform || '');
+  try {
+    if (entry && typeof entry.backendStatus === 'function') {
+      let info;
+      try {
+        info = platformName ? entry.backendStatus(platformName) : entry.backendStatus();
+      } catch (_) {
+        info = platformName ? entry.backendStatus() : null;
+      }
+      if (info && Number.isFinite(Number(info.abandonedFailures))) return Number(info.abandonedFailures);
+    }
+  } catch (_) { /* ignore */ }
+  if (entry && !platformName && Number.isFinite(Number(entry.abandonedFailures))) return Number(entry.abandonedFailures);
+  return 0;
+}
+
+function entryIsMultiBackend(entry) {
+  if (!entry) return false;
+  const dyn = entryDynamicBackendCount(entry) >= 2;
+  if (dyn) return true;
+  try {
+    if (typeof entry.backendStatus === 'function') {
+      const info = entry.backendStatus();
+      if (info && info.dynamicMultiBackend) return true;
+    }
+  } catch (_) { /* ignore */ }
+  return Boolean(entry.multiBackend || entry.dynamicMultiBackend);
+}
+
+async function waitPendingSourceRun(entry, maxWaitMs = PENDING_GRACE_MS) {
+  const pending = pendingSourceRuns.get(entry);
+  if (!pending) return true;
+  return new Promise((resolve) => {
+    let done = false;
+    const timer = setTimeout(() => {
+      if (done) return;
+      done = true;
+      resolve(false);
+    }, Math.max(0, Number(maxWaitMs) || 0));
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(true);
+    };
+    pending.then(finish, finish);
+  });
+}
+
 /**
  * 同一个音源一次只跑一条请求；超时后宿主放弃等待时，源脚本可能仍在后台跑内部后端链。
  * 先等它在宽限期内自己收尾，仍未结束就跳过下一次调用，避免重叠请求把源打进冷却。
+ * 超时时通过 AbortSignal 通知宿主垫片把该 trace 标记为 abandoned（迟到结果不再记成功）。
  */
-async function requestSource(entry, source, quality, info) {
+async function requestSource(entry, source, quality, info, options = {}) {
+  const pendingWaitMs = options.pendingGraceMs === undefined ? PENDING_GRACE_MS : options.pendingGraceMs;
+  const waitBudget = options.waitBudgetMs === undefined ? pendingWaitMs : options.waitBudgetMs;
   const pending = pendingSourceRuns.get(entry);
   if (pending) {
-    const settled = await Promise.race([
-      pending.then(() => true, () => true),
-      sleep(PENDING_GRACE_MS).then(() => false),
-    ]);
+    const settled = await waitPendingSourceRun(entry, Math.min(pendingWaitMs, waitBudget));
     if (!settled && pendingSourceRuns.get(entry) === pending) {
       throw new Error('音源取址超时（上一步请求仍在运行，已跳过以避免限流）');
     }
   }
-  const task = Promise.resolve().then(() => entry.request(source, quality, info));
+  const timeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
+    ? Math.max(10, Math.round(Number(options.timeoutMs)))
+    : sourceTimeoutMs;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const requestOptions = { ...(options || {}) };
+  delete requestOptions.timeoutMs;
+  delete requestOptions.pendingGraceMs;
+  delete requestOptions.waitBudgetMs;
+  // 明确标记检查/评测上下文：lx-backends 仅在此上下文放行 enabled=false 后端做一次复检探针
+  requestOptions.backendProbe = true;
+  // 超时/放弃后拒绝该 handler 后续迟到的 lx.request，避免绕过已释放 allowlist 或污染下一格。
+  requestOptions.abandonRequestsOnAbort = true;
+  if (!Object.prototype.hasOwnProperty.call(requestOptions, 'crossPlatformFallback')) {
+    requestOptions.crossPlatformFallback = CHECK_PLATFORMS.includes(source);
+  }
+  const crossFallbackActive = requestOptions.crossPlatformFallback === true &&
+    CHECK_PLATFORMS.includes(source) &&
+    isCrossPlatformSupported(source) &&
+    candidatePlatformsFor(scriptPlatformsFor(entry), source).length > 0;
+  const reserveMs = crossFallbackActive ? CROSS_FALLBACK_RESERVE_MS : 0;
+  const callerDeadline = Number.isFinite(Number(requestOptions.deadline)) && Number(requestOptions.deadline) > 0
+    ? Number(requestOptions.deadline)
+    : 0;
+  const nativeDeadline = callerDeadline ? Math.min(callerDeadline, Date.now() + timeoutMs) : Date.now() + timeoutMs;
+  const overallDeadline = nativeDeadline + reserveMs;
+  // 两阶段预算：原平台阶段最多 timeoutMs，跨平台兜底另留独立 reserve；
+  // 同时传给 entry.request，避免原平台耗尽预算后兜底被 4s 门槛直接跳过。
+  requestOptions.deadline = nativeDeadline;
+  requestOptions.nativeDeadline = nativeDeadline;
+  requestOptions.overallDeadline = overallDeadline;
+  const overallTimeoutMs = crossFallbackActive ? Math.max(1, overallDeadline - Date.now()) : timeoutMs;
+  if (controller) requestOptions.signal = controller.signal;
+  const task = Promise.resolve().then(() => entry.request(source, quality, info, requestOptions));
   const tracked = task.finally(() => {
     if (pendingSourceRuns.get(entry) === tracked) pendingSourceRuns.delete(entry);
   });
   tracked.catch(() => { /* 预挂拒绝处理避免未处理拒绝告警；错误仍由返回的 tracked 抛给调用方 */ });
   pendingSourceRuns.set(entry, tracked);
-  return withTimeout(tracked, SOURCE_TIMEOUT, '音源取址超时');
+  try {
+    return await withTimeout(tracked, overallTimeoutMs, '音源取址超时');
+  } catch (e) {
+    const message = sanitizeMessage(e);
+    if (controller && /音源取址超时|超时|timeout|timed out/i.test(message)) {
+      try { controller.abort(e); } catch (_) { /* 已放弃 */ }
+    }
+    throw e;
+  }
 }
 
 async function runPool(items, limit, worker) {
@@ -858,7 +1148,7 @@ export function buildRouteTable(sources, scripts) {
           checkedAt: Number(cell.checkedAt) || 0,
           testSong: routeEntryTestSong(cell),
           testMode: cell.testMode || '',
-          multiBackend: Boolean(script.multiBackend),
+          multiBackend: entryIsMultiBackend(script),
           order,
         });
       }
@@ -975,7 +1265,7 @@ function summarizeSourceRecord(record, entry) {
 }
 
 /** 实测一个音源在指定平台、指定请求档位的真实能力；只有任一字节校验达标才算 ok。 */
-async function testCapability(entry, source, quality, tracks = null, evaluation = false) {
+async function testCapabilityInner(entry, source, quality, tracks = null, evaluation = false) {
   const samples = Array.isArray(tracks) && tracks.length ? tracks : (SAMPLE_TRACKS[source] || []);
   const noun = evaluation ? '该曲' : '样曲';
   const attempts = [];
@@ -989,8 +1279,60 @@ async function testCapability(entry, source, quality, tracks = null, evaluation 
     const logStart = typeof entry.logCount === 'function' ? entry.logCount() : 0;
     const logsSince = () => (typeof entry.recentLogs === 'function' ? entry.recentLogs(logStart) : []);
     let cell;
+    let retried = false;
+    let crossMeta = {};
+    let firstTrace = null;
+    let retryTrace = null;
+    const beforeObserved = entryDynamicBackendCount(entry, source);
+    const beforeAbandoned = entryAbandonedFailureCount(entry, source);
     try {
-      const hit = await requestSource(entry, source, quality, sample.info);
+      let hit;
+      try {
+        hit = await requestSource(entry, source, quality, sample.info, {
+          onTrace: (attempts) => { firstTrace = attempts; },
+        });
+      } catch (firstErr) {
+        const firstMessage = sanitizeMessage(firstErr);
+        const firstTimedOut = /音源取址超时|超时|timeout|timed out/i.test(firstMessage);
+        if (firstTimedOut && !/仍在运行/.test(firstMessage)) {
+          // 首次超时时串行脚本可能只观察到一个后端：先等上一请求收尾（受重试总预算封顶），
+          // 再按本次 source+platform 观察数与 abandoned 增量判断是否重试。
+          const budgetStart = Date.now();
+          const budget = Math.max(20, Number(retryBudgetMs) || RETRY_BUDGET_MS);
+          const pendingSettled = await waitPendingSourceRun(entry, budget);
+          const elapsedWait = Date.now() - budgetStart;
+          const remaining = budget - elapsedWait;
+          const observedAfter = entryDynamicBackendCount(entry, source);
+          const abandonedAfter = entryAbandonedFailureCount(entry, source);
+          const observedDelta = Math.max(0, observedAfter - beforeObserved);
+          const abandonedDelta = Math.max(0, abandonedAfter - beforeAbandoned);
+          const dynamicEvidence = observedAfter >= 2 || (abandonedDelta > 0 && observedDelta > 0);
+          if (pendingSettled && remaining >= 150 && dynamicEvidence) {
+            retried = true;
+            const timeoutForRetry = Math.min(sourceTimeoutMs, remaining);
+            hit = await requestSource(entry, source, quality, sample.info, {
+              timeoutMs: timeoutForRetry,
+              pendingGraceMs: 0,
+              waitBudgetMs: 0,
+              onTrace: (attempts) => { retryTrace = attempts; },
+            });
+          } else {
+            throw firstErr;
+          }
+        } else {
+          throw firstErr;
+        }
+      }
+      const hitObj = hit && typeof hit === 'object' ? hit : null;
+      crossMeta = hitObj && hitObj.crossSource === true ? {
+        via: String(hitObj.via || hitObj.sourcePlatform || ''),
+        crossSource: true,
+        nativeFailed: true,
+        sourcePlatform: String(hitObj.sourcePlatform || hitObj.via || ''),
+        matchedPlatformId: String(hitObj.matchedPlatformId || (hitObj.matched && hitObj.matched.id) || ''),
+        ...(hitObj.matched && typeof hitObj.matched === 'object' ? { matched: hitObj.matched } : {}),
+        ...(hitObj.nativeError ? { nativeError: String(hitObj.nativeError).slice(0, 200) } : {}),
+      } : {};
       const url = unwrapMaskedUrl(hit && typeof hit === 'object' ? hit.url : hit);
       const picked = hit && typeof hit === 'object' && hit.type ? String(hit.type) : '';
       if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) {
@@ -1003,6 +1345,7 @@ async function testCapability(entry, source, quality, tracks = null, evaluation 
           requestedQuality: quality, pickedQuality: picked || quality,
           actualType: '', actualLabel: '', quality: '', reason: finalReason, error: finalReason,
           elapsedMs: Date.now() - startedAt, checkedAt: Date.now(),
+          ...crossMeta,
         };
       } else {
         const probe = await probeAudioUrl(url, {
@@ -1055,6 +1398,7 @@ async function testCapability(entry, source, quality, tracks = null, evaluation 
             avgKbps: probe.avgKbps || 0,
             elapsedMs: Date.now() - startedAt,
             checkedAt: Date.now(),
+            ...crossMeta,
           };
         } else {
           const reason = probe.error || '播放地址不可用';
@@ -1076,6 +1420,7 @@ async function testCapability(entry, source, quality, tracks = null, evaluation 
             } : {}),
             reason: finalReason, error: finalReason,
             elapsedMs: Date.now() - startedAt, checkedAt: Date.now(),
+            ...crossMeta,
           };
         }
       }
@@ -1095,6 +1440,35 @@ async function testCapability(entry, source, quality, tracks = null, evaluation 
         elapsedMs: Date.now() - startedAt, checkedAt: Date.now(),
       };
     }
+    if (retried) {
+      cell.retried = true;
+      cell.retryReason = 'timeout_auto_skip_retry';
+    }
+    const firstList = Array.isArray(firstTrace) ? firstTrace.map((item) => ({ ...item, phase: item.phase || 'first' })) : [];
+    const retryList = Array.isArray(retryTrace) ? retryTrace.map((item) => ({ ...item, phase: 'retry' })) : [];
+    let backendList = [];
+    let backendTraceTruncated = false;
+    if (firstList.length + retryList.length <= MAX_CELL_BACKEND_TRACE) {
+      backendList = [...firstList, ...retryList];
+    } else {
+      backendTraceTruncated = true;
+      const firstQuota = retryList.length ? Math.max(1, Math.min(firstList.length, Math.floor(MAX_CELL_BACKEND_TRACE / 2))) : MAX_CELL_BACKEND_TRACE;
+      const firstPart = firstList.slice(0, firstQuota);
+      const retryPart = retryList.slice(0, Math.max(0, MAX_CELL_BACKEND_TRACE - firstPart.length));
+      backendList = [...firstPart, ...retryPart];
+    }
+    if (!backendList.length && !cell.ok) {
+      const reason = String(cell.error || cell.reason || '脚本同步失败或未经过 lx.request').slice(0, 240);
+      backendList = [{
+        backendKey: '', key: '', host: '', path: '', method: '',
+        url: '', status: 'no-request', label: '未发起网络请求', statusCode: 0,
+        durationMs: Math.max(0, Number(cell.elapsedMs) || 0), error: reason,
+        responsePreview: '', responseTruncated: false,
+        route: { platform: source, quality }, phase: retried ? 'retry' : 'first',
+        blocked: false, notSelected: false, autoSkipped: false,
+        note: '脚本同步失败或未经过 lx.request',
+      }];
+    }
     attempts.push({
       sample: sample.title,
       state: cell.state,
@@ -1104,6 +1478,18 @@ async function testCapability(entry, source, quality, tracks = null, evaluation 
       requestUrl: cell.requestUrl || '',
       finalUrl: cell.finalUrl || '',
       elapsedMs: cell.elapsedMs,
+      backends: backendList,
+      ...(backendTraceTruncated ? { backendTraceTruncated: true } : {}),
+      ...(retried ? { retried: true, retryReason: 'timeout_auto_skip_retry' } : {}),
+      ...(crossMeta.via ? {
+        via: crossMeta.via,
+        crossSource: true,
+        nativeFailed: true,
+        sourcePlatform: crossMeta.sourcePlatform,
+        matchedPlatformId: crossMeta.matchedPlatformId,
+        ...(crossMeta.matched ? { matched: crossMeta.matched } : {}),
+        ...(crossMeta.nativeError ? { nativeError: crossMeta.nativeError } : {}),
+      } : {}),
     });
     if (cell.state === 'cooldown') { lastError = cell; break; }
     if (cell.ok) { bestMeasured = cell; bestSample = sample; break; }
@@ -1163,9 +1549,121 @@ async function testCapability(entry, source, quality, tracks = null, evaluation 
   }
   result.attempts = attempts;
   result.timedOutSamples = timedOutSamples;
+  result.retried = attempts.some((item) => item.retried === true);
   result.testSong = String((bestSample || samples[0] || {}).title || '');
   result.testMode = evaluation ? 'manual' : 'auto';
+  const allBackends = attempts.flatMap((item) => (Array.isArray(item.backends) ? item.backends : []));
+  const attemptedKeys = new Set(allBackends.map((item) => item && item.backendKey).filter(Boolean));
+  const successKeys = new Set(allBackends
+    .filter((item) => item && (item.status === 'ok' || item.status === 'media-ok') && item.backendKey)
+    .map((item) => item.backendKey));
+  const directKeys = new Set(allBackends
+    .filter((item) => item && item.status === 'media-ok' && item.backendKey)
+    .map((item) => item.backendKey));
+  const notSelectedItems = allBackends.filter((item) => item && item.status === 'not-selected');
+  if (allBackends.length > 0 && notSelectedItems.length === allBackends.length) {
+    const filteredKeys = [...new Set(notSelectedItems.map((item) => item.backendKey || item.key).filter(Boolean))];
+    const platformName = String(source || '');
+    const rawWhy = result.reason || result.error || '取址失败';
+    const msg = '评测后端选择把本次会用的后端全部过滤了（未选中）：当前平台 ' + platformName +
+      '，被过滤后端 ' + (filteredKeys.slice(0, 6).join('、') || '（无 key）') + (filteredKeys.length > 6 ? ' 等 ' + filteredKeys.length + ' 个' : '') +
+      '。请改选当前平台后端或点「全选已启用」。';
+    result.rawReason = rawWhy;
+    result.reason = msg;
+    result.error = msg;
+    result.selectedAllFiltered = true;
+    result.filteredBackendKeys = filteredKeys;
+    result.filteredPlatform = platformName;
+  }
+  result.backendAttempts = attemptedKeys.size;
+  result.backendSuccesses = successKeys.size;
+  result.backendDirects = directKeys.size;
+  result.backendTraceTruncated = attempts.some((item) => item.backendTraceTruncated === true);
+  // 已禁用后端在检查/评测探针中实际产出并通过音频探测后，才自动重新启用并清失败/冷却/autoSkip 记录
+  const successfulProbe = result.ok === true || result.state === 'near';
+  const probeKeys = successfulProbe
+    ? [...new Set(allBackends
+      .filter((item) => item && item.disabledProbe === true && item.backendKey
+        && (item.status === 'ok' || item.status === 'media-ok'))
+      .map((item) => item.backendKey))]
+    : [];
+  const autoReenabled = [];
+  if (probeKeys.length && entry && typeof entry.reenableBackendAfterProbe === 'function') {
+    for (const key of probeKeys) {
+      try {
+        entry.reenableBackendAfterProbe(key, { platform: source, quality });
+        autoReenabled.push(key);
+      } catch (_) { /* 自动启用失败不阻塞评测结果；下次可重试 */ }
+    }
+  }
+  if (autoReenabled.length) {
+    const done = new Set(autoReenabled);
+    for (const item of allBackends) {
+      if (item && item.backendKey && done.has(item.backendKey)) {
+        item.autoReenabled = true;
+        item.note = item.note ? item.note + ' · 已自动重新启用' : '已自动重新启用';
+      }
+    }
+  }
+  result.autoReenabledBackends = autoReenabled;
   return result;
+}
+
+/**
+ * 单次能力测试的临时 allowlist 包装：只允许选中后端发真实请求；
+ * 无论成功、异常还是取消，结束时都清除内存 allowlist，不改持久化策略。
+ */
+async function testCapability(entry, source, quality, tracks = null, evaluation = false, options = {}) {
+  const selected = options && Array.isArray(options.backends) ? options.backends.map(String) : null;
+  const fallbackPlatforms = selected && entry && CHECK_PLATFORMS.includes(source) && isCrossPlatformSupported(source)
+    ? candidatePlatformsFor(scriptPlatformsFor(entry), source)
+    : [];
+  const allowlistOptions = fallbackPlatforms.length ? { fallbackPlatforms } : undefined;
+  let applied = false;
+  let token = null;
+  let legacyApplied = false;
+  if (selected && entry) {
+    if (typeof entry.acquireBackendAllowlist === 'function') {
+      // 并发重叠会抛出 BACKEND_ALLOWLIST_BUSY，由上层如实报告，不覆盖其他调用正在使用的 allowlist
+      token = entry.acquireBackendAllowlist(selected, allowlistOptions);
+      applied = Boolean(token);
+    } else if (typeof entry.setBackendAllowlist === 'function') {
+      try {
+        entry.setBackendAllowlist(selected, allowlistOptions);
+        applied = true;
+        legacyApplied = true;
+      } catch (_) { applied = false; }
+    }
+  }
+  try {
+    const result = await testCapabilityInner(entry, source, quality, tracks, evaluation);
+    if (selected && applied) {
+      result.backendSelectionLimited = true;
+      result.selectedBackendCount = selected.length;
+    }
+    return result;
+  } finally {
+    if (applied) {
+      const release = () => {
+        try {
+          if (token && typeof entry.releaseBackendAllowlist === 'function') entry.releaseBackendAllowlist(token);
+          else if (legacyApplied && typeof entry.clearBackendAllowlist === 'function') entry.clearBackendAllowlist();
+        } catch (_) { /* 恢复失败不阻塞结果 */ }
+      };
+      const pending = pendingSourceRuns.get(entry);
+      if (pending) {
+        // 单格已返回但底层脚本 handler 仍在运行：token 生命周期挂到 pending 真正 settle，
+        // 期间标记 retiring 让下一格可申请新 token，旧 handler 的迟到请求由插件侧 abandoned 标记拒绝。
+        if (token && typeof entry.retireBackendAllowlist === 'function') {
+          try { entry.retireBackendAllowlist(token); } catch (_) { /* ignore */ }
+        }
+        const releaseOnce = () => release();
+        Promise.resolve(pending).then(releaseOnce, releaseOnce);
+      } else {
+        release();
+      }
+    }
+  }
 }
 
 function evaluationCellScore(cell, requestedQuality) {
@@ -1290,7 +1788,7 @@ function refreshEvaluationSummary(job) {
   return job;
 }
 
-async function testPlatform(entry, source, targetQuality) {
+async function testPlatform(entry, source, targetQuality, options = {}) {
   const cells = {};
   let shortCircuit = '';
   let shortCircuitCooldown = false;
@@ -1309,15 +1807,15 @@ async function testPlatform(entry, source, targetQuality) {
       };
       continue;
     }
-    if (i > 0) await sleep(entry.multiBackend ? MULTI_CELL_GAP_MS : CELL_GAP_MS);
-    const cell = await testCapability(entry, source, quality);
+    if (i > 0) await sleep(entryIsMultiBackend(entry) ? MULTI_CELL_GAP_MS : CELL_GAP_MS);
+    const cell = await testCapability(entry, source, quality, null, false, options);
     cells[quality] = cell;
     if (cell.state === 'cooldown') {
       shortCircuitCooldown = true;
       shortCircuit = '基础档 ' + qualityLabel(quality) + ' 触发限流/冷却，本轮停止继续请求更高档位';
       continue;
     }
-    if (i === 0 && cell.confirmed !== true && (!entry.multiBackend || cell.state === 'timeout')) {
+    if (i === 0 && cell.confirmed !== true && (!entryIsMultiBackend(entry) || cell.state === 'timeout')) {
       shortCircuit = '基础档 128k 默认测试曲未取到有效音频，未继续测试更高档位';
     }
   }
@@ -1347,13 +1845,13 @@ async function testPlatform(entry, source, targetQuality) {
   };
 }
 
-async function testSource(entry, quality, prevRecord) {
+async function testSource(entry, quality, prevRecord, options = {}) {
   const relevant = (entry.sources || []).filter((name) => CHECK_PLATFORMS.includes(name));
   const routes = {};
   for (const source of relevant) {
-    routes[source] = await testPlatform(entry, source, quality);
+    routes[source] = await testPlatform(entry, source, quality, options);
     if (source !== relevant[relevant.length - 1]) {
-      await sleep(entry.multiBackend ? MULTI_PLATFORM_GAP_MS : PLATFORM_GAP_MS);
+      await sleep(entryIsMultiBackend(entry) ? MULTI_PLATFORM_GAP_MS : PLATFORM_GAP_MS);
     }
   }
   const record = {
@@ -1491,7 +1989,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     if (!routes[platform] || typeof routes[platform] !== 'object') routes[platform] = {};
     if (!routes[platform].qualities || typeof routes[platform].qualities !== 'object') routes[platform].qualities = {};
     routes[platform].qualities[quality] = {
-      ...cell,
+      ...healthCellForStorage(cell),
       testSong: String(track && track.title ? track.title : ''),
       testMode: 'manual',
     };
@@ -1519,18 +2017,38 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     return savedEvaluation;
   }
 
-  function evaluationSnapshot(job) {
+  let evaluationPersistTimer = null;
+  let evaluationPersistPending = null;
+
+  function evaluationSnapshot(job, mode = 'poll') {
     if (!job) return null;
-    refreshEvaluationSummary(job);
-    return JSON.parse(JSON.stringify(job));
+    const limits = mode === 'full' ? EVAL_STORAGE_LIMITS : EVAL_POLL_LIMITS;
+    return trimEvaluationJobForSnapshot(job, limits, 0);
   }
 
   function persistEvaluation(job) {
-    const snapshot = evaluationSnapshot(job);
+    if (evaluationPersistTimer) {
+      clearTimeout(evaluationPersistTimer);
+      evaluationPersistTimer = null;
+    }
+    evaluationPersistPending = null;
+    const snapshot = trimEvaluationJobForSnapshot(job, EVAL_STORAGE_LIMITS, MAX_EVALUATION_STORED_BYTES);
     savedEvaluation = snapshot;
     savedEvaluationLoaded = true;
     writeJson(EVALUATION_FILE, snapshot);
     return snapshot;
+  }
+
+  function scheduleEvaluationPersist(job) {
+    evaluationPersistPending = job;
+    if (evaluationPersistTimer) return;
+    evaluationPersistTimer = setTimeout(() => {
+      evaluationPersistTimer = null;
+      const target = evaluationPersistPending;
+      evaluationPersistPending = null;
+      if (target) persistEvaluation(target);
+    }, 1000);
+    if (evaluationPersistTimer && typeof evaluationPersistTimer.unref === 'function') evaluationPersistTimer.unref();
   }
 
   function getSampleTracks() {
@@ -1555,7 +2073,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     return out;
   }
 
-  async function startEvaluation({ track, platform, qualities, sources } = {}) {
+  async function startEvaluation({ track, platform, qualities, sources, backends } = {}) {
     if (activeEvaluation && activeEvaluation.status === 'running') {
       return { started: false, busy: true, job: evaluationSnapshot(activeEvaluation) };
     }
@@ -1573,6 +2091,8 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     if (!requestedQualities.length) throw new Error('请至少选择一个评测档位');
 
     const api = await getApi();
+    const validatedBackends = validateEvaluationBackends(api, backends);
+    const backendSelection = new Map(Object.entries(validatedBackends || {}));
     let loaded = [];
     try {
       loaded = typeof api.getLoadedSourcesForHealth === 'function'
@@ -1616,12 +2136,20 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
       totalSteps: entries.length * requestedQualities.length,
       completedSteps: 0,
       current: null,
-      results: entries.map((entry) => ({
-        name: entry.name,
-        multiBackend: Boolean(entry.multiBackend),
-        sources: Array.isArray(entry.sources) ? [...entry.sources] : [],
-        cells: {},
-      })),
+      results: entries.map((entry) => {
+        const selectedForEntry = backendSelection.has(entry.name) ? backendSelection.get(entry.name) : null;
+        return {
+          name: entry.name,
+          multiBackend: Boolean(entry.multiBackend) || entryIsMultiBackend(entry),
+          dynamicMultiBackend: entryDynamicBackendCount(entry) >= 2,
+          dynamicBackendCount: entryDynamicBackendCount(entry),
+          selectedBackends: selectedForEntry ? [...selectedForEntry] : null,
+          selectionLimited: Boolean(selectedForEntry),
+          selectedBackendCount: selectedForEntry ? selectedForEntry.length : 0,
+          sources: Array.isArray(entry.sources) ? [...entry.sources] : [],
+          cells: {},
+        };
+      }),
       summary: {},
     };
     const entryByName = new Map(entries.map((entry) => [entry.name, entry]));
@@ -1638,6 +2166,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
         for (const item of job.results) {
           const entry = entryByName.get(item.name);
           if (!entry) continue;
+          const selectedForEntry = backendSelection.has(entry.name) ? backendSelection.get(entry.name) : null;
           let cooldownBlock = null;
           for (const quality of job.qualities) {
             if (job.cancelRequested) { stopped = true; break; }
@@ -1661,7 +2190,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
               };
             } else {
               if (Object.keys(item.cells).length) {
-                await sleep(entry.multiBackend ? MULTI_CELL_GAP_MS : CELL_GAP_MS);
+                await sleep(entryIsMultiBackend(entry) ? MULTI_CELL_GAP_MS : CELL_GAP_MS);
                 if (job.cancelRequested) { stopped = true; break; }
               }
               try {
@@ -1671,6 +2200,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
                   quality,
                   [{ title: job.track.title, info: musicInfo }],
                   true,
+                  selectedForEntry ? { backends: selectedForEntry } : {},
                 );
               } catch (e) {
                 const message = sanitizeMessage(e);
@@ -1684,6 +2214,9 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
               }
               if (cell.state === 'cooldown') cooldownBlock = cell;
             }
+            item.multiBackend = Boolean(entry.multiBackend) || entryIsMultiBackend(entry);
+            item.dynamicBackendCount = Math.max(entryDynamicBackendCount(entry), Number(item.dynamicBackendCount) || 0);
+            item.dynamicMultiBackend = item.dynamicBackendCount >= 2;
             item.cells[quality] = cell;
             try {
               if (await applyEvaluationCell(entry, targetPlatform, quality, cell, job.track, loaded)) appliedCells++;
@@ -1695,10 +2228,11 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
             job.current = null;
             job.updatedAt = now();
             refreshEvaluationSummary(job);
+            scheduleEvaluationPersist(job);
           }
           if (stopped) break;
           if (item !== job.results[job.results.length - 1]) {
-            await sleep(entry.multiBackend ? MULTI_SOURCE_GAP_MS : PLATFORM_GAP_MS);
+            await sleep(entryIsMultiBackend(entry) ? MULTI_SOURCE_GAP_MS : PLATFORM_GAP_MS);
           }
         }
         job.current = null;
@@ -1733,18 +2267,16 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     }
     const saved = readSavedEvaluation();
     if (saved && (!key || saved.id === key)) {
-      refreshEvaluationSummary(saved);
-      return JSON.parse(JSON.stringify(saved));
+      return evaluationSnapshot(saved, 'poll');
     }
     return null;
   }
 
   function getLastEvaluation() {
-    if (activeEvaluation) return evaluationSnapshot(activeEvaluation);
+    if (activeEvaluation) return evaluationSnapshot(activeEvaluation, 'poll');
     const saved = readSavedEvaluation();
     if (!saved) return null;
-    refreshEvaluationSummary(saved);
-    return JSON.parse(JSON.stringify(saved));
+    return evaluationSnapshot(saved, 'poll');
   }
 
   function cancelEvaluation(id) {
@@ -1752,8 +2284,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     if (!activeEvaluation || (key && activeEvaluation.id !== key)) {
       const saved = readSavedEvaluation();
       if (saved && (!key || saved.id === key)) {
-        refreshEvaluationSummary(saved);
-        return { ok: true, stopping: false, job: JSON.parse(JSON.stringify(saved)) };
+        return { ok: true, stopping: false, job: evaluationSnapshot(saved, 'poll') };
       }
       return { ok: false, error: '评测任务不存在' };
     }
@@ -1804,8 +2335,20 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
       try {
         const text = await fetchText(url);
         if (text.length < 80) { errors.push('内容过短'); continue; }
-        if (/^\s*<!doctype html|<html[\s>]/i.test(text)) { errors.push('返回了网页'); continue; }
-        if (!/globalThis\.lx|EVENT_NAMES/.test(text)) { errors.push('不是洛雪音源脚本'); continue; }
+        if (text.length > MAX_SCRIPT_SIZE) { errors.push('内容过大'); continue; }
+        const head = String(text).replace(/^\uFEFF/, '').trimStart().slice(0, 4096);
+        if (/^(?:<!doctype\s+html\b|<html[\s>]|<head[\s>]|<body[\s>]|<\?xml\b[\s\S]*?<html[\s>])/i.test(head)) {
+          errors.push('返回了网页');
+          continue;
+        }
+        // 控制台是 Node 进程，不能直接用插件的 QuickJS lx 沙箱；
+        // 这里只做 HTML / 体积 / 语法快速校验，最终动态执行校验由插件侧 api.importSource 完成。
+        try {
+          new Function(text);
+        } catch (e) {
+          errors.push('不是洛雪音源脚本（语法错误：' + sanitizeMessage(e) + '）');
+          continue;
+        }
         return { text, url };
       } catch (e) {
         errors.push(sanitizeMessage(e));
@@ -2270,8 +2813,8 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
             logf('[sources] 「' + entry.name + '」已恢复可用');
           }
         };
-        const singleTargets = targets.filter((entry) => !entry.multiBackend);
-        const multiTargets = targets.filter((entry) => entry.multiBackend);
+        const singleTargets = targets.filter((entry) => !entryIsMultiBackend(entry));
+        const multiTargets = targets.filter((entry) => entryIsMultiBackend(entry));
         await runPool(singleTargets, 2, checkOne);
         for (const entry of multiTargets) {
           await checkOne(entry);
@@ -2339,15 +2882,22 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     checking = true;
     if (Array.isArray(names)) for (const name of names) queuedNames.add(String(name));
     progress = { phase: 'check', done: 0, total: 0, current: '' };
+    let finishCheck = null;
+    const done = new Promise((resolve) => { finishCheck = resolve; });
     enqueue(async () => {
+      let checkError = '';
       try {
         await checkNow({ reason, names });
+      } catch (e) {
+        checkError = sanitizeMessage(e);
+        logf('[sources] 检查任务异常：' + checkError);
       } finally {
         checking = false;
         if (!syncing) progress = { phase: '', done: 0, total: 0, current: '' };
+        if (typeof finishCheck === 'function') finishCheck({ ok: !checkError, error: checkError });
       }
     });
-    return { started: true };
+    return { started: true, done };
   }
 
   function clearHealthFor(name) {
@@ -2361,14 +2911,39 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     writeHealth(health);
   }
 
-  function enableSource(name) {
+  async function enableSource(name) {
     const key = String(name || '').trim();
     if (!key) throw new Error('缺少音源名称');
     if (syncing || checking || (activeEvaluation && activeEvaluation.status === 'running')) {
       throw new Error('正在同步、检查或评测，请稍后再试');
     }
     clearHealthFor(key);
-    startCheck('enable', [key]);
+    const started = startCheck('enable', [key]);
+    if (!started.started) throw new Error('正在同步、检查或评测，请稍后再试');
+    if (started.done) await started.done;
+    const health = readHealth();
+    const record = health.sources[key] || null;
+    let enabled = false;
+    let status = 'unknown';
+    let message = '复检未完成，请稍后重试';
+    if (record) {
+      status = String(record.status || 'untested');
+      enabled = record.enabled !== false && status !== 'unhealthy' && status !== 'removed';
+      if (enabled) {
+        const label = status === 'healthy' ? '可用' : (status === 'degraded' ? '部分可用' : (status === 'cooldown' ? '冷却中（暂不禁用）' : '已通过复检'));
+        message = '已重新启用：' + label;
+      } else {
+        message = '复检仍不可用，已自动禁用：' + (record.error || '所有平台档位均不可用');
+      }
+    }
+    return {
+      name: key,
+      enabled,
+      status,
+      message,
+      record,
+      error: enabled ? '' : ((record && record.error) || (record ? '' : '复检未完成')),
+    };
   }
 
   function onManualImport(name) {
@@ -2458,12 +3033,33 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     const api = await getApi();
     let scripts = [];
     try { scripts = typeof api.listSources === 'function' ? api.listSources() : []; } catch (_) { scripts = []; }
+    const backendMap = new Map();
+    try {
+      const backendList = typeof api.listSourceBackends === 'function' ? api.listSourceBackends() : [];
+      for (const item of Array.isArray(backendList) ? backendList : []) {
+        if (item && item.name) backendMap.set(item.name, Array.isArray(item.backends) ? item.backends : []);
+      }
+    } catch (_) { /* 旧插件没有后端代管接口或调用失败时保持空列表 */ }
+    const scriptViews = scripts.map((script) => {
+      const backends = backendMap.get(script.name) || [];
+      const observed = observedBackendCount(backends);
+      const dynamicMulti = observed >= 2;
+      return {
+        ...script,
+        backends,
+        dynamicMultiBackend: dynamicMulti,
+        dynamicBackendCount: observed,
+        multiBackend: Boolean(script.multiBackend) || dynamicMulti,
+        multiBackendStatic: Boolean(script.multiBackend),
+        backendCount: Math.max(Number(script.backendCount) || 0, observed),
+      };
+    });
     const health = readHealth();
     const sub = readSubscription();
     const settings = typeof getSettings === 'function' ? getSettings() : {};
     const targetQuality = qualityBand(settings);
-    const routeTable = buildRouteTable(health.sources, scripts);
-    const merged = scripts.map((script) => {
+    const routeTable = buildRouteTable(health.sources, scriptViews);
+    const merged = scriptViews.map((script) => {
       const raw = health.sources[script.name] || null;
       const fresh = Boolean(raw) && (!raw.hash || raw.hash === script.hash);
       const blockedBy = Array.isArray(script.blockedBy) ? script.blockedBy : [];
@@ -2510,6 +3106,10 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
       else if (h.status === 'healthy') summary.healthy++;
       else summary.unchecked++;
     }
+    let sharedBackends = [];
+    try {
+      if (typeof api.listSharedBackends === 'function') sharedBackends = api.listSharedBackends() || [];
+    } catch (_) { /* 旧插件没有跨源汇总接口或调用失败时保持空列表 */ }
     const configuredCustom = normalizeCustomRepoList(sub.customRepos);
     const rawRepoStates = Array.isArray(sub.repos) && sub.repos.length
       ? sub.repos
@@ -2538,6 +3138,9 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     ];
     return {
       scripts: merged,
+      sharedBackends: Array.isArray(sharedBackends) ? sharedBackends : [],
+      // 宿主侧跨平台搜索适配器健康快照（与脚本内后端管理表无关，按平台码为键）
+      crossSearchAdapters: crossSearchHealthSnapshot(),
       subscription: {
         repo: repoStates.length ? repoStates.map((item) => item.id || item.repo).join(' + ') : sub.repo,
         branch: sub.branch || SUBSCRIPTION_REPOS[0].branch,
@@ -2620,6 +3223,7 @@ export function createSourceManager({ getApi, files, log, getSettings }) {
     cancelEvaluation,
     rebuildRoutes,
     testSource: (entry, quality) => testSource(entry, quality, null),
+    testCapability: (entry, source, quality, tracks = null, evaluation = false, options = {}) => testCapability(entry, source, quality, tracks, evaluation, options),
     probeAudioUrl,
   };
 }
