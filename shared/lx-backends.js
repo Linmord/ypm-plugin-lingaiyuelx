@@ -1562,6 +1562,19 @@ export function createBackendManager({ files = () => null, store = null, now = (
     const nowAt = now();
     const disk = readStatsFile();
     const tombstones = mergeTombstones(disk.tombstones, null);
+    // 合并本 manager 尚未成功落盘的墓碑（写失败重试也保留删除语义，不被旧统计复活）。
+    for (const [source, at] of localSourceTombstones.entries()) {
+      if (!source || isForbiddenKey(source)) continue;
+      tombstones.sources[source] = Math.max(Number(tombstones.sources[source]) || 0, Number(at) || 0);
+    }
+    for (const [source, table] of localBackendTombstones.entries()) {
+      if (!source || isForbiddenKey(source) || !table) continue;
+      if (!tombstones.backends[source]) tombstones.backends[source] = nullDict();
+      for (const [key, at] of table.entries()) {
+        if (!key || isForbiddenKey(key)) continue;
+        tombstones.backends[source][key] = Math.max(Number(tombstones.backends[source][key]) || 0, Number(at) || 0);
+      }
+    }
     const deleteSource = options && typeof options.deleteSource === 'string' ? options.deleteSource.trim() : '';
     const deleteBackend = options && options.deleteBackend && typeof options.deleteBackend === 'object' ? options.deleteBackend : null;
     const replaceAll = Boolean(options && options.replaceAll);

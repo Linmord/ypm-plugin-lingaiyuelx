@@ -207,25 +207,25 @@ test('P1-1 无 ALS 回退：格1超时后格2启动，格1迟到 lx.request 被�
       resolve(${JSON.stringify(GOOD_URL)});
     });
   }
-  lx.on('request', function (payload) {
-    if (payload.action !== 'musicUrl') return Promise.reject(new Error('unsupported'));
+  lx.on('request', async function (payload) {
+    if (payload.action !== 'musicUrl') throw new Error('unsupported');
     var phase = globalThis.__rrPhase;
     if (phase === 'old') {
-      return new Promise(function (resolve) {
-        globalThis.__releaseOld = function () {
-          Promise.resolve().then(function () { requestCall(${JSON.stringify(aliases.old)}, '__rrLateResult', resolve); });
-        };
+      await new Promise(function (resolve) { globalThis.__releaseOld = resolve; });
+      return await new Promise(function (resolve) {
+        requestCall(${JSON.stringify(aliases.old)}, '__rrLateResult', resolve);
       });
     }
     if (phase === 'third') {
-      return new Promise(function (resolve) {
-        globalThis.__releaseThird = function () {
-          Promise.resolve().then(function () { requestCall(${JSON.stringify(aliases.third)}, '__rrThirdResult', resolve); });
-        };
+      await new Promise(function (resolve) { globalThis.__releaseThird = resolve; });
+      return await new Promise(function (resolve) {
+        requestCall(${JSON.stringify(aliases.third)}, '__rrThirdResult', resolve);
       });
     }
-    // 格2：rawHandler 同步栈内正常发请求，应被放行
-    return new Promise(function (resolve) {
+    // 格2：经过 Promise.resolve().then / await / setTimeout 异步边界后正常发请求，应被放行
+    await Promise.resolve();
+    await new Promise(function (resolve) { setTimeout(resolve, 10); });
+    return await new Promise(function (resolve) {
       requestCall(${JSON.stringify(aliases.second)}, '__rrSecondResult', resolve);
     });
   });

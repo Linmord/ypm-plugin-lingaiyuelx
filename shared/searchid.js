@@ -12,19 +12,45 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/
 const DURATION_TOLERANCE = 5;
 const VARIANT = /cover|翻自|翻唱|DJ|片段|伴奏|纯音乐|Live|现场|remix|混音|抖音|铃声|钢琴|小提琴|吉他|古筝|二胡|长笛|萨克斯|八音盒|口琴|手风琴|乐器|演奏|翻奏|纯享|和声|降调|升调|加速|慢速|男声|女声|童声|群星|合辑|串烧|medley|instrumental|piano|violin|guitar|karaoke|acoustic/i;
 
-function combinedSearchSignal(signal, timeoutMs = 12000) {
-  const timeoutSignal = AbortSignal.timeout(cappedTimeoutMs(Number(timeoutMs) || 12000));
-  if (!signal) return timeoutSignal;
+function createSearchSignal(callerSignal, timeoutMs = 12000) {
+  const timeoutSignal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(cappedTimeoutMs(Number(timeoutMs) || 12000))
+    : null;
+  if (!callerSignal) return { signal: timeoutSignal || undefined, cleanup() {} };
+  if (!timeoutSignal) return { signal: callerSignal, cleanup() {} };
   if (typeof AbortSignal.any === 'function') {
-    try { return AbortSignal.any([signal, timeoutSignal]); } catch (_) { /* fall through */ }
+    try {
+      return { signal: AbortSignal.any([callerSignal, timeoutSignal]), cleanup() {} };
+    } catch (_) { /* fall through */ }
+  }
+  if (typeof AbortController !== 'function') {
+    // 无 AbortController 时无法合成两个信号：优先保留 caller 取消语义。
+    return { signal: callerSignal, cleanup() {} };
   }
   const controller = new AbortController();
-  const abortWith = (reason) => { try { controller.abort(reason); } catch (_) { try { controller.abort(); } catch (_) { /* ignore */ } } };
-  if (signal.aborted) abortWith(signal.reason);
-  else if (typeof signal.addEventListener === 'function') signal.addEventListener('abort', () => abortWith(signal.reason), { once: true });
-  if (timeoutSignal.aborted) abortWith(timeoutSignal.reason);
-  else if (typeof timeoutSignal.addEventListener === 'function') timeoutSignal.addEventListener('abort', () => abortWith(timeoutSignal.reason), { once: true });
-  return controller.signal;
+  const cleanups = [];
+  const abortWith = (reason) => {
+    try { controller.abort(reason); } catch (_) { try { controller.abort(); } catch (_) { /* ignore */ } }
+  };
+  const bind = (source) => {
+    if (!source) return;
+    if (source.aborted) { abortWith(source.reason); return; }
+    if (typeof source.addEventListener !== 'function') return;
+    const onAbort = () => abortWith(source.reason);
+    source.addEventListener('abort', onAbort, { once: true });
+    cleanups.push(() => {
+      try { source.removeEventListener('abort', onAbort); } catch (_) { /* ignore */ }
+    });
+  };
+  bind(callerSignal);
+  bind(timeoutSignal);
+  const cleanup = () => {
+    while (cleanups.length) {
+      const off = cleanups.pop();
+      try { off(); } catch (_) { /* ignore */ }
+    }
+  };
+  return { signal: controller.signal, cleanup };
 }
 
 const decode = (value) => String(value ?? '')
@@ -85,62 +111,77 @@ async function searchKuwo(title, artist, options = {}) {
     '&pn=0&rn=' + limit +
     '&uid=0&ver=kwplayer_ar_9.2.2.1&vipver=1&show_copyright_off=1&newver=1' +
     '&ft=music&cluster=0&strategy=2012&encoding=utf8&rformat=json&vermerge=1&mobi=1';
-  const r = await fetch(url, {
-    headers: { 'User-Agent': UA, Referer: 'https://www.kuwo.cn/' },
-    signal: combinedSearchSignal(options.signal, options.timeoutMs),
-  });
-  if (!r.ok) throw new Error('kuwo ' + r.status);
-  const body = looseJson(await r.text());
-  return (body.abslist || []).map((x) => ({
-    // 洛雪脚本把 rid 直接拼进 URL，酷我要纯数字，MUSIC_ 前缀会报 parameter error
-    id: String(x.MUSICRID || '').replace(/^MUSIC_/, ''),
-    title: plain(decode(x.SONGNAME || x.NAME)),
-    artist: plain(decode(x.ARTIST)),
-    duration: Number(x.DURATION) || 0,
-  }));
+  const searchSignal = createSearchSignal(options.signal, options.timeoutMs);
+  try {
+    const r = await fetch(url, {
+      headers: { 'User-Agent': UA, Referer: 'https://www.kuwo.cn/' },
+      signal: searchSignal.signal,
+    });
+    if (!r.ok) throw new Error('kuwo ' + r.status);
+    const body = looseJson(await r.text());
+    return (body.abslist || []).map((x) => ({
+      // 洛雪脚本把 rid 直接拼进 URL，酷我要纯数字，MUSIC_ 前缀会报 parameter error
+      id: String(x.MUSICRID || '').replace(/^MUSIC_/, ''),
+      title: plain(decode(x.SONGNAME || x.NAME)),
+      artist: plain(decode(x.ARTIST)),
+      duration: Number(x.DURATION) || 0,
+    }));
+  } finally {
+    searchSignal.cleanup();
+  }
 }
 
 /** 酷狗：FileHash + SQFileHash/HQFileHash，Duration 是秒 */
 async function searchKugou(title, artist, options = {}) {
   const url = 'https://songsearch.kugou.com/song_search_v2?keyword=' + encodeURIComponent([title, mainArtist(artist)].filter(Boolean).join(' '))
     + '&page=1&pagesize=30&platform=WebFilter&userid=-1&clientver=2000';
-  const r = await fetch(url, {
-    headers: { 'User-Agent': UA, Referer: 'https://www.kugou.com/' },
-    signal: combinedSearchSignal(options.signal, options.timeoutMs),
-  });
-  if (!r.ok) throw new Error('kugou ' + r.status);
-  const j = await r.json();
-  const list = (j.data && j.data.lists) || [];
-  return list.map((x) => ({
-    id: String(x.FileHash || ''),
-    title: plain(decode(x.SongName)),
-    artist: plain(decode(x.SingerName)),
-    duration: Number(x.Duration) || 0,
-    // 洛雪脚本会优先读 SQFileHash / HQFileHash
-    SQFileHash: String(x.SQFileHash || ''),
-    HQFileHash: String(x.HQFileHash || ''),
-    FileHash: String(x.FileHash || ''),
-  }));
+  const searchSignal = createSearchSignal(options.signal, options.timeoutMs);
+  try {
+    const r = await fetch(url, {
+      headers: { 'User-Agent': UA, Referer: 'https://www.kugou.com/' },
+      signal: searchSignal.signal,
+    });
+    if (!r.ok) throw new Error('kugou ' + r.status);
+    const j = await r.json();
+    const list = (j.data && j.data.lists) || [];
+    return list.map((x) => ({
+      id: String(x.FileHash || ''),
+      title: plain(decode(x.SongName)),
+      artist: plain(decode(x.SingerName)),
+      duration: Number(x.Duration) || 0,
+      // 洛雪脚本会优先读 SQFileHash / HQFileHash
+      SQFileHash: String(x.SQFileHash || ''),
+      HQFileHash: String(x.HQFileHash || ''),
+      FileHash: String(x.FileHash || ''),
+    }));
+  } finally {
+    searchSignal.cleanup();
+  }
 }
 
 /** QQ：songmid，interval 是秒 */
 async function searchQq(title, artist, options = {}) {
   const url = 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=' + encodeURIComponent([title, mainArtist(artist)].filter(Boolean).join(' '))
     + '&format=json&n=30&p=1';
-  const r = await fetch(url, {
-    headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' },
-    signal: combinedSearchSignal(options.signal, options.timeoutMs),
-  });
-  if (!r.ok) throw new Error('qq ' + r.status);
-  const j = await r.json();
-  const list = (j.data && j.data.song && j.data.song.list) || [];
-  return list.map((x) => ({
-    id: String(x.songmid || ''),
-    title: plain(decode(x.songname)),
-    artist: (x.singer || []).map((s) => s.name).filter(Boolean).join(' / '),
-    duration: Number(x.interval) || 0,
-    songmid: String(x.songmid || ''),
-  }));
+  const searchSignal = createSearchSignal(options.signal, options.timeoutMs);
+  try {
+    const r = await fetch(url, {
+      headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' },
+      signal: searchSignal.signal,
+    });
+    if (!r.ok) throw new Error('qq ' + r.status);
+    const j = await r.json();
+    const list = (j.data && j.data.song && j.data.song.list) || [];
+    return list.map((x) => ({
+      id: String(x.songmid || ''),
+      title: plain(decode(x.songname)),
+      artist: (x.singer || []).map((s) => s.name).filter(Boolean).join(' / '),
+      duration: Number(x.interval) || 0,
+      songmid: String(x.songmid || ''),
+    }));
+  } finally {
+    searchSignal.cleanup();
+  }
 }
 
 const SEARCHERS = { kw: searchKuwo, kg: searchKugou, tx: searchQq };
