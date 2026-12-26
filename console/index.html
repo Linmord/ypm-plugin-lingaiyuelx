@@ -333,7 +333,11 @@
   .source-picker-trigger { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; min-height: 52px; padding: 8px 12px; border-color: var(--line); border-radius: 10px; background: var(--panel-2); text-align: left; }
   .source-picker-trigger:hover { background: var(--panel-3); border-color: var(--line-strong); }
   .source-picker.open .source-picker-trigger { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-  .source-picker-trigger:disabled { opacity: .55; }
+  .source-picker-trigger:disabled,
+  .source-picker.disabled .source-picker-trigger { opacity: .58; cursor: not-allowed; background: var(--panel-2); border-color: var(--line); }
+  .source-picker-trigger:disabled:hover,
+  .source-picker.disabled .source-picker-trigger:hover { background: var(--panel-2); border-color: var(--line); }
+  .source-picker.disabled .spt-main strong { color: var(--muted); }
   .spt-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .spt-main strong { overflow: hidden; color: var(--text); font-size: 13px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
   .spt-main small { color: var(--muted); font-size: 11.5px; }
@@ -1219,17 +1223,26 @@ function applySourcePickerOpen() {
   const picker = $('#source-picker');
   const menu = $('#source-picker-menu');
   if (!picker || !menu) return;
-  picker.classList.toggle('open', lxView.sourceOpen);
-  menu.hidden = !lxView.sourceOpen;
+  const locked = lxCurrentSourceMode() !== 'manual';
+  if (locked) lxView.sourceOpen = false;
+  const open = !locked && lxView.sourceOpen;
+  picker.classList.toggle('open', open);
+  menu.hidden = !open;
   const trigger = picker.querySelector('.source-picker-trigger');
-  if (trigger) trigger.setAttribute('aria-expanded', lxView.sourceOpen ? 'true' : 'false');
-  if (!lxView.sourceOpen) {
+  if (trigger) trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (!open) {
     lxView.sourceFilter = '';
     filterSourcePicker();
   }
 }
 
 function toggleSourcePicker() {
+  if (lxCurrentSourceMode() !== 'manual') {
+    lxView.sourceOpen = false;
+    lxView.sourceFilter = '';
+    applySourcePickerOpen();
+    return;
+  }
   lxView.sourceOpen = !lxView.sourceOpen;
   if (lxView.sourceOpen) lxView.sourceFilter = '';
   applySourcePickerOpen();
@@ -1238,6 +1251,12 @@ function toggleSourcePicker() {
 
 async function selectSourceName(name) {
   if (!name) return;
+  if (lxCurrentSourceMode() !== 'manual') {
+    lxView.sourceOpen = false;
+    lxView.sourceFilter = '';
+    applySourcePickerOpen();
+    return;
+  }
   lxView.sourceOpen = false;
   lxView.sourceFilter = '';
   applySourcePickerOpen();
@@ -1256,12 +1275,13 @@ async function selectSourceName(name) {
   }
 }
 
+const LX_DEFAULT_SOURCE_MODE = 'builtin:hebijunge/musicfree-plugins';
 const LX_BUILTIN_SOURCES = [
   { id: 'hebijunge/musicfree-plugins', label: '六源合一' },
   { id: 'dialen2/lx-music-source', label: 'Dialen音源' },
   { id: 'Miao-moe/Lumen-Music-Source', label: '拾光音源' },
-  { id: 'liuyunss/LX-source', label: 'liuyunss/LX-source' },
-  { id: 'pdone/lx-music-source', label: 'pdone/lx-music-source' },
+  { id: 'liuyunss/LX-source', label: 'liuyunss/LX-source', multiScript: true },
+  { id: 'pdone/lx-music-source', label: 'pdone/lx-music-source', multiScript: true },
 ];
 
 function lxBuiltinSourceById(value) {
@@ -1269,6 +1289,11 @@ function lxBuiltinSourceById(value) {
   if (!key) return null;
   return LX_BUILTIN_SOURCES.find((repo) =>
     repo.id.toLowerCase() === key || repo.label.toLowerCase() === key) || null;
+}
+
+function lxBuiltinSourceDisplayName(repo) {
+  if (!repo) return '';
+  return repo.label + (repo.multiScript ? '（内置多源）' : '');
 }
 
 function lxCleanSourceMode(value) {
@@ -1286,20 +1311,39 @@ function lxCleanSourceMode(value) {
   return bare ? 'builtin:' + bare.id : 'auto';
 }
 
+function lxResolveSourceMode(settings) {
+  const hasSourceMode = Boolean(settings && typeof settings === 'object' &&
+    Object.prototype.hasOwnProperty.call(settings, 'sourceMode'));
+  return lxCleanSourceMode(hasSourceMode ? settings.sourceMode : LX_DEFAULT_SOURCE_MODE);
+}
+
+function lxCurrentSourceMode() {
+  return lxResolveSourceMode(lastData && lastData.settings);
+}
+
 function lxSourceModeOptionsHtml(sourceMode) {
   const option = (value, label) => '<option value="' + esc(value) + '"' +
     (sourceMode === value ? ' selected' : '') + '>' + esc(label) + '</option>';
-  return [
-    option('auto', '自动'),
-    ...LX_BUILTIN_SOURCES.map((repo) => option('builtin:' + repo.id, '内置：' + repo.label)),
-    option('manual', '控制台指定平台'),
-  ].join('');
+  const list = [];
+  const builtinRepo = sourceMode.startsWith('builtin:')
+    ? lxBuiltinSourceById(sourceMode.slice('builtin:'.length))
+    : null;
+  if (builtinRepo) {
+    const value = 'builtin:' + builtinRepo.id;
+    list.push('<option value="' + esc(value) + '" selected disabled>内置：' + esc(builtinRepo.label) +
+      '（请在插件设置中切换）</option>');
+  }
+  list.push(option('auto', '自动'));
+  list.push(option('manual', '控制台指定平台'));
+  return list.join('');
 }
 
 function sourceAccessPanel(scripts, settings, lx) {
-  const sourceMode = lxCleanSourceMode(settings && settings.sourceMode);
+  const sourceMode = lxResolveSourceMode(settings);
+  const manualMode = sourceMode === 'manual';
   const builtinRepo = sourceMode.startsWith('builtin:') ? lxBuiltinSourceById(sourceMode.slice('builtin:'.length)) : null;
   const builtinLabel = builtinRepo ? builtinRepo.label : '';
+  const builtinDisplayLabel = lxBuiltinSourceDisplayName(builtinRepo);
   const names = scripts.map((script) => String(script.name || '').trim()).filter(Boolean);
   const requested = String(settings && settings.sourceName || '').trim();
   const sourceName = names.includes(requested) ? requested : (names[0] || '');
@@ -1316,20 +1360,28 @@ function sourceAccessPanel(scripts, settings, lx) {
   const selectedScore = selectedInfo.score == null
     ? ''
     : '<span class="so-score"><b>' + selectedInfo.score.toFixed(1) + '</b><small>评分</small></span>';
-  const pickerOpen = !builtinRepo && lxView.sourceOpen;
+  const pickerLocked = !manualMode;
+  const pickerOpen = manualMode && lxView.sourceOpen;
   const pickerMain = builtinRepo
-    ? '<strong>内置：' + esc(builtinLabel) + '</strong><small>按插件设置使用内置音源</small>'
-    : '<strong>' + esc(sourceName || '暂无音源') + '</strong><small>' + esc(selectedMeta) + '</small>';
-  const picker = '<div class="source-picker' + (pickerOpen ? ' open' : '') + (builtinRepo ? ' disabled' : '') +
+    ? '<strong>' + esc(builtinDisplayLabel) + '</strong><small>由插件设置指定 · 在插件设置中切换</small>'
+    : (manualMode
+        ? '<strong>' + esc(sourceName || '暂无音源') + '</strong><small>' + esc(selectedMeta) + '</small>'
+        : '<strong>自动模式不使用指定音源</strong><small>按可用音源排序与档位回落</small>');
+  const pickerTitle = builtinRepo
+    ? '当前按插件设置使用内置音源；切到控制台指定平台后可在此选择'
+    : (manualMode ? '' : '自动模式不使用指定音源');
+  const pickerDisabled = pickerLocked || !names.length;
+  const picker = '<div class="source-picker' + (pickerOpen ? ' open' : '') + (pickerLocked ? ' disabled' : '') +
     '" id="source-picker">' +
     '<button class="source-picker-trigger" data-act="source-picker-toggle" type="button"' +
-      ((names.length && !builtinRepo) ? '' : ' disabled') +
-      (builtinRepo ? ' title="当前按插件设置使用内置音源；切到控制台指定平台后可在此选择"' : '') +
+      (pickerDisabled ? ' disabled' : '') +
+      (pickerLocked ? ' aria-disabled="true"' : '') +
+      (pickerTitle ? ' title="' + esc(pickerTitle) + '"' : '') +
       ' aria-haspopup="listbox" aria-expanded="' + (pickerOpen ? 'true' : 'false') + '">' +
       '<span class="spt-main">' + pickerMain + '</span>' +
-      (builtinRepo ? '' : '<span class="spt-side">' + selectedScore + '<span class="spt-arrow">▼</span></span>') +
+      (manualMode ? '<span class="spt-side">' + selectedScore + '<span class="spt-arrow">▼</span></span>' : '') +
     '</button>' +
-    (builtinRepo ? '' : '<div class="source-picker-menu" id="source-picker-menu"' + (pickerOpen ? '' : ' hidden') + ' role="listbox">' +
+    (manualMode ? '<div class="source-picker-menu" id="source-picker-menu"' + (pickerOpen ? '' : ' hidden') + ' role="listbox">' +
       '<div class="source-picker-search">' + ico('search') +
         '<input type="search" id="source-picker-filter" placeholder="筛选音源名称、状态或标签…" value="' + esc(lxView.sourceFilter) + '" autocomplete="off"></div>' +
       '<div class="source-picker-list" id="source-picker-list">' +
@@ -1337,21 +1389,21 @@ function sourceAccessPanel(scripts, settings, lx) {
         '<div class="source-picker-empty" id="source-picker-empty"' + (scripts.length ? ' hidden' : '') + '>' +
           (scripts.length ? '暂无可选音源' : '暂无音源') + '</div>' +
       '</div>' +
-    '</div>') +
+    '</div>' : '') +
     '</div>';
-  const badge = sourceMode === 'manual'
+  const badge = manualMode
     ? '<span class="badge on">控制台指定平台' + (sourceName ? '：' + esc(sourceName) : '') + '</span>'
     : (builtinRepo
         ? '<span class="badge info">内置：' + esc(builtinLabel) + '</span>'
         : '<span class="badge info">自动</span>');
-  const hint = sourceMode === 'manual'
+  const hint = manualMode
     ? '播放器只加载「' + (sourceName || '未选择') + '」，并只尝试这个音源；自动音质会接受该源实际可达的档位，格式校验与试听拦截照常生效。'
     : (builtinRepo
-        ? '当前按插件设置使用内置音源「' + builtinLabel + '」；切到控制台指定平台后可在此选择指定音源。播放器只加载并尝试该内置订阅仓库下的内置脚本（组内按可用路由、健康排序与档位回落）。'
-        : '播放器加载全部已启用音源，按上方「可用音源」的档位与排序回落。');
+        ? '当前由插件设置指定内置音源「' + builtinDisplayLabel + '」，右侧「控制台指定音源」不可用；如需切换内置音源请在插件设置「音源来源」中选择，或切到「控制台指定平台」后在此选择指定音源。播放器只加载并尝试该内置订阅仓库下的内置脚本（组内按可用路由、健康排序与档位回落）。'
+        : '自动模式不使用指定音源，右侧「控制台指定音源」已禁用；播放器加载全部已启用音源，按上方「可用音源」的档位与排序回落。');
   return '<div class="panel">' +
     '<div class="panel-head"><div><div class="title-wrap"><h2>接入方式</h2>' + badge + '</div>' +
-      '<p>内置音源：只加载并尝试所选内置订阅仓库下的内置脚本，组内按可用路由与排序回落；控制台指定平台：只加载并尝试下方选择的指定音源；自动：加载全部音源并按可用音源排序回落。控制台修改后需重载插件生效。</p></div></div>' +
+      '<p>内置音源请在插件设置「音源来源」中切换，控制台仅展示当前内置源；控制台指定平台：只加载并尝试下方选择的指定音源；自动：加载全部音源并按可用音源排序回落，不使用指定音源。控制台修改后需重载插件生效。</p></div></div>' +
     '<div class="connect-row">' +
       '<label class="field mode-field"><span>接入方式</span><select data-set="sourceMode">' +
         lxSourceModeOptionsHtml(sourceMode) +
@@ -4221,10 +4273,12 @@ document.addEventListener('click', async (event) => {
     return;
   }
   if (act === 'source-picker-toggle') {
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return;
     toggleSourcePicker();
     return;
   }
   if (act === 'source-option') {
+    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return;
     selectSourceName(btn.dataset.name || '');
     return;
   }
@@ -4524,6 +4578,9 @@ document.addEventListener('change', async (event) => {
     if (select.dataset.set === 'quality') {
       patch = { quality: select.value, 'qq:quality': select.value, 'netease:quality': select.value };
     } else if (select.dataset.set === 'sourceMode') {
+      if (select.value !== 'auto' && select.value !== 'manual') return;
+      lxView.sourceOpen = false;
+      lxView.sourceFilter = '';
       patch = { sourceMode: select.value };
     } else {
       patch = { [select.dataset.set]: select.value };
@@ -4534,6 +4591,15 @@ document.addEventListener('change', async (event) => {
     toast(key === 'activeProvider'
       ? '已保存，播放器会在 2 秒内自动切换并刷新缓存'
       : (needsReload ? '已保存，重载插件后生效（在插件设置里改可立即生效）' : '已保存，需重载插件生效'));
+    if (key === 'sourceMode') {
+      if (lastData && lastData.settings) lastData.settings = { ...lastData.settings, sourceMode: patch.sourceMode };
+      applySourcePickerOpen();
+      rerenderLuoxueFromLast();
+      invalidateRefresh();
+      refresh._sig = '';
+      clearTimeout(timer);
+      refresh({ ignoreGuard: true }).catch(() => {});
+    }
   } catch (err) {
     toast('保存失败：' + (err && err.message ? err.message : String(err)));
   }

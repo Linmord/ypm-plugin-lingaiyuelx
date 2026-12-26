@@ -146,13 +146,34 @@ for (const level of ['log', 'warn', 'error']) {
   };
 }
 
-function readSettings() {
+function readPluginSettingDefaults() {
+  try {
+    const plugin = JSON.parse(readFileSync(path.join(PLUGIN_DIR, 'plugin.json'), 'utf8'));
+    const defaults = {};
+    for (const item of Array.isArray(plugin.settings) ? plugin.settings : []) {
+      if (!item || !item.key || !Object.prototype.hasOwnProperty.call(item, 'default')) continue;
+      defaults[item.key] = item.default;
+    }
+    if (!Object.prototype.hasOwnProperty.call(defaults, 'sourceMode')) defaults.sourceMode = 'builtin:hebijunge/musicfree-plugins';
+    return defaults;
+  } catch {
+    return { sourceMode: 'builtin:hebijunge/musicfree-plugins' };
+  }
+}
+const PLUGIN_SETTING_DEFAULTS = readPluginSettingDefaults();
+function readStoredSettings() {
   if (!existsSync(SETTINGS_FILE)) return {};
-  try { return JSON.parse(readFileSync(SETTINGS_FILE, 'utf8').replace(/^\uFEFF/, '')); } catch { return {}; }
+  try {
+    const parsed = JSON.parse(readFileSync(SETTINGS_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+}
+function readSettings() {
+  return { ...PLUGIN_SETTING_DEFAULTS, ...readStoredSettings() };
 }
 function writeSettings(next) {
   // 数据目录可能还不存在（首次运行、或用户指了一个新路径），先建再写
-  const prevProvider = String(readSettings().activeProvider || '').trim();
+  const prevProvider = String(readStoredSettings().activeProvider || '').trim();
   mkdirSync(DATA_DIR, { recursive: true });
   writeFileSync(SETTINGS_FILE, JSON.stringify(next, null, 2), 'utf8');
   // 平台真的变了才同步插件 storage 的覆盖值：否则播放器菜单切换留下的覆盖值
@@ -174,7 +195,7 @@ function forceProviderOverride(name) {
   }
 }
 function migrateLegacySettings() {
-  const current = readSettings();
+  const current = readStoredSettings();
   const next = { ...current };
   let changed = false;
   for (const key of ['quality', 'qq:quality', 'netease:quality']) {
@@ -530,7 +551,7 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/api/settings' && req.method === 'POST') {
       const patch = await readBody(req);
-      writeSettings({ ...readSettings(), ...patch });
+      writeSettings({ ...readStoredSettings(), ...patch });
       if (Object.prototype.hasOwnProperty.call(patch, 'activeProvider')) forceProviderOverride(String(patch.activeProvider || '').trim());
       return json(res, 200, { ok: true, settings: readSettings() });
     }
@@ -1101,7 +1122,7 @@ const server = http.createServer(async (req, res) => {
       const mod = await provider(pname);
       const accounts = mod.switchAccount(id);
       // 同时记下这个账号属于哪个音源，插件用它决定首页/账号显示
-      writeSettings({ ...readSettings(), activeProvider: pname });
+      writeSettings({ ...readStoredSettings(), activeProvider: pname });
       forceProviderOverride(pname);
       markSignedIn(pname);
       log('切换账号: ' + id + '（音源 ' + pname + '）');
@@ -1111,7 +1132,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/activeProvider' && req.method === 'POST') {
       const { provider: name } = await readBody(req);
       if (!['netease', 'qq'].includes(name)) return json(res, 400, { error: '未知音源' });
-      writeSettings({ ...readSettings(), activeProvider: name });
+      writeSettings({ ...readStoredSettings(), activeProvider: name });
       forceProviderOverride(name);
       log('当前音源切换为: ' + name);
       return json(res, 200, { ok: true, provider: name });
@@ -1127,7 +1148,7 @@ const server = http.createServer(async (req, res) => {
       // 只写 storage 是不够的：宿主持有一份内存副本，几秒后就把整表写回磁盘，
       // 删掉的账号会复活。所以在 settings.json 里留一条墓碑（它只在插件加载时读一次），
       // 插件下次加载看到墓碑会把这些账号从自己的存储里清掉。
-      const settings = readSettings();
+      const settings = readStoredSettings();
       writeSettings({ ...settings, removedAccounts: withRemoved(settings.removedAccounts, pname, String(id)) });
       log('删除账号: ' + id + '（音源 ' + pname + '）');
       return json(res, 200, { ok: true, provider: pname, accounts });
@@ -1150,7 +1171,7 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/api/loginMode' && req.method === 'POST') {
       const { mode } = await readBody(req);
       if (!['wechat', 'qq', 'app'].includes(mode)) return json(res, 400, { error: '未知登录方式' });
-      writeSettings({ ...readSettings(), 'qq:loginMode': mode });
+      writeSettings({ ...readStoredSettings(), 'qq:loginMode': mode });
       return json(res, 200, { ok: true, mode });
     }
 
