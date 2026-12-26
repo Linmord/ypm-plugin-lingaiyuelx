@@ -82,7 +82,7 @@ function normalizeCandidate(item, options = {}) {
     title,
     artist,
     duration: Number.isFinite(duration) && duration > 0 ? Math.round(duration * 10) / 10 : 0,
-    raw: item,
+    raw: item.raw && typeof item.raw === 'object' ? item.raw : item,
     ...(options.extra || {}),
   };
 }
@@ -141,7 +141,7 @@ function searchQuery(meta) {
 }
 
 async function searchKwAdapter(meta, opts = {}) {
-  const items = await SEARCHERS.kw(meta.title || meta.name || '', meta.artist || meta.singer || '', { rn: 8, signal: opts.signal });
+  const items = await SEARCHERS.kw(meta.title || meta.name || '', meta.artist || meta.singer || '', { rn: 10, signal: opts.signal });
   return (Array.isArray(items) ? items : []).map((item) => normalizeCandidate(item)).filter(Boolean);
 }
 
@@ -177,6 +177,26 @@ async function searchWyAdapter(meta, opts = {}) {
   return providerItems(result && result.tracks, true);
 }
 
+function mgDurationSeconds(item) {
+  const explicit = Number(item?.duration ?? item?.songDuration ?? item?.length ?? item?.interval ?? item?.timeLength ?? 0);
+  if (Number.isFinite(explicit) && explicit > 0) {
+    return explicit > 1000 ? Math.round((explicit / 1000) * 10) / 10 : Math.round(explicit * 10) / 10;
+  }
+  // 咪咕搜索响应实测无 duration 字段（songResultData.result[]），但 rateFormats 提供 LQ/PQ/HQ size；
+  // 用标称码率 64/128/320kbps 估算时长，取中位数（如 陨落 HQ 8432537B → ~210.8s，与 QQ 210s 差 <1s）。
+  const bitrates = { LQ: 64000, PQ: 128000, HQ: 320000 };
+  const formats = [...(Array.isArray(item?.rateFormats) ? item.rateFormats : []), ...(Array.isArray(item?.newRateFormats) ? item.newRateFormats : [])];
+  const estimates = [];
+  for (const fmt of formats) {
+    const bitrate = bitrates[String(fmt?.formatType || '').toUpperCase()];
+    const size = Number(fmt?.size);
+    if (bitrate && Number.isFinite(size) && size > 0) estimates.push((size * 8) / bitrate);
+  }
+  if (!estimates.length) return 0;
+  estimates.sort((a, b) => a - b);
+  return Math.round(estimates[Math.floor(estimates.length / 2)] * 10) / 10;
+}
+
 async function searchMgAdapter(meta, opts = {}) {
   const query = searchQuery(meta);
   if (!query) return [];
@@ -193,22 +213,25 @@ async function searchMgAdapter(meta, opts = {}) {
   });
   if (!response.ok) throw new Error('migu ' + response.status);
   const json = looseJson(await response.text());
-  const list = json?.songResultData?.resultList
+  // 兼容实测新结构 songResultData.result（2026-12 真实响应）与旧 resultList
+  const list = json?.songResultData?.result
+    || json?.songResultData?.resultList
     || json?.resultList
     || json?.data?.resultList
     || json?.data?.songs
     || [];
   return (Array.isArray(list) ? list : []).map((item) => {
-    const id = String(item.copyrightId || item.contentId || item.songId || item.id || '').trim();
-    const rawDuration = item.duration ?? item.length ?? item.songDuration ?? 0;
+    const id = String(item.id || item.songId || item.copyrightId || item.contentId || '').trim();
+    const songId = String(item.songId || item.id || id);
+    const contentId = String(item.contentId || item.songId || id);
+    const copyrightId = String(item.copyrightId || id);
     return normalizeCandidate({
       id,
       title: item.songName || item.name || item.title,
-      artist: item.singerList || item.singer || item.artists || item.singerName || '',
-      duration: durationSeconds(rawDuration, false),
-      songId: String(item.songId || item.id || id),
-      contentId: String(item.contentId || item.id || id),
-      copyrightId: String(item.copyrightId || id),
+      artist: item.singers || item.singerList || item.singer || item.artists || item.singerName || '',
+      duration: mgDurationSeconds(item),
+      songId, contentId, copyrightId,
+      raw: { ...item, songId, contentId, copyrightId },
     });
   }).filter(Boolean);
 }
