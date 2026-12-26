@@ -153,21 +153,120 @@ function isConsoleRuntime() {
   return typeof host !== 'undefined' && Boolean(host) && host.__console === true;
 }
 
-function cleanSourceMode(value) {
-  const key = String(value ?? '').trim().toLowerCase();
-  // 未设置时默认全自动；只有明确选了手动才走指定音源
-  return key === 'manual' || key === '手动' ? 'manual' : 'auto';
+const BUILTIN_SOURCE_REPOS = [
+  { id: 'hebijunge/musicfree-plugins', label: '六源合一' },
+  { id: 'dialen2/lx-music-source', label: 'Dialen音源' },
+  { id: 'Miao-moe/Lumen-Music-Source', label: '拾光音源' },
+  { id: 'liuyunss/LX-source', label: 'liuyunss/LX-source' },
+  { id: 'pdone/lx-music-source', label: 'pdone/lx-music-source' },
+];
+const BUILTIN_REPO_LOOKUP = new Map();
+for (const repo of BUILTIN_SOURCE_REPOS) {
+  BUILTIN_REPO_LOOKUP.set(repo.id.toLowerCase(), repo);
+  BUILTIN_REPO_LOOKUP.set(repo.label.toLowerCase(), repo);
 }
 
-/** 音源来源：auto（默认）加载全部并走可用音源排序；manual（指定）只加载控制台选中的音源。 */
-function readSourceSelection() {
+export function listBuiltinSourceRepos() {
+  return BUILTIN_SOURCE_REPOS.map((repo) => ({ ...repo }));
+}
+
+function builtinRepoKey(value) {
+  const key = String(value ?? '').trim().toLowerCase();
+  if (!key) return '';
+  const repo = BUILTIN_REPO_LOOKUP.get(key);
+  return repo ? repo.id : '';
+}
+
+function builtinSourceLabel(repoId) {
+  const canonical = builtinRepoKey(repoId);
+  if (!canonical) return '';
+  return BUILTIN_SOURCE_REPOS.find((repo) => repo.id === canonical)?.label || canonical;
+}
+
+function builtinRepoIdFromOrigin(origin) {
+  const text = String(origin || '').trim();
+  if (!text) return '';
+  const patterns = [
+    /(?:^|[\/.])(?:www\.)?github\.com\/([^\/?#\s]+)\/([^\/?#@\s]+)/i,
+    /(?:^|[\/.])(?:raw\.)?githubusercontent\.com\/([^\/?#\s]+)\/([^\/?#@\s]+)/i,
+    /(?:^|[\/.])(?:[a-z0-9-]+\.)*jsdelivr\.net\/gh\/([^\/?#\s]+)\/([^\/?#@\s]+)/i,
+  ];
+  for (const pattern of patterns) {
+    const match = pattern.exec(text);
+    if (!match) continue;
+    const owner = String(match[1] || '').trim();
+    const repo = String(match[2] || '').trim().replace(/\.git$/i, '');
+    const canonical = builtinRepoKey(owner + '/' + repo);
+    if (canonical) return canonical;
+  }
+  return '';
+}
+
+function builtinSubscriptionRepoId(value) {
+  if (value == null) return '';
+  if (typeof value === 'string') {
+    return builtinRepoKey(value) || builtinRepoIdFromOrigin(value);
+  }
+  if (typeof value === 'object') {
+    for (const key of ['id', 'repoId', 'repo_id', 'slug', 'repo', 'subscription']) {
+      const raw = value[key];
+      if (raw == null || raw === '') continue;
+      const matched = builtinRepoKey(raw) || builtinRepoIdFromOrigin(raw);
+      if (matched) return matched;
+    }
+  }
+  return '';
+}
+
+/** 取脚本所属的内置订阅仓库 ID；自定义导入副本（无内置 subscription/origin）返回空串。 */
+export function builtinRepoIdOfScript(script) {
+  if (!script || typeof script !== 'object') return '';
+  const subscription = script.subscription;
+  const hasSubscription = typeof subscription === 'string'
+    ? Boolean(subscription.trim())
+    : Boolean(subscription && typeof subscription === 'object' && Object.keys(subscription).length);
+  if (hasSubscription) return builtinSubscriptionRepoId(subscription);
+  const direct = builtinRepoKey(script.builtinRepoId || script.repoId || script.subscriptionRepoId || '');
+  if (direct) return direct;
+  return builtinRepoIdFromOrigin(script.origin);
+}
+
+function isBuiltinRepoScript(script, repoId) {
+  const wanted = builtinRepoKey(repoId);
+  if (!wanted) return false;
+  return builtinRepoIdOfScript(script) === wanted;
+}
+
+export function cleanSourceMode(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return 'auto';
+  const key = raw.toLowerCase();
+  // 未设置/未知值回退自动；兼容旧标签与旧 manual 配置
+  if (key === 'auto' || key === '自动') return 'auto';
+  if (key === 'manual' || key === '手动' || key === '指定' || key === '控制台指定平台') return 'manual';
+  const prefixed = raw.match(/^(?:builtin|内置)\s*[:：]\s*(.+)$/i);
+  if (prefixed) {
+    const repoId = builtinRepoKey(prefixed[1]);
+    return repoId ? 'builtin:' + repoId : 'auto';
+  }
+  const bare = builtinRepoKey(raw);
+  return bare ? 'builtin:' + bare : 'auto';
+}
+
+/**
+ * 音源来源：auto 加载全部并走可用音源排序；manual 只加载控制台选中的单个 sourceName；
+ * builtin:<repo-id> 只加载并尝试指定内置订阅仓库下的内置脚本。
+ */
+export function readSourceSelection() {
   let mode = '';
   let name = '';
   if (typeof host !== 'undefined' && host && typeof host.setting === 'function') {
     try { mode = host.setting('sourceMode'); } catch (_) { mode = ''; }
     try { name = String(host.setting('sourceName') || '').trim(); } catch (_) { name = ''; }
   }
-  return { mode: cleanSourceMode(mode), name };
+  const cleaned = cleanSourceMode(mode);
+  const builtinRepoId = cleaned.startsWith('builtin:') ? cleaned.slice('builtin:'.length) : '';
+  return { mode: cleaned, name, builtinRepoId };
 }
 
 function scriptNameOf(item) {
@@ -523,7 +622,10 @@ function syncFromDisk(force = false) {
   const consoleMode = isConsoleRuntime();
   const selection = readSourceSelection();
   const manualRuntime = !consoleMode && selection.mode === 'manual';
-  const sourceSignature = manualRuntime ? ('m:' + selection.name) : 'a';
+  const builtinRuntime = !consoleMode && Boolean(selection.builtinRepoId);
+  const sourceSignature = manualRuntime
+    ? ('m:' + selection.name)
+    : (builtinRuntime ? ('b:' + selection.builtinRepoId) : 'a');
   const runtimeSignature = (consoleMode ? 'c' : 'p') + '|' + disabledSignature + '|' + sourceSignature;
   if (!force && saved.text === lastStateText && runtimeSignature === lastDisabledSignature) return restoreTasks;
   lastStateText = saved.text;
@@ -534,12 +636,18 @@ function syncFromDisk(force = false) {
   const validScripts = saved.scripts.filter((item) => item && scriptNameOf(item) && typeof item.source === 'string');
   const selectedItem = manualRuntime ? pickSelectedScript(saved, selection.name) : null;
   let scriptItems = manualRuntime ? (selectedItem ? [selectedItem] : []) : validScripts;
-  // 播放器自动模式只加载路由表收录的音源：首次播放若同步执行全部脚本容易撞宿主 5 秒上限；
-  // 没有可用路由表（从未检查）时仍全量加载，配合取址侧的无路由顺序回落。
+  if (builtinRuntime) {
+    scriptItems = validScripts.filter((item) => isBuiltinRepoScript(item, selection.builtinRepoId));
+    if (!scriptItems.length && validScripts.length) {
+      console.warn('[luoxue] 内置音源「' + builtinSourceLabel(selection.builtinRepoId) + '」没有可加载的内置脚本');
+    }
+  }
+  // 播放器自动/内置模式只加载路由表收录的音源（内置模式限定在所选仓库组内）：首次播放若同步执行全部脚本容易撞宿主 5 秒上限；
+  // 没有可用路由表（从未检查）时仍按组全量加载，配合取址侧的无路由顺序回落。
   if (!consoleMode && !manualRuntime) {
     const routeNames = routeTableScriptNames(health);
     if (routeNames && routeNames.size) {
-      const routed = validScripts.filter((item) => routeNames.has(scriptNameOf(item)));
+      const routed = scriptItems.filter((item) => routeNames.has(scriptNameOf(item)));
       if (routed.length) scriptItems = routed;
     }
   }
@@ -3348,6 +3456,21 @@ async function resolveFromScripts({ scripts, source, quality, mode = 'auto_best'
     return null;
   }
 
+  if (selection.builtinRepoId) {
+    const label = builtinSourceLabel(selection.builtinRepoId) || selection.builtinRepoId;
+    const group = scripts.filter((script) => script && isBuiltinRepoScript(script, selection.builtinRepoId));
+    scripts = group;
+    const names = group.filter((script) => !script.managed).map((script) => script.name);
+    console.warn('[luoxue] 接入方式「内置音源」：只尝试「' + label + '」内置订阅仓库下的 ' +
+      names.length + ' 个内置脚本' + (names.length ? '（' + names.join(' → ') + '）' : ''));
+    if (!group.length) {
+      lastErrorText = '内置音源「' + label + '」未加载';
+      console.warn('[luoxue] 接入方式「内置音源」：没有已加载的内置脚本');
+      await notifyFailure( lastErrorText || officialError);
+      return null;
+    }
+  }
+
   if (autoMode) {
     const groups = buildAutoFallbackGroups(scripts, health, source);
     const baseSkipped = groups[groups.length - 1].skipped || [];
@@ -4137,11 +4260,14 @@ async function autoMaintenanceStep(stats = null) {
   syncFromDisk();
   const usableEntries = autoCheckableEntries;
   let job = pickAutoCheckJob(usableEntries());
-  if (!job && readSourceSelection().mode !== 'manual') {
+  const selection = readSourceSelection();
+  if (!job && selection.mode !== 'manual') {
     const saved = readSavedState();
     for (const item of saved.scripts) {
       const name = scriptNameOf(item);
       if (!name || loaded.has(name) || autoLoadFailed.has(name)) continue;
+      if (!isConsoleRuntime() && selection.builtinRepoId &&
+        !isBuiltinRepoScript(item, selection.builtinRepoId)) continue;
       const entry = await ensureScriptEntry(name);
       if (!entry) {
         autoLoadFailed.add(name);
@@ -4215,9 +4341,11 @@ function resolveScriptSignature(scripts) {
   }).filter(Boolean).join(';');
 }
 
-function sourceSelectionSignature() {
+export function sourceSelectionSignature() {
   const selection = readSourceSelection();
-  return selection.mode === 'manual' ? 'manual:' + normalizeFlightValue(selection.name) : 'auto';
+  if (selection.mode === 'manual') return 'manual:' + normalizeFlightValue(selection.name);
+  if (selection.builtinRepoId) return 'builtin:' + normalizeFlightValue(selection.builtinRepoId);
+  return 'auto';
 }
 
 function stableSongKey(musicInfo, fallback = {}) {
@@ -4415,14 +4543,13 @@ export async function resolveUrlWithId({ musicInfo, source, quality = "320k", mo
 export async function resolveUrl({ title, artist, duration, quality = '320k' }) {
   const scripts = await readyScripts();
   if (!scripts.length) return null;
-  const selection = readSourceSelection();
   const key = [
     'name',
     normalizeFlightValue(title),
     normalizeFlightValue(artist),
     normalizeFlightValue(duration),
     normalizeFlightValue(quality),
-    normalizeFlightValue(selection.mode) + ':' + normalizeFlightValue(selection.name),
+    sourceSelectionSignature(),
     resolveScriptSignature(scripts),
   ].join('|');
   const caller = { notice: null, liveContext: true, suppressFailureNotice: false, timedOut: false };

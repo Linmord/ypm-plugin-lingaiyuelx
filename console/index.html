@@ -1256,8 +1256,50 @@ async function selectSourceName(name) {
   }
 }
 
+const LX_BUILTIN_SOURCES = [
+  { id: 'hebijunge/musicfree-plugins', label: '六源合一' },
+  { id: 'dialen2/lx-music-source', label: 'Dialen音源' },
+  { id: 'Miao-moe/Lumen-Music-Source', label: '拾光音源' },
+  { id: 'liuyunss/LX-source', label: 'liuyunss/LX-source' },
+  { id: 'pdone/lx-music-source', label: 'pdone/lx-music-source' },
+];
+
+function lxBuiltinSourceById(value) {
+  const key = String(value == null ? '' : value).trim().toLowerCase();
+  if (!key) return null;
+  return LX_BUILTIN_SOURCES.find((repo) =>
+    repo.id.toLowerCase() === key || repo.label.toLowerCase() === key) || null;
+}
+
+function lxCleanSourceMode(value) {
+  const raw = String(value == null ? '' : value).trim();
+  if (!raw) return 'auto';
+  const key = raw.toLowerCase();
+  if (key === 'auto' || key === '自动') return 'auto';
+  if (key === 'manual' || key === '手动' || key === '指定' || key === '控制台指定平台') return 'manual';
+  const prefixed = raw.match(/^(?:builtin|内置)\s*[:：]\s*(.+)$/i);
+  if (prefixed) {
+    const repo = lxBuiltinSourceById(prefixed[1]);
+    return repo ? 'builtin:' + repo.id : 'auto';
+  }
+  const bare = lxBuiltinSourceById(raw);
+  return bare ? 'builtin:' + bare.id : 'auto';
+}
+
+function lxSourceModeOptionsHtml(sourceMode) {
+  const option = (value, label) => '<option value="' + esc(value) + '"' +
+    (sourceMode === value ? ' selected' : '') + '>' + esc(label) + '</option>';
+  return [
+    option('auto', '自动'),
+    ...LX_BUILTIN_SOURCES.map((repo) => option('builtin:' + repo.id, '内置：' + repo.label)),
+    option('manual', '控制台指定平台'),
+  ].join('');
+}
+
 function sourceAccessPanel(scripts, settings, lx) {
-const sourceMode = settings && settings.sourceMode === 'manual' ? 'manual' : 'auto';
+  const sourceMode = lxCleanSourceMode(settings && settings.sourceMode);
+  const builtinRepo = sourceMode.startsWith('builtin:') ? lxBuiltinSourceById(sourceMode.slice('builtin:'.length)) : null;
+  const builtinLabel = builtinRepo ? builtinRepo.label : '';
   const names = scripts.map((script) => String(script.name || '').trim()).filter(Boolean);
   const requested = String(settings && settings.sourceName || '').trim();
   const sourceName = names.includes(requested) ? requested : (names[0] || '');
@@ -1274,12 +1316,20 @@ const sourceMode = settings && settings.sourceMode === 'manual' ? 'manual' : 'au
   const selectedScore = selectedInfo.score == null
     ? ''
     : '<span class="so-score"><b>' + selectedInfo.score.toFixed(1) + '</b><small>评分</small></span>';
-  const picker = '<div class="source-picker' + (lxView.sourceOpen ? ' open' : '') + '" id="source-picker">' +
-    '<button class="source-picker-trigger" data-act="source-picker-toggle" type="button"' + (names.length ? '' : ' disabled') +
-      ' aria-haspopup="listbox" aria-expanded="' + (lxView.sourceOpen ? 'true' : 'false') + '">' +
-      '<span class="spt-main"><strong>' + esc(sourceName || '暂无音源') + '</strong><small>' + esc(selectedMeta) + '</small></span>' +
-      '<span class="spt-side">' + selectedScore + '<span class="spt-arrow">▼</span></span></button>' +
-    '<div class="source-picker-menu" id="source-picker-menu"' + (lxView.sourceOpen ? '' : ' hidden') + ' role="listbox">' +
+  const pickerOpen = !builtinRepo && lxView.sourceOpen;
+  const pickerMain = builtinRepo
+    ? '<strong>内置：' + esc(builtinLabel) + '</strong><small>按插件设置使用内置音源</small>'
+    : '<strong>' + esc(sourceName || '暂无音源') + '</strong><small>' + esc(selectedMeta) + '</small>';
+  const picker = '<div class="source-picker' + (pickerOpen ? ' open' : '') + (builtinRepo ? ' disabled' : '') +
+    '" id="source-picker">' +
+    '<button class="source-picker-trigger" data-act="source-picker-toggle" type="button"' +
+      ((names.length && !builtinRepo) ? '' : ' disabled') +
+      (builtinRepo ? ' title="当前按插件设置使用内置音源；切到控制台指定平台后可在此选择"' : '') +
+      ' aria-haspopup="listbox" aria-expanded="' + (pickerOpen ? 'true' : 'false') + '">' +
+      '<span class="spt-main">' + pickerMain + '</span>' +
+      (builtinRepo ? '' : '<span class="spt-side">' + selectedScore + '<span class="spt-arrow">▼</span></span>') +
+    '</button>' +
+    (builtinRepo ? '' : '<div class="source-picker-menu" id="source-picker-menu"' + (pickerOpen ? '' : ' hidden') + ' role="listbox">' +
       '<div class="source-picker-search">' + ico('search') +
         '<input type="search" id="source-picker-filter" placeholder="筛选音源名称、状态或标签…" value="' + esc(lxView.sourceFilter) + '" autocomplete="off"></div>' +
       '<div class="source-picker-list" id="source-picker-list">' +
@@ -1287,22 +1337,26 @@ const sourceMode = settings && settings.sourceMode === 'manual' ? 'manual' : 'au
         '<div class="source-picker-empty" id="source-picker-empty"' + (scripts.length ? ' hidden' : '') + '>' +
           (scripts.length ? '暂无可选音源' : '暂无音源') + '</div>' +
       '</div>' +
-    '</div></div>';
+    '</div>') +
+    '</div>';
   const badge = sourceMode === 'manual'
-    ? '<span class="badge on">指定' + (sourceName ? '：' + esc(sourceName) : '') + '</span>'
-    : '<span class="badge info">自动</span>';
+    ? '<span class="badge on">控制台指定平台' + (sourceName ? '：' + esc(sourceName) : '') + '</span>'
+    : (builtinRepo
+        ? '<span class="badge info">内置：' + esc(builtinLabel) + '</span>'
+        : '<span class="badge info">自动</span>');
   const hint = sourceMode === 'manual'
     ? '播放器只加载「' + (sourceName || '未选择') + '」，并只尝试这个音源；自动音质会接受该源实际可达的档位，格式校验与试听拦截照常生效。'
-    : '播放器加载全部已启用音源，按上方「可用音源」的档位与排序回落。';
+    : (builtinRepo
+        ? '当前按插件设置使用内置音源「' + builtinLabel + '」；切到控制台指定平台后可在此选择指定音源。播放器只加载并尝试该内置订阅仓库下的内置脚本（组内按可用路由、健康排序与档位回落）。'
+        : '播放器加载全部已启用音源，按上方「可用音源」的档位与排序回落。');
   return '<div class="panel">' +
     '<div class="panel-head"><div><div class="title-wrap"><h2>接入方式</h2>' + badge + '</div>' +
-      '<p>指定：只加载并尝试所选音源；自动：加载全部音源并按可用音源排序回落。控制台修改后需重载插件生效。</p></div></div>' +
+      '<p>内置音源：只加载并尝试所选内置订阅仓库下的内置脚本，组内按可用路由与排序回落；控制台指定平台：只加载并尝试下方选择的指定音源；自动：加载全部音源并按可用音源排序回落。控制台修改后需重载插件生效。</p></div></div>' +
     '<div class="connect-row">' +
       '<label class="field mode-field"><span>接入方式</span><select data-set="sourceMode">' +
-        '<option value="manual"' + (sourceMode === 'manual' ? ' selected' : '') + '>指定</option>' +
-        '<option value="auto"' + (sourceMode === 'auto' ? ' selected' : '') + '>自动</option>' +
+        lxSourceModeOptionsHtml(sourceMode) +
       '</select></label>' +
-      '<div class="field"><span>指定音源</span>' + picker + '</div>' +
+      '<div class="field"><span>控制台指定音源</span>' + picker + '</div>' +
     '</div>' +
     '<div class="inline-msg">' + esc(hint) + '</div>' +
   '</div>';
