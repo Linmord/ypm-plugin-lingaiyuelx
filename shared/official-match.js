@@ -18,6 +18,53 @@ const TRAILING_GENERIC = /[\s\-–—]+([^\s\-–—]{1,16}(?:版|version|ver|ed
 
 const TRAILING_CHINESE = /(现场版?|演唱會|演唱会|混音版?|不插电版?|不插電版?|伴奏版?|纯音乐版?|純音樂版?|翻唱版?|dj版)\s*$/iu;
 
+// 影视/作品说明尾缀：只在 canonical 标题层移除，不当作版本标签，更不改变展示标题。
+// 必须同时含歌曲类型词（主题曲/片尾曲/插曲…）与作品名《…》或影视/剧集等上下文，
+// 且尾部不允许携带 Live/Remix/DJ/伴奏/纯音乐/Cover/TV版/片段/铃声/倍速/改编等版本标记。
+const MEDIA_WORK_RE = /《[^》]{1,40}》/;
+const MEDIA_SONG_KIND_RE = /(?:主题曲|主题歌|片头曲|片头歌|片尾曲|片尾歌|插曲|推广曲|宣传曲|概念曲|角色曲|人物曲|情感曲|治愈曲|原声带|原声音乐|原声歌曲|原声|OST)/iu;
+const MEDIA_CONTEXT_RE = /(?:电视剧|电视|电影|影视|网剧|网络剧|剧集|动画|动漫|综艺|纪录片|广播剧|游戏|剧场版|大电影|短剧|微电影|原著|小说)/iu;
+const MEDIA_TAIL_GUARD_RE = /[（(]|live|remix|dj|cover|伴奏|纯音乐|翻唱|片段|铃声|加速|降速|降调|升调|改编|串烧|\d+(?:\.\d+)?x|tv|版/iu;
+
+function isMediaContextText(value) {
+  const raw = basicText(value).trim();
+  if (!raw || raw.length > 100) return false;
+  if (!MEDIA_SONG_KIND_RE.test(raw)) return false;
+  return MEDIA_WORK_RE.test(raw) || MEDIA_CONTEXT_RE.test(raw);
+}
+
+function stripMediaContextSuffix(text) {
+  let current = String(text || '');
+  for (let round = 0; round < 2; round++) {
+    const separators = [...current.matchAll(/[-–—_/|｜:：]\s*/g)];
+    let changed = false;
+    for (let i = separators.length - 1; i >= 0; i--) {
+      const match = separators[i];
+      const head = current.slice(0, match.index).trim();
+      const tail = current.slice(match.index + match[0].length).trim();
+      if (!head || !tail || tail.length > 100) continue;
+      if (!isMediaContextText(tail)) continue;
+      if (MEDIA_TAIL_GUARD_RE.test(tail)) continue;
+      current = head;
+      changed = true;
+      break;
+    }
+    if (!changed) break;
+  }
+  return current;
+}
+
+function stripTrailingCanonical(text, parsed) {
+  let current = String(text || '');
+  for (let round = 0; round < 4; round++) {
+    const before = current;
+    current = stripTrailingVersions(current, parsed);
+    current = stripMediaContextSuffix(current);
+    if (current === before) break;
+  }
+  return current;
+}
+
 const KANA_ROMAJI = {
   あ: ['a', 'a'], い: ['i', 'i'], う: ['u', 'u'], え: ['e', 'e'], お: ['o', 'o'],
   か: ['ka', 'ka'], き: ['ki', 'ki'], く: ['ku', 'ku'], け: ['ke', 'ke'], こ: ['ko', 'ko'],
@@ -86,6 +133,7 @@ function addDescriptor(value, parsed) {
     for (const kind of kinds) parsed.kinds.add(kind);
     return true;
   }
+  if (isMediaContextText(raw)) return true; // 作品/影视主题曲说明只从 canonical 剥离，不记版本标签
   if (!QUALIFIER_HINT.test(raw) && !STRUCTURAL_HINT.test(raw)) return false;
   const label = descriptorLabel(raw);
   if (label) parsed.tags.add(label);
@@ -117,8 +165,8 @@ export function parseTitle(value) {
   core = core.replace(/[（(\[【{]([^）)\]】}]*)[）)\]】}]/gu, (_, inner) => (
     addDescriptor(inner, parsed) ? ' ' : ' '
   ));
-  parsed.base = compactText(stripTrailingVersions(kept, parsed));
-  parsed.core = compactText(stripTrailingVersions(core, parsed));
+  parsed.base = compactText(stripTrailingCanonical(kept, parsed));
+  parsed.core = compactText(stripTrailingCanonical(core, parsed));
   return parsed;
 }
 
@@ -288,10 +336,7 @@ export function scoreCrossSourceCandidate(meta, candidate) {
   if (!candidate || !candidate.id) return -1;
   const sourceTitle = parseTitle(meta?.title || meta?.name);
   const candTitle = parseTitle(candidate.title || candidate.name);
-  if (!sourceTitle.base || !candTitle.base) return -1;
-  const baseMatch = sourceTitle.base === candTitle.base;
-  const coreMatch = Boolean(sourceTitle.core && candTitle.core && sourceTitle.core === candTitle.core);
-  if (!baseMatch && !coreMatch) return -1;
+  if (!sourceTitle.base || !candTitle.base || sourceTitle.base !== candTitle.base) return -1;
   if (!versionsMatch(sourceTitle, candTitle)) return -1;
   const targetArtist = String(meta?.artist || meta?.singer || '');
   const candArtist = String(candidate.artist || candidate.singer || '');
@@ -312,7 +357,7 @@ export function scoreCrossSourceCandidate(meta, candidate) {
   if (!(duration > 0 && candidateDuration > 0)) return -1;
   const gap = Math.abs(duration - candidateDuration);
   if (gap > 3) return -1;
-  const titleScore = baseMatch ? 100 : 85;
+  const titleScore = 100;
   const durationScore = gap <= 1 ? 20 : gap <= 2 ? 12 : 6;
   const score = titleScore + artistScore + durationScore;
   return score >= 130 ? score : -1;
