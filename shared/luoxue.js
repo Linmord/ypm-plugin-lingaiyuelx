@@ -740,6 +740,13 @@ function parseScriptInfo(sourceText, fallbackName) {
   return info;
 }
 
+// 对齐 LX Music Mobile 1.9.4 的默认请求头（脚本自带 header 优先覆盖）；
+// 其中 Accept: application/json 由 Mobile request 层默认注入，UA 仅在脚本未提供时兜底。
+const LX_MOBILE_DEFAULT_HEADERS = Object.freeze({
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/69.0.3497.100 Safari/537.36',
+  Accept: 'application/json',
+});
+
 function createHost(name, sandbox, sourceText, options = {}) {
   const trackBackends = Boolean(options && options.trackBackends === true);
   const handlers = {};
@@ -797,10 +804,34 @@ function createHost(name, sandbox, sourceText, options = {}) {
       if (plan && plan.policy && plan.policy.timeoutMs > 0) {
         requestTimeout = Math.min(requestTimeout, plan.policy.timeoutMs);
       }
-      const headers = Object.fromEntries(Object.entries(opts.headers || {}).map(([key, value]) => [key, typeof value === 'string' ? unmaskText(value) : value]));
-      const bodyValue = opts.body !== undefined
-        ? (typeof opts.body === 'string' ? unmaskText(opts.body) : JSON.stringify(opts.body))
-        : undefined;
+      const providedHeaders = Object.entries(opts.headers || {}).map(([key, value]) => [String(key), typeof value === 'string' ? unmaskText(value) : value]);
+      const hasHeader = (headerName) => providedHeaders.some(([key]) => key.toLowerCase() === headerName);
+      const headers = {};
+      for (const [key, value] of Object.entries(LX_MOBILE_DEFAULT_HEADERS)) {
+        if (!hasHeader(key.toLowerCase())) headers[key] = value;
+      }
+      for (const [key, value] of providedHeaders) headers[key] = value;
+      const methodUpper = method.toUpperCase();
+      let hasContentType = hasHeader('content-type');
+      let bodyValue;
+      if (methodUpper === 'POST' && opts.form && typeof opts.form === 'object' && !Array.isArray(opts.form)) {
+        const parts = [];
+        for (const [key, value] of Object.entries(opts.form)) {
+          if (value === undefined || value === null) continue;
+          parts.push(encodeURIComponent(String(key)) + '=' + encodeURIComponent(typeof value === 'string' ? unmaskText(value) : String(value)));
+        }
+        bodyValue = parts.join('&');
+        if (!hasContentType) {
+          headers['Content-Type'] = 'application/x-www-form-urlencoded';
+          hasContentType = true;
+        }
+      } else if (opts.body !== undefined) {
+        bodyValue = typeof opts.body === 'string' ? unmaskText(opts.body) : JSON.stringify(opts.body);
+        if (methodUpper === 'POST' && !hasContentType) {
+          headers['Content-Type'] = 'application/json';
+          hasContentType = true;
+        }
+      }
       const startFetch = () => {
         // 超时从真正开始 fetch 起算：maxConcurrent / minIntervalMs 排队时间不计入请求超时
         const init = {
